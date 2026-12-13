@@ -1,0 +1,225 @@
+<h1>PowerSync In-Memory Collection</h1>
+<p>PowerSync in-memory collections integrate TanStack DB with <a href="https://powersync.com" target="_blank" rel="noopener">PowerSync</a> without a local SQLite database. Collections are backed directly by PowerSync <a href="https://docs.powersync.com/sync/streams/overview" target="_blank" rel="noopener">Sync Streams</a>, giving you a lightweight, real-time sync integration for web apps.</p>
+<div class="_note">
+<strong>Tip</strong><p>This documents <code>@tanstack/powersync-direct-db-collection</code>, which is based on a JavaScript implementation of the PowerSync protocol. If you need offline-ready persistence, use the <a href="powersync-collection.html">PowerSync SQLite collection</a> instead.</p>
+</div>
+<h2 id="overview">Overview</h2>
+<p>The <code>@tanstack/powersync-direct-db-collection</code> package allows you to create collections that:</p>
+<ul>
+<li>Reactively update when PowerSync records change</li>
+<li>Integrate deeply with <a href="https://docs.powersync.com/sync/streams/overview" target="_blank" rel="noopener">Sync Streams</a>, subscribing eagerly or only for the data that live queries need</li>
+<li>Leverage PowerSync's built-in <a href="https://docs.powersync.com/architecture/consistency" target="_blank" rel="noopener">consistency guarantees</a>
+</li>
+<li>Enable real-time synchronization with PostgreSQL, MongoDB, MySQL or SQL Server backends</li>
+</ul>
+<p>Compared to the <a href="powersync-collection.html">SQLite-based collection</a> (which is 1MB+ including WebAssembly modules and workers), this option is much more lightweight. As all data is kept in memory, it is a good fit when all of the following apply:</p>
+<ul>
+<li>You're syncing small data sizes that can be fetched every time the page is opened.</li>
+<li>You don't need offline persistence</li>
+<li>You don't need local multi-tab support (other tabs see writes after they've been uploaded and synced down again).</li>
+<li>Fast load times and minimal code size are critical.</li>
+</ul>
+<h2 id="1-installation">1. Installation</h2>
+<p>Install the PowerSync collection package. As it uses a JavaScript implementation instead of SQLite, no other PowerSync SDK is required.</p>
+<pre data-language="bash">npm install @tanstack/powersync-direct-db-collection @tanstack/react-db</pre>
+<p>The package uses recent JavaScript features and targets modern browsers, Node.js and other modern runtimes. Runtimes like React Native are not supported without transformations and polyfills.</p>
+<h2 id="2-connect-to-powersync">2. Connect to PowerSync</h2>
+<p>Create one <code>PowerSyncClient</code> for your app. All collections created with the same client share one connection to the PowerSync Service.</p>
+<pre data-language="typescript">import { PowerSyncClient } from '@tanstack/powersync-direct-db-collection'
+
+export const powerSync = new PowerSyncClient({
+  endpoint: 'https://&lt;your-instance&gt;.powersync.journeyapps.com',
+  // Called whenever the client (re)connects. Return a PowerSync JWT for the current user.
+  getToken: async (signal) =&gt; {
+    const response = await fetch('/api/powersync-token', { signal })
+    return (await response.json()).token
+  },
+})</pre>
+<p>The client connects once a collection is queried, and disconnects automatically once no subscribed PowerSync connections remain. See <a href="https://docs.powersync.com/configuration/auth/overview" target="_blank" rel="noopener">authentication</a> for how to issue tokens.</p>
+<h2 id="3-create-a-collection">3. Create a Collection</h2>
+<p>Each collection holds the rows of one PowerSync table. Use <code>streams</code> to choose which Sync Streams to subscribe to while the collection is in use:</p>
+<pre data-language="typescript">import { createCollection } from '@tanstack/react-db'
+import { powerSyncCollectionOptions } from '@tanstack/powersync-direct-db-collection'
+import { z } from 'zod'
+
+const Todo = z.object({
+  id: z.string(),
+  list_id: z.string(),
+  description: z.string(),
+  completed: z.coerce.boolean(),
+})
+type Todo = z.infer&lt;typeof Todo&gt;
+
+export const todos = createCollection(
+  powerSyncCollectionOptions&lt;Todo&gt;({
+    client: powerSync,
+    table: 'todos',
+    // Name of the Sync Stream to subscribe to when loading the collection.
+    streams: [{ name: 'user_todos' }],
+    // Converts synced JSON rows into your application type.
+    parse: (row) =&gt; Todo.parse(row),
+  }),
+)</pre>
+<p><code>parse</code> receives each synced row. It must return a value with the same <code>id</code>. Use it to validate rows and convert values, for example to turn integers into booleans or ISO strings into dates.</p>
+<p>Streams can take <a href="https://docs.powersync.com/sync/streams/parameters" target="_blank" rel="noopener">parameters</a>, and an optional <a href="https://docs.powersync.com/sync/streams/client-usage#priority-override" target="_blank" rel="noopener">priority override</a>:</p>
+<pre data-language="typescript">streams: [{ name: 'list_todos', parameters: { list_id: listId }, priority: 1 }]</pre>
+<p>A collection includes <strong>all</strong> synced rows of its table, whichever collection requested the stream they came from. A collection that only displays rows synced through other collections can leave <code>streams</code> empty. Filtering happens in your TanStack DB queries.</p>
+<h2 id="querying">Querying</h2>
+<p>Collections work with all TanStack DB query APIs. In React:</p>
+<pre data-language="jsx">import { useLiveQuery, eq, type Collection } from '@tanstack/react-db'
+
+type Todo = { id: string; list_id: string; description: string }
+
+function TodoList({ listId, todos }: { listId: string; todos: Collection&lt;Todo&gt; }) {
+  const { data, isLoading } = useLiveQuery({
+    query: (q) =&gt;
+      q
+        .from({ todo: todos })
+        .where(({ todo }) =&gt; eq(todo.list_id, listId))
+        .orderBy(({ todo }) =&gt; todo.description),
+  })
+
+  if (isLoading) return &lt;p&gt;Loading…&lt;/p&gt;
+  return (
+    &lt;ul&gt;
+      {data.map((todo) =&gt; (
+        &lt;li key={todo.id}&gt;{todo.description}&lt;/li&gt;
+      ))}
+    &lt;/ul&gt;
+  )
+}</pre>
+<p>A collection becomes ready once the PowerSync Service has sent a complete, consistent snapshot of its streams. Updates are then applied as they arrive.</p>
+<h2 id="on-demand-sync">On-Demand Sync</h2>
+<p>For larger datasets, you can subscribe to streams only for the data that live queries actually need. Pass <code>getSubscriptions</code> instead of <code>streams</code>. TanStack DB calls it with each query's filters, and the subscription lasts as long as the query is active.</p>
+<p>For example, with Sync Stream defined as:</p>
+<pre data-language="yaml">streams:
+  list_todos:
+    query: SELECT * FROM todos WHERE list_id = subscription.parameter('list_id')</pre>
+<p>A client can subscribe with relevant parameters:</p>
+<pre data-language="typescript">import { createCollection, parseLoadSubsetOptions } from '@tanstack/react-db'
+import { powerSyncCollectionOptions } from '@tanstack/powersync-direct-db-collection'
+
+export const todos = createCollection(
+  powerSyncCollectionOptions&lt;Todo&gt;({
+    client: powerSync,
+    table: 'todos',
+    parse: (row) =&gt; Todo.parse(row),
+    getSubscriptions: (options) =&gt; {
+      const { filters } = parseLoadSubsetOptions(options)
+      const list = filters.find(
+        (f) =&gt; f.field.join('.') === 'list_id' &amp;&amp; f.operator === 'eq',
+      )
+      return list
+        ? [{ name: 'list_todos', parameters: { list_id: list.value } }]
+        : []
+    },
+  }),
+)</pre>
+<p>A live query on an on-demand collection is ready once the streams it requested have synced. Queries using the same stream and parameters share one subscription. <code>parseLoadSubsetOptions</code> also exposes the query's sorts and limit if your streams need them.</p>
+<p>When wrapped with <a href="../guides/sqlite-persistence.html#on-demand-collections-offline">SQLite persistence</a>, an on-demand Collection keeps restored rows while its streams are pending or fail. The first successful load of a nonempty stream list replaces that cache with the PowerSync client's current table. This can evict rows from earlier demands and ends their saved coverage; those demands must load online again. An empty stream list does not authorize cache eviction. Later checkpoints apply their ordinary row changes.</p>
+<h2 id="writing-data">Writing Data</h2>
+<p>PowerSync syncs data from your backend database to clients. Writes are your responsibility: TanStack DB applies them optimistically and calls your mutation handlers to upload them to your backend. After your backend has committed a write to the source database, call <code>confirmWrites()</code>. It waits until PowerSync has synced the change back, so the optimistic state is replaced with confirmed data without flickering:</p>
+<pre data-language="typescript">import { createCollection } from '@tanstack/react-db'
+import { powerSyncCollectionOptions } from '@tanstack/powersync-direct-db-collection'
+
+export const todos = createCollection(
+  powerSyncCollectionOptions&lt;Todo&gt;({
+    client: powerSync,
+    table: 'todos',
+    streams: [{ name: 'user_todos' }],
+    parse: (row) =&gt; Todo.parse(row),
+    onInsert: async ({ transaction, collection }) =&gt; {
+      await api.createTodos(transaction.mutations.map((m) =&gt; m.modified))
+      await collection.utils.confirmWrites()
+    },
+    onUpdate: async ({ transaction, collection }) =&gt; {
+      await api.updateTodos(
+        transaction.mutations.map((m) =&gt; ({ id: m.key, ...m.changes })),
+      )
+      await collection.utils.confirmWrites()
+    },
+    onDelete: async ({ transaction, collection }) =&gt; {
+      await api.deleteTodos(transaction.mutations.map((m) =&gt; m.key))
+      await collection.utils.confirmWrites()
+    },
+  }),
+)
+
+// Then, anywhere in your app:
+todos.insert({
+  id: crypto.randomUUID(),
+  list_id: listId,
+  description: 'Buy milk',
+  completed: false,
+})</pre>
+<p>If a handler throws, TanStack DB rolls back the optimistic state. <code>confirmWrites()</code> is also available as <code>powerSync.confirmWrites()</code>. Both accept an <code>AbortSignal</code> to stop waiting: <code>confirmWrites({ signal: AbortSignal.timeout(10_000) })</code>.</p>
+<h2 id="connection-status">Connection Status</h2>
+<p><code>powerSync.status</code> describes the connection. Its <code>state</code> is one of <code>idle</code>, <code>connecting</code>, <code>syncing</code>, <code>ready</code> or <code>retrying</code>, and <code>error</code> holds the last error while retrying. Use <code>powerSync.subscribeStatus(listener)</code> to get notified of changes. In React, use the <code>usePowerSyncStatus</code> hook from <code>@powersync/standalone-client/react</code> (install <code>@powersync/standalone-client</code> to import it directly):</p>
+<pre data-language="jsx">import { usePowerSyncStatus } from '@powersync/standalone-client/react'
+
+function ConnectionIndicator() {
+  const status = usePowerSyncStatus(powerSync)
+  return status.state === 'retrying' ? (
+    &lt;p&gt;Reconnecting… ({status.error?.message})&lt;/p&gt;
+  ) : null
+}</pre>
+<p>The status describes the connection, not whether a collection has usable data. Use TanStack DB's readiness flags, such as <code>isLoading</code> from <code>useLiveQuery</code>, for that.</p>
+<h2 id="errors">Errors</h2>
+<p>Errors surface through TanStack DB's collection status and <code>health</code> tree. See <a href="../guides/error-handling.html#loading-and-sync-errors">Loading and Sync Errors</a> for how to display them.</p>
+<ul>
+<li>If the PowerSync Service rejects a stream subscription, for example because of invalid parameters, the error is a <code>StreamError</code>. Its <code>stream</code> and <code>messages</code> fields describe the problem. A collection whose stream fails before it becomes ready moves to the <code>error</code> status, and an on-demand query depending on the stream fails to load. A stream error after that is reported as a <code>failureReason</code> while the collection stays readable. Its rows continue to reflect the client's shared synced table, including updates and removals supplied through other streams.</li>
+<li>Connection errors after the collection is ready are reported as a <code>failureReason</code> as well, and the client keeps retrying with exponential backoff. A successful full checkpoint clears the connection failure, even if a particular stream is still rejected. That stream's <code>StreamError</code> remains in the <code>failureReason</code> until the stream recovers or its last owner releases it.</li>
+<li>If <code>parse</code> throws, synchronization stops. Before readiness the Collection moves to the <code>error</code> status; after readiness it keeps its rows and <code>ready</code> status and reports <code>health.error</code>. Make sure your backend only produces rows that <code>parse</code> accepts.</li>
+</ul>
+<h2 id="configuration-options">Configuration Options</h2>
+<table>
+<thead><tr>
+<th>Option</th>
+<th>Required</th>
+<th>Description</th>
+</tr></thead>
+<tbody>
+<tr>
+<td><code>client</code></td>
+<td>Yes</td>
+<td>The shared <code>PowerSyncClient</code>.</td>
+</tr>
+<tr>
+<td><code>table</code></td>
+<td>Yes</td>
+<td>The PowerSync table whose rows the collection holds.</td>
+</tr>
+<tr>
+<td><code>parse</code></td>
+<td>Yes</td>
+<td>Converts a synced JSON row (including <code>id</code>) into the collection's row type.</td>
+</tr>
+<tr>
+<td><code>streams</code></td>
+<td>No</td>
+<td>Sync Streams to subscribe to while the collection syncs (eager mode).</td>
+</tr>
+<tr>
+<td><code>getSubscriptions</code></td>
+<td>No</td>
+<td>Maps a query's load options to Sync Streams (on-demand mode). Cannot be combined with <code>streams</code>.</td>
+</tr>
+<tr>
+<td><code>id</code></td>
+<td>No</td>
+<td>Unique identifier for the collection.</td>
+</tr>
+<tr>
+<td>
+<code>onInsert</code>, <code>onUpdate</code>, <code>onDelete</code>
+</td>
+<td>No</td>
+<td>Mutation handlers that upload writes to your backend.</td>
+</tr>
+</tbody>
+</table><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; 2021-present Tanner Linsley<br>Licensed under the MIT License.<br>
+    <a href="https://tanstack.com/db/latest/docs/collections/powersync-direct-collection" class="_attribution-link">https://tanstack.com/db/latest/docs/collections/powersync-direct-collection</a>
+  </p>
+</div>

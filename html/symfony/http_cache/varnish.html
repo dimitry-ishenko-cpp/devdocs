@@ -1,0 +1,71 @@
+<h1 id="how-to-use-varnish-to-speed-up-my-website">How to Use Varnish to Speed up my Website</h1>     <p>Because Symfony's cache uses the standard HTTP cache headers, the <a href="../http_cache.html#symfony-gateway-cache">HTTP Cache</a> can be replaced with any other reverse proxy. <a href="https://varnish-cache.org/" rel="external noopener noreferrer" target="_blank">Varnish</a> is a powerful, open-source, HTTP accelerator capable of serving cached content fast and including support for <a href="esi.html">Edge Side Includes</a>.</p>  <h2 id="make-symfony-trust-the-reverse-proxy">Make Symfony Trust the Reverse Proxy</h2> <p>Varnish automatically forwards the IP as <code>X-Forwarded-For</code> and leaves the <code>X-Forwarded-Proto</code> header in the request. If you do not configure Varnish as a trusted proxy, Symfony will see all requests as coming through insecure HTTP connections from the Varnish host instead of the real client.</p> <p>Remember to call the <a href="../deployment/proxies.html#request-set-trusted-proxies">Request::setTrustedProxies()</a> method in your front controller so that Varnish is seen as a trusted proxy and the <a href="varnish.html#varnish-x-forwarded-headers">X-Forwarded-*</a> headers are used.</p>    <h2 id="routing-and-x-forwarded-headers">Routing and X-FORWARDED Headers</h2> <p>To ensure that the Symfony Router generates URLs correctly with Varnish, an <code>X-Forwarded-Port</code> header must be present for Symfony to use the correct port number.</p> <p>This port number corresponds to the port your setup is using to receive external connections (<code>80</code> is the default value for HTTP connections). If the application also accepts HTTPS connections, there could be another proxy (as Varnish does not do HTTPS itself) on the default HTTPS port 443 that handles the SSL termination and forwards the requests as HTTP requests to Varnish with an <code>X-Forwarded-Proto</code> header. In this case, you need to add the following configuration snippet:</p> <pre data-language="">sub vcl_recv {
+    if (req.http.X-Forwarded-Proto == "https" ) {
+        set req.http.X-Forwarded-Port = "443";
+    } else {
+        set req.http.X-Forwarded-Port = "80";
+    }
+}</pre> <div class="note"> <p>Note</p>
+<p>Forcing HTTPS while using a reverse proxy or load balancer requires a proper configuration to avoid infinite redirect loops; see <a href="../deployment/proxies.html">How to Configure Symfony to Work behind a Load Balancer or a Reverse Proxy</a> for more details.</p> </div>   <h2 id="cookies-and-caching">Cookies and Caching</h2> <p>By default, most caching proxies do not cache anything when a request is sent with <a href="../http_cache.html#http-cache-introduction">cookies or a basic authentication header</a>. This is because the content of the page is supposed to depend on the cookie value or authentication header.</p> <p>If you know for sure that the backend never uses sessions or basic authentication, have Varnish remove the corresponding header from requests to prevent clients from bypassing the cache. In practice, you will need sessions at least for some parts of the site, e.g. when using forms with <a href="../security/csrf.html">stateful CSRF Protection</a>. In this situation, make sure to <a href="../session.html#session-avoid-start">only start a session when actually needed</a> and clear the session when it is no longer needed. Alternatively, you can look into <a href="../security/csrf.html#caching-pages-that-contain-csrf-protected-forms">caching pages that contain CSRF protected forms</a>.</p> <p>Cookies created in JavaScript and used only on the frontend, such as those from Google Analytics, are still sent to the server. These cookies are not relevant for backend processing and should not influence the caching logic. To ensure this, configure your Varnish cache to <a href="https://varnish-cache.org/docs/7.0/reference/vmod_cookie.html" rel="external noopener noreferrer" target="_blank">clean the cookies header</a> by retaining only essential cookies (e.g., session cookies) and removing all others. This allows pages to be cached when there is no active session.</p> <p>If you are using PHP with its default configuration, the session cookie is typically named <code>PHPSESSID</code>. Additionally, if your application depends on other critical cookies, such as a <code>REMEMBERME</code> cookie for <a href="../security/remember_me.html">remember me</a> functionality or a trusted device cookie for two-factor authentication, these cookies should also be preserved.</p>   <p><strong>Varnish 4</strong></p> <pre data-language="">sub vcl_recv {
+    // Remove all cookies except for essential ones.
+    if (req.http.Cookie) {
+        set req.http.Cookie = ";" + req.http.Cookie;
+        set req.http.Cookie = regsuball(req.http.Cookie, "; +", ";");
+        set req.http.Cookie = regsuball(req.http.Cookie, ";(PHPSESSID|REMEMBERME)=", "; \1=");
+        set req.http.Cookie = regsuball(req.http.Cookie, ";[^ ][^;]*", "");
+        set req.http.Cookie = regsuball(req.http.Cookie, "^[; ]+|[; ]+$", "");
+
+        if (req.http.Cookie == "") {
+            // If there are no more cookies, remove the header to get the page cached.
+            unset req.http.Cookie;
+        }
+    }
+}</pre>  <p><strong>Varnish 3</strong></p> <pre data-language="">sub vcl_recv {
+    // Remove all cookies except for essential ones.
+    if (req.http.Cookie) {
+        set req.http.Cookie = ";" + req.http.Cookie;
+        set req.http.Cookie = regsuball(req.http.Cookie, "; +", ";");
+        set req.http.Cookie = regsuball(req.http.Cookie, ";(PHPSESSID|REMEMBERME)=", "; \1=");
+        set req.http.Cookie = regsuball(req.http.Cookie, ";[^ ][^;]*", "");
+        set req.http.Cookie = regsuball(req.http.Cookie, "^[; ]+|[; ]+$", "");
+
+        if (req.http.Cookie == "") {
+            // If there are no more cookies, remove the header to get the page cached.
+            remove req.http.Cookie;
+        }
+    }
+}</pre>   <div class="note"> <p>Tip</p>
+<p>If content is not different for every user, but depends on the roles of a user, a solution is to separate the cache per group. This pattern is implemented and explained by the <a href="https://foshttpcachebundle.readthedocs.io/en/latest/features/user-context.html" rel="external noopener noreferrer" target="_blank">FOSHttpCacheBundle</a> under the name <a href="https://foshttpcachebundle.readthedocs.org/en/latest/features/user-context.html" rel="external noopener noreferrer" target="_blank">User Context</a>.</p> </div>   <h2 id="ensure-consistent-caching-behavior">Ensure Consistent Caching Behavior</h2> <p>Varnish uses the cache headers sent by your application to determine how to cache content. However, versions prior to Varnish 4 did not respect <code>Cache-Control: no-cache</code>, <code>no-store</code> and <code>private</code>. To ensure consistent behavior, use the following configuration if you are still using Varnish 3:</p>   <p><strong>Varnish 3</strong></p> <pre data-language="">sub vcl_fetch {
+    // By default, Varnish3 ignores Cache-Control: no-cache and private
+    // https://www.varnish-cache.org/docs/3.0/tutorial/increasing_your_hitrate.html#cache-control
+    if (beresp.http.Cache-Control ~ "private" ||
+        beresp.http.Cache-Control ~ "no-cache" ||
+        beresp.http.Cache-Control ~ "no-store"
+    ) {
+        return (hit_for_pass);
+    }
+}</pre>   <div class="note"> <p>Tip</p>
+<p>You can see the default behavior of Varnish in the form of a VCL file: <a href="https://github.com/varnishcache/varnish-cache/blob/3.0/bin/varnishd/default.vcl" rel="external noopener noreferrer" target="_blank">default.vcl</a> for Varnish 3, <a href="https://github.com/varnishcache/varnish-cache/blob/4.1/bin/varnishd/builtin.vcl" rel="external noopener noreferrer" target="_blank">builtin.vcl</a> for Varnish 4.</p> </div>   <h2 id="enable-edge-side-includes-esi">Enable Edge Side Includes (ESI)</h2> <p>As explained in the <a href="esi.html">Edge Side Includes article</a>, Symfony detects whether it talks to a reverse proxy that understands ESI or not. When you use the Symfony reverse proxy, you don't need to do anything. But to make Varnish instead of Symfony resolve the ESI tags, you need some configuration in Varnish. Symfony uses the <code>Surrogate-Capability</code> header from the <a href="https://www.w3.org/TR/edge-arch" rel="external noopener noreferrer" target="_blank">Edge Architecture</a> described by Akamai.</p> <div class="note"> <p>Note</p>
+<p>Varnish only supports the <code>src</code> attribute for ESI tags (<code>onerror</code> and <code>alt</code> attributes are ignored).</p> </div> <p>First, configure Varnish so that it advertises its ESI support by adding a <code>Surrogate-Capability</code> header to requests forwarded to the backend application:</p> <pre data-language="">sub vcl_recv {
+    // Add a Surrogate-Capability header to announce ESI support.
+    set req.http.Surrogate-Capability = "abc=ESI/1.0";
+}</pre> <div class="note"> <p>Note</p>
+<p>The <code>abc</code> part of the header isn't important unless you have multiple "surrogates" that need to advertise their capabilities. See <a href="https://www.w3.org/TR/edge-arch" rel="external noopener noreferrer" target="_blank">Surrogate-Capability Header</a> for details.</p> </div> <p>Then, optimize Varnish so that it only parses the response contents when there is at least one ESI tag by checking the <code>Surrogate-Control</code> header that Symfony adds automatically:</p>   <p><strong>Varnish 4</strong></p> <pre data-language="">sub vcl_backend_response {
+    // Check for ESI acknowledgement and remove Surrogate-Control header
+    if (beresp.http.Surrogate-Control ~ "ESI/1.0") {
+        unset beresp.http.Surrogate-Control;
+        set beresp.do_esi = true;
+    }
+}</pre>  <p><strong>Varnish 3</strong></p> <pre data-language="">sub vcl_fetch {
+    // Check for ESI acknowledgement and remove Surrogate-Control header
+    if (beresp.http.Surrogate-Control ~ "ESI/1.0") {
+        unset beresp.http.Surrogate-Control;
+        set beresp.do_esi = true;
+    }
+}</pre>   <div class="note"> <p>Tip</p>
+<p>If you followed the advice about ensuring a consistent caching behavior, those VCL functions already exist. Append the code to the end of the function; they won't interfere with each other.</p> </div>   <h2 id="cache-invalidation">Cache Invalidation</h2> <p>If you want to cache content that changes frequently and still serve the most recent version to users, you need to invalidate that content. While <a href="https://tools.ietf.org/html/rfc2616#section-13.10" rel="external noopener noreferrer" target="_blank">cache invalidation</a> allows you to purge content from your proxy before it has expired, it adds complexity to your caching setup.</p> <div class="note"> <p>Tip</p>
+<p>The open source <a href="https://foshttpcachebundle.readthedocs.io/en/latest/features/user-context.html" rel="external noopener noreferrer" target="_blank">FOSHttpCacheBundle</a> takes the pain out of cache invalidation by helping you to organize your caching and invalidation setup.</p> <p>The documentation of the <a href="https://foshttpcachebundle.readthedocs.io/en/latest/features/user-context.html" rel="external noopener noreferrer" target="_blank">FOSHttpCacheBundle</a> explains how to configure Varnish and other reverse proxies for cache invalidation.</p> </div>     <div> This work, including the code samples, is licensed under a <a rel="license" href="https://creativecommons.org/licenses/by-sa/3.0/">Creative Commons BY-SA 3.0</a> license. </div><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; 2004&ndash;2026 Fabien Potencier<br>Licensed under the Creative Commons Attribution-ShareAlike 3.0 Unported License.<br>
+    <a href="https://symfony.com/doc/current/http_cache/varnish.html" class="_attribution-link">https://symfony.com/doc/current/http_cache/varnish.html</a>
+  </p>
+</div>

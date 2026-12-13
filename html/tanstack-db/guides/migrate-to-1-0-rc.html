@@ -1,0 +1,323 @@
+<h1>Migrating to the 1.0 RC</h1>
+<p>This guide covers breaking changes when upgrading from <code>@tanstack/db@0.9.2</code> to <code>1.0.0-rc.1</code>, including the accompanying Collection adapter releases. Every "before" example uses the APIs available alongside DB 0.9.2. Optional new features are listed separately at the end. For SSR setup, see the <a href="ssr.html#migration-guide">SSR and Hydration guide</a>.</p>
+<h2 id="update-your-packages">Update your packages</h2>
+<p>Update the pre-1.0 TanStack DB packages your app uses together. Once the RC is published, install them from npm's <code>rc</code> tag. For example:</p>
+<pre data-language="bash">npm install @tanstack/react-db@rc @tanstack/electric-db-collection@rc</pre>
+<p>The first candidate is <code>1.0.0-rc.1</code>. <code>@tanstack/query-db-collection</code> and <code>@tanstack/offline-transactions</code> were both accidentally released as 1.0 before the RC. Keep them on 1.x and update to their latest 1.x releases. These releases use the app's <code>@tanstack/db</code> as a peer dependency, so the RC and stable packages share one DB instance. Both accompanying minor releases require <code>@tanstack/db@^1.0.0-rc.0</code>; upgrade DB at the same time. Query Collection uses the RC's status and health API, and Offline Transactions uses the RC's restoration settlement API. Apps staying on an earlier DB release must keep their compatible adapter versions.</p>
+<h2 id="replace-synced-with-haspendingwrites">Replace <code>$synced</code> with <code>$hasPendingWrites</code>
+</h2>
+<p>The <code>$synced</code> virtual row property has been removed. Its replacement has the opposite boolean meaning:</p>
+<table>
+<thead><tr>
+<th>Before</th>
+<th>After</th>
+</tr></thead>
+<tbody>
+<tr>
+<td><code>row.$synced</code></td>
+<td><code>!row.$hasPendingWrites</code></td>
+</tr>
+<tr>
+<td><code>!row.$synced</code></td>
+<td><code>row.$hasPendingWrites</code></td>
+</tr>
+<tr>
+<td><code>eq(row.$synced, true)</code></td>
+<td><code>eq(row.$hasPendingWrites, false)</code></td>
+</tr>
+<tr>
+<td><code>eq(row.$synced, false)</code></td>
+<td><code>eq(row.$hasPendingWrites, true)</code></td>
+</tr>
+</tbody>
+</table>
+<p><code>$hasPendingWrites</code> reports whether a pending local optimistic mutation affects the row. A <code>false</code> value does not, by itself, prove that the server confirmed the write. See <a href="live-queries.html#virtual-properties">Virtual properties</a> for the other row metadata fields.</p>
+<p>If you create virtual rows yourself, include <code>$hasPendingWrites</code>: <code>hasVirtualProps(row)</code> now requires it.</p>
+<h3 id="keep-virtual-field-names-for-row-metadata">Keep virtual field names for row metadata</h3>
+<p>The fields <code>$hasPendingWrites</code>, <code>$origin</code>, <code>$key</code>, and <code>$collectionId</code> are reserved on published Collection rows. A selected field with one of those names cannot author conflicting metadata at a live-query row root. Structured <code>.select()</code> calls that return or spread a source row retain its metadata, including a joined source. With several source spreads, the last supplies the metadata. Other projections receive the live-query Collection's metadata, regardless of selected virtual field names.</p>
+<p>A functional <code>.fn.select()</code> preserves source metadata only when it returns a source row directly, such as <code>({ user }) =&gt; user</code>. A new object, including <code>({ user }) =&gt; ({ ...user })</code>, receives the live-query Collection's metadata. Identical field values do not establish which source authored that object. These rules also apply to Collection-valued include rows. Inline <code>toArray()</code> and <code>materialize()</code> results keep their selected shape.</p>
+<p>Intermediate subquery projections and downstream functional callback inputs also keep authored fields. An explicit <code>$collectionId: 'application'</code> override remains that string through <code>.fn.select()</code>, <code>.fn.where()</code> and <code>.fn.having()</code>. The same applies to Effect outputs. Only publication as an actual Collection row supplies computed metadata. Rename colliding application fields when you need to preserve them on a published row root.</p>
+<h2 id="wait-for-transaction-settlement">Wait for transaction settlement</h2>
+<p>Replace <code>transaction.isPersisted.promise</code> with <code>transaction.when('settled')</code>:</p>
+<pre data-language="typescript">const todoId = "todo-1"
+const transaction = todoCollection.update(todoId, (draft) =&gt; {
+  draft.completed = true
+})
+
+// Before: await transaction.isPersisted.promise
+await transaction.when('settled')</pre>
+<p><code>when('settled')</code> resolves with the transaction after its mutation handler completes successfully and rejects when the transaction fails or rolls back. Transaction settlement confirms a backend write only if the handler waits for that confirmation before returning. See the <a href="mutations.html#mutation-lifecycle">Mutation Lifecycle</a> for the full boundary.</p>
+<h2 id="await-synchronization-inside-mutation-handlers">Await synchronization inside mutation handlers</h2>
+<p>The pre-1.0 Collection adapters no longer use values returned by <code>onInsert</code>, <code>onUpdate</code>, or <code>onDelete</code> to coordinate synchronization. Their handlers now return <code>Promise&lt;void&gt;</code>. Query and Electric ignore legacy return values at runtime. A discarded value does not turn a successful server write into a failed transaction, and it does not coordinate synchronization. Await the work that must finish before the transaction settles:</p>
+<pre data-language="typescript">onUpdate: async ({ transaction }) =&gt; {
+  await api.todos.update(transaction.mutations[0].changes)
+  // Await any required backend confirmation or read-back here.
+}</pre>
+<p>For Electric Collection, replace a returned <code>{ txid }</code> matching strategy with <code>collection.utils.awaitTxId(txid)</code> inside the handler:</p>
+<pre data-language="typescript">// Before
+onUpdate: async ({ transaction }) =&gt; {
+  const { txid } = await api.todos.update(transaction.mutations[0].changes)
+  return { txid, timeout: 10_000 }
+}
+
+// After
+onUpdate: async ({ transaction, collection }) =&gt; {
+  const { txid } = await api.todos.update(transaction.mutations[0].changes)
+  await collection.utils.awaitTxId(txid, 10_000)
+}</pre>
+<p>For several transaction IDs, await all of them with <code>Promise.all</code>. The <a href="../collections/electric-collection.html#persistence-handlers--synchronization">Electric Collection guide</a> also covers custom matching when your API cannot return transaction IDs.</p>
+<h3 id="query-collection-handlers-no-longer-refetch">Query Collection handlers no longer refetch</h3>
+<p>The accompanying Query Collection 1.x minor release removes automatic refetch from <code>onInsert</code>, <code>onUpdate</code>, and <code>onDelete</code>. Refresh explicitly inside each handler:</p>
+<pre data-language="typescript">// Before: returning triggered an automatic refetch.
+onUpdate: async ({ transaction }) =&gt; {
+  await api.todos.update(transaction.mutations[0].changes)
+}
+
+// After
+onUpdate: async ({ transaction, collection }) =&gt; {
+  await api.todos.update(transaction.mutations[0].changes)
+  await collection.utils.refetch()
+}</pre>
+<p>Alternatively, await a <code>writeInsert</code>, <code>writeUpdate</code>, <code>writeUpsert</code>, or <code>writeDelete</code> call with the confirmed server result. These utilities do not fetch. If the handler neither refreshes nor writes confirmed data, its optimistic changes revert to the previous synced rows when the transaction settles, even if the server accepted the mutation.</p>
+<p>Handlers now return <code>Promise&lt;void&gt;</code>. Remove <code>{ refetch: false }</code>; the types reject it, and runtime code ignores it. A handler that already explicitly refetches or writes its server response needs only to remove that return value. See <a href="../collections/query-collection.html#controlling-refetch-behavior">Controlling Refetch Behavior</a>.</p>
+<p>For TypeScript code that uses the handler type aliases directly, <code>InsertMutationFn</code>, <code>UpdateMutationFn</code>, and <code>DeleteMutationFn</code> no longer take a return-value type parameter. <code>BaseCollectionConfig</code> no longer takes its old <code>TReturn</code> type parameter. The Electric <code>MatchingStrategy</code> type was removed with the returned matching strategy.</p>
+<h2 id="import-the-includes-and-grouping-operators">Import the includes and grouping operators</h2>
+<p>These operators now need an explicit import so apps bundle only the operators they use.</p>
+<h3 id="wrap-nested-selections-in-include">Wrap nested selections in <code>include()</code>
+</h3>
+<p>A child query returned directly from <code>.select()</code> now throws <code>IncludeOperatorRequiredError</code>. Wrap it in <code>include()</code> to keep a live child Collection:</p>
+<pre data-language="typescript">import { eq, include } from '@tanstack/db'
+
+// Before
+q.from({ project: projectsCollection }).select(({ project }) =&gt; ({
+  issues: q.from({ issue: issuesCollection })
+    .where(({ issue }) =&gt; eq(issue.projectId, project.id)),
+}))
+
+// After
+q.from({ project: projectsCollection }).select(({ project }) =&gt; ({
+  issues: include(
+    q.from({ issue: issuesCollection })
+      .where(({ issue }) =&gt; eq(issue.projectId, project.id)),
+  ),
+}))</pre>
+<p>The <code>toArray()</code> and <code>materialize()</code> wrappers opt in; they need no additional <code>include()</code>. Apply the wrapper at every nested selection. See <a href="live-queries.html#includes">Includes</a>.</p>
+<h3 id="wrap-grouping-keys-when-there-is-no-aggregate">Wrap grouping keys when there is no aggregate</h3>
+<p>Aggregates such as <code>count()</code> already include the grouping compiler. A query that groups without an aggregate must use <code>groupKeys()</code>, or it throws <code>GroupingOperatorRequiredError</code>:</p>
+<pre data-language="typescript">import { groupKeys } from '@tanstack/db'
+
+// Before: .groupBy(({ todo }) =&gt; todo.status)
+q.from({ todo: todoCollection })
+  .groupBy(groupKeys(({ todo }) =&gt; todo.status))
+  .select(({ todo }) =&gt; ({ status: todo.status }))</pre>
+<p>If you construct query IR directly, pass <code>groupingCompiler</code> as the third argument to <code>IR.Aggregate</code>, and <code>includesRuntime</code> as the fifth argument to <code>IR.IncludesSubquery</code>, before <code>parentFilters</code>. Both values are exported from <code>@tanstack/db</code>. Queries built through the query builder use the operators above.</p>
+<h2 id="update-react-live-query-hooks">Update React live-query hooks</h2>
+<p>Dependency arrays were removed from <code>useLiveQuery</code>, <code>useLiveSuspenseQuery</code>, and <code>useLiveInfiniteQuery</code>. For structured queries, omit the array: the hooks derive identity from the query, including captured values used in structured expressions.</p>
+<pre data-language="jsx">// Before
+useLiveQuery(
+  (q) =&gt; q.from({ todos: todoCollection })
+    .where(({ todos }) =&gt; eq(todos.status, status)),
+  // @ts-expect-error Dependency arrays are removed in the RC.
+  [status],
+)
+
+// After
+useLiveQuery({
+  query: (q) =&gt; q.from({ todos: todoCollection })
+    .where(({ todos }) =&gt; eq(todos.status, status)),
+})</pre>
+<p>Opaque functional query clauses, such as <code>.fn.where</code>, need an explicit, serializable <code>queryKey</code> that includes their captured values:</p>
+<pre data-language="jsx">useLiveQuery({
+  queryKey: [todoCollection.id, 'status', status],
+  query: (q) =&gt; q.from({ todos: todoCollection })
+    .fn.where(({ todos }) =&gt; todos.status === status),
+})</pre>
+<p>For config-object queries, <code>getKey</code> and runtime <code>schema</code> options bind when the query identity changes. Independent <code>DbClient</code> callers that reuse a cached query identity must use the same <code>getKey</code> and <code>schema</code> references. Use distinct <code>queryKey</code> values for different row behavior. Allocating an inline callback or schema object during a render does not rebuild the Collection. Change the query or a nonempty <code>queryKey</code> when you need to apply different options.</p>
+<p>An unhashable query without a nonempty <code>queryKey</code> now throws <code>UnhashableQueryIRError</code>; <code>queryKey: []</code> counts as absent. Put the key in the config object for <code>useLiveQuery</code> or <code>useLiveSuspenseQuery</code>; pass it in the second argument's config for <code>useLiveInfiniteQuery(query, { pageSize, queryKey })</code>. See <a href="../framework/react/overview.html#query-identity">Query Identity</a> for details.</p>
+<h3 id="check-identity-in-other-frameworks-and-keep-sources-stable">Check identity in other frameworks and keep sources stable</h3>
+<p>The nonempty <code>queryKey</code> requirement also applies to Preact and to any hook backed by a <code>DbClient</code>, including Svelte. It covers <code>.fn.where</code>, <code>.fn.select</code>, and <code>.fn.having</code>. Without a <code>DbClient</code>, Vue, Solid, Angular, and Svelte can recompile from reactive reads and do not require a key for opaque clauses.</p>
+<p>For a mounted hook that compares derived identity, a source Collection ID must keep naming the same Collection object in that client scope. Replacing the object while reusing its ID now throws <code>SourceCollectionIdReuseError</code>. Keep source Collections stable across renders. To reuse an ID in that binding, unmount it, clean up its source and client scope, then mount the replacement. Separate bindings and independent client scopes can use the same ID.</p>
+<p>An explicit <code>queryKey</code> makes identity your responsibility: include a primitive scope token in it and change the key when replacing the source. Do not put a Collection object in the key. See <a href="ssr.html#react-query-identity">Query Identity</a>.</p>
+<h2 id="read-solid-query-data-through-the-accessor">Read Solid query data through the accessor</h2>
+<p>Solid <code>useLiveQuery</code> no longer exposes the deprecated <code>.data</code> alias. Call the returned accessor wherever you read the result:</p>
+<pre data-language="jsx">import { For } from "solid-js"
+import { useLiveQuery } from "@tanstack/solid-db"
+
+const todosQuery = useLiveQuery((q) =&gt; q.from({ todos: todoCollection }))
+
+// Before: &lt;For each={todosQuery.data}&gt;...&lt;/For&gt;
+const TodoList = () =&gt; (
+  &lt;For each={todosQuery()}&gt;{(todo) =&gt; &lt;li&gt;{todo.text}&lt;/li&gt;}&lt;/For&gt;
+)</pre>
+<p>Status fields remain reactive properties, such as <code>todosQuery.isLoading</code>. See the <a href="https://tanstack.com/db/latest/docs/framework/solid/overview">Solid adapter guide</a>.</p>
+<h2 id="remove-the-obsolete-alias-error-import">Remove the obsolete alias error import</h2>
+<p><code>DuplicateAliasInSubqueryError</code> has been removed. Nested queries may reuse an ancestor's alias; aliases must still be unique within one lexical scope. Remove imports and catches for this obsolete error.</p>
+<h2 id="separate-loading-failures-from-sync-problems">Separate loading failures from sync problems</h2>
+<p>Collection <code>status</code> now describes whether data can be shown. After readiness, a network or backend failure keeps the rows and <code>status: 'ready'</code>; the problem appears in <code>health</code>. Local storage failures, a throwing sync function, and internal invariant failures use the new terminal <code>crashed</code> status.</p>
+<p>Live-query hooks no longer expose <code>isError</code>. Replace it with <code>isLoadingError</code> for a failed first load, <code>isCrashed</code> for a crash, and <code>isSyncError</code> for sync problems while ready rows remain visible.</p>
+<p>Update status switches, hook result destructuring, error screens, and retry buttons:</p>
+<table>
+<thead><tr>
+<th>Before</th>
+<th>After</th>
+</tr></thead>
+<tbody>
+<tr>
+<td>Hook <code>isError</code>
+</td>
+<td>
+<code>isLoadingError</code> for a failed first load; <code>isCrashed</code> for a crash</td>
+</tr>
+<tr>
+<td>
+<code>status === 'error'</code> for every failure</td>
+<td>
+<code>error</code> only for a failed first load; <code>crashed</code> for local failure; <code>health</code> for sync problems after readiness</td>
+</tr>
+<tr>
+<td>Hide rows on any sync error</td>
+<td>Keep ready rows visible and use <code>isSyncError</code> for a stale-data banner</td>
+</tr>
+<tr>
+<td>Query Collection <code>utils.lastError</code>, <code>utils.isError</code>, <code>utils.errorCount</code>
+</td>
+<td>Read <code>collection.health</code> or the hook's <code>health</code> tree</td>
+</tr>
+<tr>
+<td>Query Collection <code>utils.clearError()</code>
+</td>
+<td>
+<code>collection.reload()</code> for a failed first load; <code>utils.refetch({ throwOnError: true })</code> to retry a fetch and observe rejection</td>
+</tr>
+<tr>
+<td>Infinite hook <code>error</code> in React, Preact, Vue, or Svelte</td>
+<td>Read the root node's <code>health.error</code> (through a ref in Vue)</td>
+</tr>
+</tbody>
+</table>
+<p><code>isSyncError</code> is true when the query is ready and any node in its health tree has a problem. Each source alias has a node: <code>failureReason</code> means the adapter is still trying, and <code>error</code> means it stopped. On the query's own node, <code>error</code> can also mean a request for more data failed. <code>findProblems(health)</code> from <code>@tanstack/db</code> finds the nodes with problems. A problem's <code>cause</code> preserves the reported value; its <code>errors</code> array lists failures still open, oldest first. Do not treat that array's length as a count of all failed fetches.</p>
+<p><code>fetchNextPage()</code> still resolves when a page load fails. Inspect <code>health</code> afterward; catching its promise does not detect a failed page load. <code>useLiveSuspenseQuery</code> throws for a failed first load or a crash. Sync problems after readiness stay in <code>health</code> and do not reach the error boundary. See <a href="error-handling.html#loading-and-sync-errors">Loading and Sync Errors</a>.</p>
+<p>Effects also keep running through sync problems after their initial load. Move handling of those problems from <code>onSourceError</code> to <code>onHealthChange</code>. <code>onSourceError</code> still ends the Effect on a failed first load, crash, or failed load that the Effect needs.</p>
+<h3 id="retry-with-reload-and-update-cleanup-calls">Retry with <code>reload()</code> and update cleanup calls</h3>
+<p>For a failed load or a stopped sync adapter, replace cleanup-and-preload retry code with <code>reload()</code>:</p>
+<pre data-language="typescript">// Before
+await todosQuery.cleanup()
+await todoCollection.cleanup()
+await todosQuery.preload()
+
+// After
+await todosQuery.reload()</pre>
+<p>A live query reloads errored sources recursively, then retries its own error when needed. Existing rows, status, and error stay visible while it reloads; check <code>health.reloading</code> for progress. A failed reload rejects. A local-only Collection's reload preserves its rows and does not reset them to <code>initialData</code>.</p>
+<p><code>cleanup()</code> now rejects with <code>CollectionHasSubscribersError</code> if an active live query or Effect reads the Collection. Unmount or dispose those readers first, or use <code>await collection.cleanup({ dependents: true })</code> to end them. This ends the dependents; mount or create them again after restarting. Inspect <code>collection.subscribers</code> to find them. Raw <code>subscribeChanges()</code> subscriptions do not block cleanup and are not ended by it. New subscriptions and deferred acquisition resumption throw while cleanup is in progress; wait for cleanup to settle before restarting.</p>
+<p>A crashed Collection cannot reload. Recover with <code>await collection.cleanup({ dependents: true })</code>, then start it again, for example with <code>await collection.preload()</code>, and recreate its readers. Cleanup discards its rows. For a closed IndexedDB connection, create a new connection and affected Collections. See <a href="error-handling.html#when-a-collection-crashes">When a Collection crashes</a>.</p>
+<h2 id="prepare-ssr-data-explicitly">Prepare SSR data explicitly</h2>
+<p>An ordinary server hook can render empty/loading state without preloading. Rendering rows or readiness now requires a matching <code>preloadLiveQuery()</code> or explicit preparation of its source Collections. Another query incidentally warming the same source is insufficient and now throws with preparation guidance. Streaming Suspense prepares its own result.</p>
+<p>Share a config object between the loader and the hook:</p>
+<pre data-language="jsx">import { eq, type InitialQueryBuilder } from '@tanstack/db'
+import { useLiveQuery } from '@tanstack/react-db'
+
+const openTodos = {
+  query: (q: InitialQueryBuilder) =&gt; q.from({ todo: todoCollection })
+    .where(({ todo }) =&gt; eq(todo.status, 'open')),
+}
+
+// In the server loader:
+await dbClient.preloadLiveQuery(openTodos)
+
+// In the component:
+const { data } = useLiveQuery(openTodos)</pre>
+<p>Keep the input form consistent: <code>useLiveQuery(openTodos.query)</code> currently has a different identity from <code>useLiveQuery(openTodos)</code>. If using an explicit <code>queryKey</code>, use the same key and query configuration in the preload and hook. For infinite queries, the identity also includes the initial limit and offset: preload the first window with <code>limit(pageSize + 1).offset(0)</code> to include its one-row peek. See <a href="ssr.html#prepare-every-server-snapshot">Prepare every server snapshot</a>.</p>
+<p>Create manual indexes when initializing the request or browser client, before preloading or rendering queries that depend on them. Installing an index inside the sync callback can be too late for query compilation. See <a href="ssr.html#indexes-before-query-compilation">Indexes before query compilation</a>.</p>
+<p>Svelte roots initialized with <code>hydrate()</code> must mark their provider:</p>
+<pre data-language="svelte">&lt;DbProvider {client} hydrating&gt;
+  &lt;Todos /&gt;
+&lt;/DbProvider&gt;</pre>
+<p>Nested providers inherit <code>hydrating</code>, and each provider clears it after mount. This also applies to hooks that receive <code>client</code> explicitly. Omit it for a root created with <code>mount()</code>. It preserves each reader's server snapshot through hydration, even when browser data has already changed. See <a href="ssr.html#svelte">Svelte SSR</a>.</p>
+<h3 id="treat-hydrated-rows-as-provisional-seeds">Treat hydrated rows as provisional seeds</h3>
+<p><code>DbClient</code> hydration and <code>initialData</code> supply provisional rows. A source's first insert for a seeded key replaces that seed, including its row metadata; an insert without metadata clears the seed's metadata. An update merges over the seed unless the adapter uses <code>rowUpdateMode: 'full'</code>.</p>
+<p>A later hydration seed cannot overwrite source-written row data or metadata, or restore a key the source deleted or truncated. Row data and row metadata are tracked separately, so a seed may still supply metadata when the source wrote only the row data. For row data or metadata the source has not written, the latest seed wins. Persisted cache rows also remain provisional to later <code>DbClient</code> seeds, including after a storage reload from another tab. See <a href="ssr.html#initial-data">Initial Data</a>.</p>
+<h2 id="await-query-collection-direct-writes">Await Query Collection direct writes</h2>
+<p><code>writeInsert</code>, <code>writeUpdate</code>, <code>writeDelete</code>, <code>writeUpsert</code>, and <code>writeBatch</code> now return promises whose validation errors reject. Catch errors from an awaited write, including <code>DuplicateKeySyncError</code> when <code>writeInsert</code> uses an existing key in a persisted Collection:</p>
+<pre data-language="typescript">try {
+  await todosCollection.utils.writeInsert(todo)
+} catch (error) {
+  // Handle the rejected write.
+}</pre>
+<p>Direct writes update Collection and Query cache rows where the write can be represented. Call <code>await todosCollection.utils.refetch()</code> when you need current server rows. Mutation handlers require explicit synchronization as described above. Use TanStack Query Core 5.90.15 or later for post-write refetch replacement and error recovery. See <a href="../collections/query-collection.html#direct-writes">Direct Writes</a>.</p>
+<h2 id="update-custom-sync-adapters">Update custom sync adapters</h2>
+<ul>
+<li>Remove the <code>immediate</code> argument from <code>begin({ immediate: true })</code> in sync callbacks. Call <code>begin()</code> instead. Sync writes made while a mutation persists now queue behind it; code must not rely on them appearing immediately.</li>
+<li>Replace <code>markError(error)</code> with <code>fail(error)</code> when the adapter stops trying. Before the run's first <code>markReady()</code>, this fails loading; afterward it keeps ready rows and records <code>health.error</code>. Retry a failed run with <code>reload()</code>.</li>
+<li>While retrying the first load, call neither <code>fail</code> nor <code>reportError</code>. After the run's first <code>markReady()</code>, use <code>reportError(error)</code> while retrying, and <code>reportHealthy()</code> on recovery. Both throw before the run is ready or after <code>fail()</code>. Use <code>reportHealthy(error)</code> to clear just one reported failure if other independent failures remain. Stop the run's work after <code>fail()</code>; later writes and health reports are invalid. Repeated <code>markReady()</code> and <code>fail()</code> calls in the same run do nothing.</li>
+<li>Track readiness inside each <code>sync</code> invocation. During a reload, <code>collection.status</code> still describes the previous run and cannot tell you whether the new run has reached its first ready.</li>
+<li>When keeping rows during reload, update existing keys and explicitly delete removed rows. Inserting an existing key with a changed value throws <code>DuplicateKeySyncError</code>. A partial on-demand <code>loadSubset</code> result must never claim to be a full snapshot. Use <code>begin({ snapshot: true })</code> or <code>truncate()</code> only for a complete authoritative replacement. Honor the load's <code>signal</code>: aborted loads no longer hold readiness, and core ignores their later promise results.</li>
+<li>Treat a synchronous <code>loadSubset</code> throw like a rejected load. Core keeps its logical demand and calls <code>unloadSubset</code> when that demand is released. Ensure <code>unloadSubset</code> can clean up partially initialized or failed loads.</li>
+<li>Sync metadata reads now include the source's own committed writes that an optimistic transaction still holds, followed by its open transactions. This applies to <code>metadata.row.get</code>, <code>metadata.collection.get</code>, and <code>metadata.collection.list</code>. Do not treat these reads as proof that the writes are publicly visible; commit receipts still establish application.</li>
+<li>With <code>rowUpdateMode: 'full'</code>, supply a complete replacement row. Persistence now replaces the stored row too, so fields omitted from an update no longer return after a restart. Use <code>partial</code> for updates that should merge fields.</li>
+</ul>
+<p>See <a href="error-handling.html#for-sync-adapter-authors">For sync adapter authors</a> for an example and the full reload contract.</p>
+<h2 id="update-persistence-integrations-and-browser-assets">Update persistence integrations and browser assets</h2>
+<ul>
+<li>Custom SQLite <code>PersistenceAdapter</code> implementations must implement <code>loadResumeSnapshot</code>. A custom sync wrapper must forward <code>metadata.persistence</code> unchanged. When metadata is present, its <code>persistence</code> field is required and is <code>null</code> when there is no persistence capability.</li>
+<li>Lower-level SQLite adapter data operations now take an explicit <code>PersistedStorageTarget</code>, such as <code>eagerStorageTarget(collectionId)</code> or a claim-bound <code>managedStorageTarget(storageCollectionId, claimId)</code>, instead of a bare Collection ID. Ordinary Collection configuration does not need a target.</li>
+<li>Keep Electron persistence code in the main and renderer processes on matching package versions; mixed IPC protocol versions fail closed.</li>
+<li>
+<code>openBrowserWASQLiteOPFSDatabase</code> now rejects if opening takes more than 30 seconds. Set <code>timeoutMs: 0</code> only if the previous unlimited wait is required.</li>
+<li>If a custom React Native op-sqlite wrapper returns ambiguous bare arrays, set <code>arrayResultMode</code> to <code>rows</code> or <code>statement-results</code>. These arrays now reject without an explicit mode.</li>
+<li>Local persisted Collections without a <code>sync</code> option reserve the utility names <code>acceptMutations</code>, <code>getLeadershipState</code>, and <code>forceReloadSubset</code>. Rename custom utilities with those names. <code>persistedCollectionOptions</code> now throws <code>InvalidPersistedCollectionConfigError</code> for them, even when inherited or set to <code>undefined</code>. Collections with a <code>sync</code> option keep their adapter utilities.</li>
+</ul>
+<p>Browser SQLite now ships <code>wa-sqlite.wasm</code> separately from its OPFS worker. Deploy both emitted assets. Vite, webpack 5, and Next.js include them automatically; ordinary app setup needs no asset copying or WASM URL option.</p>
+<p>In Vite development, pre-bundled installs reached only through another library or an npm alias may fail to resolve the asset package. Multiple installed versions can select a mismatched worker. If opening rejects with <code>PersistenceUnavailableError</code> in these cases, exclude the package from pre-bundling:</p>
+<pre data-language="typescript">// vite.config.ts
+export default defineConfig({
+  optimizeDeps: {
+    exclude: ['@tanstack/browser-db-sqlite-persistence'],
+  },
+})</pre>
+<p>For an npm alias, list the alias used by the importing code instead. The same exclusion is needed if the database opens inside a worker or the page's Vite client has no script <code>src</code>. See the <a href="https://github.com/TanStack/db/tree/main/packages/browser-db-sqlite-persistence#notes" target="_blank" rel="noopener">Browser SQLite runtime notes</a>.</p>
+<h2 id="review-query-windows-joins-and-aggregates">Review query windows, joins, and aggregates</h2>
+<ul>
+<li>An ordered <code>findOne</code> keeps its compiled limit of one, or zero after <code>.limit(0).findOne()</code>. <code>setWindow</code> may move its offset but cannot change its limit. An unordered <code>findOne</code> stays at offset zero. Move to an ordered, limited multi-row query if the result needs a larger or movable window. <code>setWindow</code> controls only the outer query's own window, not a window inside a subquery or include.</li>
+<li>Joined row keys now use JSON arrays of source keys, with <code>null</code> for a missing side. Code that constructs a key to call <code>collection.get()</code> must use the new format. Reading the published row's <code>$key</code> avoids reconstructing it, especially for non-finite numeric keys.</li>
+<li>Aggregate validation also applies to queries without <code>groupBy</code>, source fields inside expressions that mix aggregate and non-aggregate values, and <code>having</code>. These cases could pass validation in 0.9.2. Aggregate each source field or include it in <code>groupBy</code> to avoid <code>NonAggregateExpressionNotInGroupByError</code>. Nested includes inside a grouped or aggregate select now throw as well.</li>
+<li>Clean up the owning live query rather than calling <code>cleanup()</code> on one of its included child Collections. The child cleanup now rejects because several parent rows can share that Collection.</li>
+</ul>
+<h2 id="use-string-or-number-keys-throughout">Use string or number keys throughout</h2>
+<p><code>sync.write</code> now enforces the same key restriction as optimistic writes: <code>getKey</code> must return a string or number. An undefined key throws <code>UndefinedKeyError</code>; other invalid keys throw <code>InvalidKeyError</code>. Convert boolean, bigint, nullable, or compound identifiers to a stable string or number in your adapter's <code>getKey</code>.</p>
+<p>Single-field grouped results now encode <code>null</code>, <code>undefined</code>, boolean, and bigint group values as string keys. String and number group values keep their keys, except strings beginning with the reserved <code>\u0000tanstack-db:</code> prefix, which are encoded too. Read the published row's <code>$key</code> when retrieving a group; do not reconstruct a key from its grouping value. A custom live-query <code>getKey</code> still overrides the default. See <a href="live-queries.html#groupby-and-aggregations">groupBy and Aggregations</a>.</p>
+<p><code>SortedMap</code> is no longer exported from <code>@tanstack/db</code>. Remove imports of this internal ordered map; use public Collection reads or an application-owned map.</p>
+<h2 id="check-stricter-inputs-and-adapter-requirements">Check stricter inputs and adapter requirements</h2>
+<ul>
+<li>A custom index <code>compareFn</code> or collation <code>compare</code> must return a number other than <code>NaN</code>. Invalid comparator results now throw instead of silently misordering an index.</li>
+<li>Browser development builds now detect two loaded copies of <code>@tanstack/db</code> and throw <code>DuplicateDbInstanceError</code>. Deduplicate the package if the check appears after upgrading.</li>
+<li>Pass fresh persisted or LocalStorage sync options to each direct <code>createCollection</code> call. Reusing mutable options across Collections now rejects. Reusable <code>DbClient</code> descriptors are unaffected.</li>
+<li>
+<code>Collection.update</code> keys must match the Collection's declared key type. Narrow possibly undefined keys, and use the branded key type if the Collection declares one. Reusable <code>Ref&lt;T&gt;</code> helpers that require virtual row metadata should set their third type parameter to <code>true</code>.</li>
+<li>Upgrade to PowerSync 2 before updating <code>@tanstack/powersync-db-collection</code>, and to RxDB 17 before updating <code>@tanstack/rxdb-db-collection</code>.</li>
+<li>Vue live-query <code>data.value</code> is a snapshot. Read <code>data.value</code> again to get later rows instead of keeping a previously read array. If a changed query fails to compile, the hook no longer displays the previous query's rows.</li>
+<li>A default auto-committed offline transaction accepts only its first <code>mutate()</code> call. Create a new offline transaction for each later write; calling <code>mutate()</code> again on the committed transaction now throws <code>TransactionNotPendingMutateError</code>.</li>
+<li>If you import <code>@tanstack/db-ivm</code> directly, update removed operator imports. The old join helpers become <code>join(other, type)</code>; use <code>orderByWithFractionalIndex</code> or <code>groupedOrderByWithFractionalIndex</code> in place of the removed ordering helpers. See the <a href="https://github.com/TanStack/db/blob/main/packages/db-ivm/CHANGELOG.md#020" target="_blank" rel="noopener">0.2.0 release notes</a> for the full list.</li>
+</ul>
+<p>Production error messages now contain a short code and a link to the <a href="../errors.html">error reference</a>. Code that compared the old message text should use error classes, names, or fields instead. The development messages remain descriptive.</p>
+<h2 id="update-custom-framework-adapters">Update custom framework adapters</h2>
+<p>If you maintain a framework adapter using the unstable window-controller exports from 0.9.2, replace helpers such as <code>resolveLiveQueryWindowInput</code> and <code>createLiveQueryWindowController</code> with <code>bindLiveQueryWindow</code> for the shared infinite-query binding. Ordinary apps using the first-party hooks do not need this change.</p>
+<h2 id="optional-new-features">Optional new features</h2>
+<h3 id="enable-pooling-for-screens-with-many-live-queries">Enable pooling for screens with many live queries</h3>
+<p>Pooling is a new performance option for screens with dozens or more live queries of the same shape, such as one query per list row. Eligible queries share work instead of compiling a separate graph for each query. To enable it, pass the exported <code>pooledLiveQueries</code> value in the query config:</p>
+<pre data-language="jsx">import { eq, pooledLiveQueries } from '@tanstack/db'
+import { useLiveQuery } from '@tanstack/react-db'
+
+useLiveQuery({
+  query: (q) =&gt; q.from({ todo: todoCollection })
+    .where(({ todo }) =&gt; eq(todo.listId, listId)),
+  pool: pooledLiveQueries,
+})</pre>
+<p>Pooling supports queries that filter one eager source with <code>eq(field, literal)</code>. Omit <code>pool</code> to keep each query independent. Results are the same either way. Suspense queries and queries backed by a <code>DbClient</code> do not pool. Angular's <code>{ params, query }</code> form accepts the same <code>pool</code> value. See <a href="live-queries.html#pooled-live-queries">Pooled Live Queries</a>.</p>
+<h3 id="explore-storage-options">Explore storage options</h3>
+<p>IndexedDB Collections are new since 0.9.2. Import <code>createIndexedDB</code> and <code>indexedDBCollectionOptions</code> from <code>@tanstack/db</code> to use them. See the <a href="../collections/indexed-db-collection.html">IndexedDB Collection guide</a>.</p>
+<p>SQLite persistence has a new <code>initialRender</code> option for rendering restored data when the network is slow or unavailable. See <a href="sqlite-persistence.html#render-after-sqlite-restore">Render after SQLite restore</a> and <a href="sqlite-persistence.html#on-demand-collections-offline">On-demand Collections offline</a> for configuration and limits.</p><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; 2021-present Tanner Linsley<br>Licensed under the MIT License.<br>
+    <a href="https://tanstack.com/db/latest/docs/guides/migrate-to-1-0-rc" class="_attribution-link">https://tanstack.com/db/latest/docs/guides/migrate-to-1-0-rc</a>
+  </p>
+</div>

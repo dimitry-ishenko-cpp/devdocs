@@ -1,5 +1,49 @@
 <h1 class="wp-block-wporg-code-reference-title">WP_HTML_Tag_Processor::base_class_next_token(): <span class="return-type">bool</span>
-</h1> <section><p>Internal method which finds the next token in the HTML document.</p> </section> <section><h2 id="description">Description</h2> <p>This method is a protected internal function which implements the logic for finding the next token in a document. It exists so that the parser can update its state without affecting the location of the cursor in the document and without triggering subclass methods for things like <code>next_token()</code>, e.g. when applying patches before searching for the next token.</p> </section> <section><h2 id="return">Return</h2> <span class="return-type">bool</span> Whether a token was parsed.</section> <section><h2 id="source">Source</h2> <pre class="wp-block-code" data-start="953" aria-label="Function source code" data-language="php"><code id="wporg-source-code" lang="php" class="language-php line-numbers"> */
+</h1> <section><p>Internal method which finds the next token in the HTML document.</p> </section> <section><h2 id="description">Description</h2> <p>This method is a protected internal function which implements the logic for finding the next token in a document. It exists so that the parser can update its state without affecting the location of the cursor in the document and without triggering subclass methods for things like <code>next_token()</code>, e.g. when applying patches before searching for the next token.</p></section> <section><h2 id="return">Return</h2> <span class="return-type">bool</span> Whether a token was parsed.</section> <section><h2 id="source">Source</h2> <pre class="wp-block-code" data-start="953" aria-label="Function source code" data-language="php"><code id="wporg-source-code" lang="php" class="language-php line-numbers"> *
+ * An HTML document can be viewed as a stream of tokens,
+ * where tokens are things like HTML tags, HTML comments,
+ * text nodes, etc. This method finds the next token in
+ * the HTML document and returns whether it found one.
+ *
+ * If it starts parsing a token and reaches the end of the
+ * document then it will seek to the start of the last
+ * token and pause, returning `false` to indicate that it
+ * failed to find a complete token.
+ *
+ * Possible token types, based on the HTML specification:
+ *
+ *  - an HTML tag, whether opening, closing, or void.
+ *  - a text node - the plaintext inside tags.
+ *  - an HTML comment.
+ *  - a DOCTYPE declaration.
+ *  - an HTML processing instruction, e.g. `&lt;?pi …data?&gt;`.
+ *
+ * @since 6.5.0
+ * @since 6.7.0 Recognizes CDATA sections within foreign content.
+ * @since 7.1.0 Recognizes processing instructions.
+ *
+ * @return bool Whether a token was parsed.
+ *
+ * @phpstan-impure
+ */
+public function next_token(): bool {
+	return $this-&gt;base_class_next_token();
+}
+
+/**
+ * Internal method which finds the next token in the HTML document.
+ *
+ * This method is a protected internal function which implements the logic for
+ * finding the next token in a document. It exists so that the parser can update
+ * its state without affecting the location of the cursor in the document and
+ * without triggering subclass methods for things like `next_token()`, e.g. when
+ * applying patches before searching for the next token.
+ *
+ * @since 6.5.0
+ * @ignore
+ *
+ * @return bool Whether a token was parsed.
+ */
 private function base_class_next_token(): bool {
 	$was_at = $this-&gt;bytes_already_parsed;
 	$this-&gt;after_tag();
@@ -110,6 +154,11 @@ private function base_class_next_token(): bool {
 		return true;
 	}
 
+	// Leave the contents of an ignored special atomic element to be parsed as markup.
+	if ( true !== $this-&gt;inserts_special_atomic_elements &amp;&amp; $tag_name !== $this-&gt;inserts_special_atomic_elements ) {
+		return true;
+	}
+
 	/*
 	 * There are certain elements whose children are not DATA but are instead
 	 * RCDATA or RAWTEXT. These cannot contain other elements, and the contents
@@ -122,14 +171,15 @@ private function base_class_next_token(): bool {
 	 *
 	 * Preserve the opening tag pointers, as these will be overwritten
 	 * when finding the closing tag. They will be reset after finding
-	 * the closing to tag to point to the opening of the special atomic
+	 * the closing tag to point to the opening of the special atomic
 	 * tag sequence.
 	 */
-	$tag_name_starts_at   = $this-&gt;tag_name_starts_at;
-	$tag_name_length      = $this-&gt;tag_name_length;
-	$tag_ends_at          = $this-&gt;token_starts_at + $this-&gt;token_length;
-	$attributes           = $this-&gt;attributes;
-	$duplicate_attributes = $this-&gt;duplicate_attributes;
+	$tag_name_starts_at    = $this-&gt;tag_name_starts_at;
+	$tag_name_length       = $this-&gt;tag_name_length;
+	$tag_ends_at           = $this-&gt;token_starts_at + $this-&gt;token_length;
+	$has_self_closing_flag = $this-&gt;has_self_closing_flag;
+	$attributes            = $this-&gt;attributes;
+	$duplicate_attributes  = $this-&gt;duplicate_attributes;
 
 	// Find the closing tag if necessary.
 	switch ( $tag_name ) {
@@ -139,58 +189,8 @@ private function base_class_next_token(): bool {
 
 		case 'TEXTAREA':
 		case 'TITLE':
-			$found_closer = $this-&gt;skip_rcdata( $tag_name );
-			break;
-
-		/*
-		 * In the browser this list would include the NOSCRIPT element,
-		 * but the Tag Processor is an environment with the scripting
-		 * flag disabled, meaning that it needs to descend into the
-		 * NOSCRIPT element to be able to properly process what will be
-		 * sent to a browser.
-		 *
-		 * Note that this rule makes HTML5 syntax incompatible with XML,
-		 * because the parsing of this token depends on client application.
-		 * The NOSCRIPT element cannot be represented in the XHTML syntax.
-		 */
-		case 'IFRAME':
-		case 'NOEMBED':
-		case 'NOFRAMES':
-		case 'STYLE':
-		case 'XMP':
-			$found_closer = $this-&gt;skip_rawtext( $tag_name );
-			break;
-
-		// No other tags should be treated in their entirety here.
-		default:
-			return true;
-	}
-
-	if ( ! $found_closer ) {
-		$this-&gt;parser_state         = self::STATE_INCOMPLETE_INPUT;
-		$this-&gt;bytes_already_parsed = $was_at;
-		return false;
-	}
-
-	/*
-	 * The values here look like they reference the opening tag but they reference
-	 * the closing tag instead. This is why the opening tag values were stored
-	 * above in a variable. It reads confusingly here, but that's because the
-	 * functions that skip the contents have moved all the internal cursors past
-	 * the inner content of the tag.
-	 */
-	$this-&gt;token_starts_at      = $was_at;
-	$this-&gt;token_length         = $this-&gt;bytes_already_parsed - $this-&gt;token_starts_at;
-	$this-&gt;text_starts_at       = $tag_ends_at;
-	$this-&gt;text_length          = $this-&gt;tag_name_starts_at - $this-&gt;text_starts_at;
-	$this-&gt;tag_name_starts_at   = $tag_name_starts_at;
-	$this-&gt;tag_name_length      = $tag_name_length;
-	$this-&gt;attributes           = $attributes;
-	$this-&gt;duplicate_attributes = $duplicate_attributes;
-
-	return true;
 </code></pre>
-<p class="wporg-dot-link-list"><a href="https://developer.wordpress.org/reference/files/wp-includes/html-api/class-wp-html-tag-processor.php/">View all references</a> <a href="https://core.trac.wordpress.org/browser/tags/7.0/src/wp-includes/html-api/class-wp-html-tag-processor.php#L953">View on Trac</a> <a href="https://github.com/WordPress/wordpress-develop/blob/7.0/src/wp-includes/html-api/class-wp-html-tag-processor.php#L953-L1142">View on GitHub</a></p></section> <section><h2 id="changelog">Changelog</h2> <section style="margin-top:var(--wp--preset--spacing--20)"><figure class="wp-block-table "><table>
+<p class="wporg-dot-link-list"><a href="https://developer.wordpress.org/reference/file/wp-includes/html-api/class-wp-html-tag-processor.php/">View all references</a> <a href="https://core.trac.wordpress.org/browser/tags/7.2/src/wp-includes/html-api/class-wp-html-tag-processor.php#L953">View on Trac</a> <a href="https://github.com/WordPress/wordpress-develop/blob/7.2/src/wp-includes/html-api/class-wp-html-tag-processor.php#L953-L1142">View on GitHub</a></p></section> <section><h2 id="changelog">Changelog</h2> <section style="margin-top:var(--wp--preset--spacing--20)"><figure class="wp-block-table "><table>
 <thead><tr>
 <th scope="col">Version</th>
 <th scope="col">Description</th>

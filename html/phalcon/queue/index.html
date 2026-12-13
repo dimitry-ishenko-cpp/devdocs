@@ -1,0 +1,174 @@
+<h1>Queue Component</h1>
+<h2 id="overview">Overview</h2> <p>The <code>Phalcon\Queue</code> namespace provides a first-class queue / messaging component with a pluggable adapter layer. Its interface surface is modeled on the JMS-style <a href="https://github.com/queue-interop/queue-interop">queue-interop</a> contract set, so producers, consumers and messages are addressed through small, transport-agnostic interfaces. Application code is written once against those interfaces and the transport is swapped through configuration.</p> <p>A curated set of built-in adapters (Memory, Stream, Redis and Beanstalk) lets you start without any external transport, and the factories follow the same conventions as <a href="../storage/index.html">Phalcon\Storage</a> and <a href="../cache/index.html">Phalcon\Cache</a> so the shape is immediately familiar.</p> <p>The moving parts:</p> <ul> <li>
+<strong>Context</strong> - a session/connection to a transport; the factory for everything else.</li> <li>
+<strong>Destination</strong> - a <code>Queue</code> (point-to-point) or a <code>Topic</code> (publish/subscribe).</li> <li>
+<strong>Producer</strong> - sends messages to a destination.</li> <li>
+<strong>Consumer</strong> - receives messages from a queue.</li> <li>
+<strong>Message</strong> - the payload plus its properties, headers and metadata.</li> <li>
+<strong>Processor</strong> - your handler for a single message; returns <code>ACK</code>, <code>REJECT</code> or <code>REQUEUE</code>.</li> </ul> <h2 id="quick-start">Quick start</h2> <p>A queue worker is the main use case: enqueue messages, then run a long-running process that pulls them and hands each to your code. Write a <code>Processor</code> for the work, bind it to a queue, and run it inside a <code>Worker</code>.</p> <p>A processor handles one message and returns <code>ACK</code>, <code>REJECT</code> or <code>REQUEUE</code>:</p> <figure data-nb-lang="php"><pre data-language="php" data-nb-lang="php">&lt;?php
+
+use Phalcon\Contracts\Queue\Context;
+use Phalcon\Contracts\Queue\Message;
+use Phalcon\Contracts\Queue\Processor;
+
+class SendEmailProcessor implements Processor
+{
+    public function process(Message $message, Context $context): string
+    {
+        $payload = json_decode($message-&gt;getBody(), true);
+
+        if (!isset($payload['to'])) {
+            return Processor::REJECT;   // malformed - drop it, no redelivery
+        }
+
+        try {
+            // ... the real work ...
+            // $this-&gt;mailer-&gt;send($payload['to'], $payload['subject'], $payload['body']);
+        } catch (\Throwable $exception) {
+            return Processor::REQUEUE;  // transient failure - put it back
+        }
+
+        return Processor::ACK;          // handled - remove it
+    }
+}</pre></figure> <p>A worker drains the queue, calling the processor for each message and stopping on a lifetime bound or a signal:</p> <figure data-nb-lang="php"><pre data-language="php" data-nb-lang="php">&lt;?php
+
+use Phalcon\Queue\Adapter\Redis\RedisConnectionFactory;
+use Phalcon\Queue\Consumer\QueueConsumer;
+use Phalcon\Queue\Consumer\Worker;
+use Phalcon\Queue\Consumer\WorkerOptions;
+
+// Build the Redis-backed context.
+$context = (new RedisConnectionFactory([
+    'host'   =&gt; '127.0.0.1',
+    'port'   =&gt; 6379,
+    'prefix' =&gt; 'phalcon_queue:',
+]))-&gt;createContext();
+
+// Bind each queue to the processor that drains it.
+$consumer = new QueueConsumer($context);
+$consumer-&gt;bind(
+    $context-&gt;createQueue('emails'),
+    new SendEmailProcessor()
+);
+
+// Stop after 1000 messages, one hour, or 128 MB - whichever comes first.
+$options = new WorkerOptions(
+    1000, // maxMessages
+    3600, // maxSeconds
+    128,  // maxMemory (MB)
+    30    // jitter (seconds)
+);
+
+$processed = (new Worker($consumer, $options))-&gt;run();
+
+echo $processed . ' messages processed' . PHP_EOL;</pre></figure> <p>Enqueue work from anywhere in the application:</p> <figure data-nb-lang="php"><pre data-language="php" data-nb-lang="php">&lt;?php
+
+use Phalcon\Queue\Adapter\Redis\RedisConnectionFactory;
+
+$context = (new RedisConnectionFactory(['host' =&gt; '127.0.0.1']))-&gt;createContext();
+$queue   = $context-&gt;createQueue('emails');
+
+$context-&gt;createProducer()-&gt;send(
+    $queue,
+    $context-&gt;createMessage(
+        json_encode([
+            'to'      =&gt; 'someone@example.com',
+            'subject' =&gt; 'Welcome',
+            'body'    =&gt; 'Thanks for signing up.',
+        ])
+    )
+);</pre></figure> <p>The example uses Redis; change the adapter to switch transport (see <a href="#adapters">Adapters</a>), or use the Memory adapter to run it with no external services. <a href="#consumer">Consumer</a> documents the processor semantics, worker lifetime options, scaling, the CLI task and events.</p> <h2 id="contracts">Contracts</h2> <p>The contracts live in the <code>Phalcon\Contracts\Queue</code> namespace and are pure interfaces.</p> <div><table> <thead> <tr> <th>Interface</th> <th>Purpose</th> </tr> </thead> <tbody> <tr> <td><code>ConnectionFactory</code></td> <td>Builds a <code>Context</code>; the entry point of every adapter.</td> </tr> <tr> <td><code>Context</code></td> <td>A transport session; factory for messages, destinations, producers and consumers.</td> </tr> <tr> <td><code>Destination</code></td> <td>Marker for a message destination (<code>Queue</code> or <code>Topic</code>).</td> </tr> <tr> <td><code>Queue</code></td> <td>A point-to-point destination (<code>getQueueName()</code>).</td> </tr> <tr> <td><code>Topic</code></td> <td>A publish/subscribe destination (<code>getTopicName()</code>).</td> </tr> <tr> <td><code>Message</code></td> <td>Body, application properties, transport headers and messaging metadata.</td> </tr> <tr> <td><code>Producer</code></td> <td>Sends messages; supports delivery delay, priority and time to live.</td> </tr> <tr> <td><code>Consumer</code></td> <td>Receives, acknowledges and rejects messages from a single queue.</td> </tr> <tr> <td><code>SubscriptionConsumer</code></td> <td>Consumes from several queues at once via callbacks.</td> </tr> <tr> <td><code>Processor</code></td> <td>Handles one message; returns <code>ACK</code> / <code>REJECT</code> / <code>REQUEUE</code>.</td> </tr> <tr> <td><code>VisibilityAware</code></td> <td>Marker for consumers that support a visibility timeout.</td> </tr> <tr> <td><code>Inspectable</code></td> <td>Marker for transports that can report per-queue statistics (<code>getStats()</code>).</td> </tr> </tbody> </table></div> <h3 id="processor-return-values">Processor return values</h3> <p><code>Phalcon\Contracts\Queue\Processor</code> exposes three constants that a processor returns to tell the consumer what to do with the message:</p> <div><table> <thead> <tr> <th>Constant</th> <th>Value</th> <th>Meaning</th> </tr> </thead> <tbody> <tr> <td><code>Processor::ACK</code></td> <td><code>enqueue.ack</code></td> <td>The message was handled; remove it.</td> </tr> <tr> <td><code>Processor::REJECT</code></td> <td><code>enqueue.reject</code></td> <td>Discard the message.</td> </tr> <tr> <td><code>Processor::REQUEUE</code></td> <td><code>enqueue.requeue</code></td> <td>Put the message back for redelivery.</td> </tr> </tbody> </table></div> <p>The literal values are kept compatible with the wider interop ecosystem.</p> <h2 id="exceptions">Exceptions</h2> <p>Every queue exception implements <code>Phalcon\Queue\Exceptions\QueueThrowable</code>, so all queue errors can be caught with a single type. A concrete <code>Phalcon\Queue\Exceptions\Exception</code> is the base for the typed exceptions below.</p> <div><table> <thead> <tr> <th>Exception</th> <th>Thrown when…</th> </tr> </thead> <tbody> <tr> <td><code>Exception</code></td> <td>Generic queue error; base of all the others.</td> </tr> <tr> <td><code>InvalidDestinationException</code></td> <td>A destination is not valid for the operation.</td> </tr> <tr> <td><code>InvalidMessageException</code></td> <td>A message is not valid for the operation.</td> </tr> <tr> <td><code>DeliveryDelayNotSupportedException</code></td> <td>The transport does not support a delivery delay.</td> </tr> <tr> <td><code>PriorityNotSupportedException</code></td> <td>The transport does not support message priority.</td> </tr> <tr> <td><code>PurgeQueueNotSupportedException</code></td> <td>The transport does not support purging a queue.</td> </tr> <tr> <td><code>SubscriptionConsumerNotSupportedException</code></td> <td>The transport does not support subscription consumers.</td> </tr> <tr> <td><code>TemporaryQueueNotSupportedException</code></td> <td>The transport does not support temporary queues.</td> </tr> <tr> <td><code>TimeToLiveNotSupportedException</code></td> <td>The transport does not support a message time to live.</td> </tr> </tbody> </table></div> <p>Transport connection failures - an unreachable server, a failed authentication, or a database index that cannot be selected - are surfaced as <code>Exception</code>, so they are caught through <code>QueueThrowable</code> like every other queue error.</p> <h2 id="adapters">Adapters</h2> <p>Adapters live under <code>Phalcon\Queue\Adapter</code>. Every adapter ships the same set of classes (<code>ConnectionFactory</code>, <code>Context</code>, <code>Producer</code>, <code>Consumer</code>, <code>Message</code>, <code>SubscriptionConsumer</code>). The <code>Queue</code> and <code>Topic</code> destinations are the shared <code>Phalcon\Queue\Adapter\GenericQueue</code> and <code>Phalcon\Queue\Adapter\GenericTopic</code>, returned by every <code>Context</code> from <code>createQueue()</code> and <code>createTopic()</code>. Shared behavior lives in the <code>Phalcon\Queue\Adapter\Abstract*</code> base classes (<code>AbstractConsumer</code>, <code>AbstractMessage</code> and <code>AbstractSubscriptionConsumer</code>).</p> <p>The server-backed adapters (Stream, Redis and Beanstalk) serialize the message envelope - body, properties and headers - to the transport. On receive the payload is decoded without allowing object instantiation, so a stored entry cannot be used to reconstruct arbitrary PHP objects.</p> <h3 id="memory">Memory</h3> <p><code>Phalcon\Queue\Adapter\Memory</code> is a pure in-process, FIFO transport. The named queues are held by the <code>MemoryContext</code>, so a producer and a consumer created from the <em>same</em> context share them. There is no persistence and no cross-process visibility, which makes it ideal for tests and for in-process fan-out where the producer and consumer run in the same PHP process.</p> <p>Because it needs no external services, it runs the producer and consumer in the same process - useful for tests and for seeing the raw API end to end:</p> <figure data-nb-lang="php"><pre data-language="php" data-nb-lang="php">&lt;?php
+
+use Phalcon\Queue\Adapter\Memory\MemoryConnectionFactory;
+
+$context = (new MemoryConnectionFactory())-&gt;createContext();
+$queue   = $context-&gt;createQueue('emails');
+
+// produce
+$context-&gt;createProducer()-&gt;send(
+    $queue,
+    $context-&gt;createMessage('{"to":"someone@example.com"}')
+);
+
+// consume
+$consumer = $context-&gt;createConsumer($queue);
+$message  = $consumer-&gt;receiveNoWait();
+
+if ($message !== null) {
+    // ... handle $message-&gt;getBody() ...
+    $consumer-&gt;acknowledge($message);
+}</pre></figure> <p>The Memory transport delivers immediately, so it does not support a delivery delay, message priority or a time to live. Calling the matching <code>Producer</code> setter with a non-null value throws the relevant exception (<code>DeliveryDelayNotSupportedException</code>, <code>PriorityNotSupportedException</code> or <code>TimeToLiveNotSupportedException</code>).</p> <h3 id="stream">Stream</h3> <p><code>Phalcon\Queue\Adapter\Stream</code> stores each queue as an append-only file under a configurable directory, using <code>flock</code> for cross-process safety. Unlike Memory it survives process restarts and can be shared between processes on the same host. Each message is one line of <code>base64(serialize(...))</code>; produces use an <code>FILE_APPEND | LOCK_EX</code> write and consumes take the first line under an exclusive lock.</p> <figure data-nb-lang="php"><pre data-language="php" data-nb-lang="php">use Phalcon\Queue\Adapter\Stream\StreamConnectionFactory;
+
+$context = (new StreamConnectionFactory([
+    'storageDir'   =&gt; '/var/data/queues',
+    'pollInterval' =&gt; 200,
+]))-&gt;createContext();</pre></figure> <p>Options: <code>storageDir</code> (defaults to the system temp directory) and <code>pollInterval</code> (milliseconds between poll passes, applied to both the consumer and the subscription consumer, default <code>200</code>). Like Memory, the Stream transport does not support delivery delay, priority or time to live.</p> <aside role="note" aria-label="NOTE"><div>
+<p>NOTE</p>
+<div><p><code>flock</code> is not reliable on NFS; use the Redis adapter for cross-host setups.</p></div>
+</div></aside> <h3 id="redis">Redis</h3> <p><code>Phalcon\Queue\Adapter\Redis</code> is a server-backed transport built on the <code>redis</code> extension. Each queue is a Redis list - messages are <code>LPUSH</code>ed on send and <code>RPOP</code>/<code>BRPOP</code>ed on receive, giving FIFO delivery that is shared across every process and host that connects to the same server.</p> <figure data-nb-lang="php"><pre data-language="php" data-nb-lang="php">use Phalcon\Queue\Adapter\Redis\RedisConnectionFactory;
+
+$context = (new RedisConnectionFactory([
+    'host'   =&gt; '127.0.0.1',
+    'port'   =&gt; 6379,
+    'index'  =&gt; 0,
+    'auth'   =&gt; 'secret',
+    'prefix' =&gt; 'phalcon_queue:',
+]))-&gt;createContext();</pre></figure> <p>Options: <code>host</code> (default <code>127.0.0.1</code>), <code>port</code> (default <code>6379</code>), <code>timeout</code> (connection timeout in seconds), <code>persistent</code>/<code>persistentId</code> (use a persistent connection), <code>auth</code> (a password, or <code>[user, password]</code> for ACL auth), <code>index</code> (database to <code>SELECT</code>), <code>prefix</code> (key prefix for every queue, default <code>phalcon_queue:</code>) and <code>pollInterval</code> (milliseconds between subscription poll passes, default <code>200</code>).</p> <p>Unlike Memory and Stream, the Redis transport <strong>supports a delivery delay</strong>. A delayed message is parked in a companion sorted set (<code>&lt;prefix&gt;&lt;queue&gt;:delayed</code>) scored by its due time, and is promoted into the queue list once due:</p> <figure data-nb-lang="php"><pre data-language="php" data-nb-lang="php">$context-&gt;createProducer()
+    -&gt;setDeliveryDelay(5000) // milliseconds
+    -&gt;send($queue, $context-&gt;createMessage('later'));</pre></figure> <p>The consumer’s blocking <code>receive()</code> uses the native <code>BRPOP</code> (waking once a second to promote due delayed messages) instead of polling. Message priority and time to live are not supported - the matching setters throw <code>PriorityNotSupportedException</code> and <code>TimeToLiveNotSupportedException</code>.</p> <h3 id="beanstalk">Beanstalk</h3> <p><code>Phalcon\Queue\Adapter\Beanstalk</code> talks to a <a href="https://beanstalkd.github.io/">Beanstalkd</a> server over a dependency-free socket client (no extension required). A queue maps to a Beanstalkd <em>tube</em>; producers <code>put</code> jobs on it and consumers <code>reserve</code> them.</p> <figure data-nb-lang="php"><pre data-language="php" data-nb-lang="php">use Phalcon\Queue\Adapter\Beanstalk\BeanstalkConnectionFactory;
+
+$context = (new BeanstalkConnectionFactory([
+    'host' =&gt; '127.0.0.1',
+    'port' =&gt; 11300,
+    'ttr'  =&gt; 86400,
+]))-&gt;createContext();</pre></figure> <p>Options: <code>host</code> (default <code>127.0.0.1</code>), <code>port</code> (default <code>11300</code>), <code>persistent</code> (use a persistent socket), <code>ttr</code> (default time-to-run in seconds for every job, default <code>86400</code>) and <code>pollInterval</code> (milliseconds between subscription poll passes, default <code>200</code>).</p> <p>Beanstalk supports both a <strong>delivery delay</strong> (rounded down to whole seconds - Beanstalkd’s granularity) and <strong>message priority</strong>; it has no message expiry, so time to live is not supported and <code>setTimeToLive()</code> throws <code>TimeToLiveNotSupportedException</code>.</p> <p>A reserved job is not removed until it is acknowledged: <code>acknowledge()</code> deletes it, while <code>reject()</code> releases it back to the tube (with requeue) or buries it. Because Beanstalkd gives every reserved job a time-to-run window, the consumer implements <code>Phalcon\Contracts\Queue\VisibilityAware</code> and exposes <code>touch()</code> to extend that window for long-running work:</p> <figure data-nb-lang="php"><pre data-language="php" data-nb-lang="php">$consumer = $context-&gt;createConsumer($queue);
+$message  = $consumer-&gt;receive();
+
+if ($consumer instanceof \Phalcon\Contracts\Queue\VisibilityAware) {
+    $consumer-&gt;touch($message); // I need more time
+}
+
+$consumer-&gt;acknowledge($message);</pre></figure> <p>The socket client reconnects automatically when the connection to the server is lost. A reconnect replays the session state the consumer established, so the tube it watches - and the tube a producer uses - is restored and consumption continues from the correct tube without any application change.</p> <p><code>BeanstalkContext</code> implements <a href="#contracts"><code>Phalcon\Contracts\Queue\Inspectable</code></a>. Detect the capability with <code>instanceof</code>, then call <code>getStats()</code> with a queue to read the Beanstalkd <code>stats-tube</code> fields for its tube. The read runs on its own short-lived connection, so it never shares the producer socket.</p> <figure data-nb-lang="php"><pre data-language="php" data-nb-lang="php">&lt;?php
+
+use Phalcon\Contracts\Queue\Inspectable;
+use Phalcon\Queue\Adapter\Beanstalk\BeanstalkConnectionFactory;
+
+$context = (new BeanstalkConnectionFactory([
+    'host' =&gt; '127.0.0.1',
+    'port' =&gt; 11300,
+]))-&gt;createContext();
+
+$queue = $context-&gt;createQueue('emails');
+
+if ($context instanceof Inspectable) {
+    $stats = $context-&gt;getStats($queue);
+
+    echo $stats['current-jobs-ready'], PHP_EOL;
+    echo $stats['current-jobs-buried'], PHP_EOL;
+}</pre></figure> <p>The returned array is adapter-native. For Beanstalk it is the full <code>stats-tube</code> field set - <code>current-jobs-ready</code>, <code>current-jobs-reserved</code>, <code>current-jobs-delayed</code>, <code>current-jobs-buried</code>, <code>current-jobs-urgent</code>, <code>total-jobs</code>, the <code>cmd-*</code> counters and the tube-configuration fields - with numeric values cast to <code>int</code> and <code>name</code> kept as a string. The five <code>current-jobs-*</code> backlog keys are always present; an unknown tube (no jobs, not used or watched) reports them as <code>0</code>.</p> <h2 id="consumer">Consumer</h2> <p>The <a href="#quick-start">Quick start</a> shows the full worker flow end to end. This section documents each piece: the <code>Processor</code> you write, the <code>QueueConsumer</code> that dispatches to it, and the <code>Worker</code> that runs the loop. The low-level <code>Consumer</code> - driving the loop yourself, as the <a href="#memory">Memory</a> example does - remains available when you do not want the runner.</p> <h3 id="processor">Processor</h3> <p>A <code>Phalcon\Contracts\Queue\Processor</code> is the unit of work for a single message. Its <code>process()</code> method returns one of the <a href="#processor-return-values"><code>ACK</code> / <code>REJECT</code> / <code>REQUEUE</code></a> constants, which the runner turns into an acknowledge, a discard, or a requeue. A processor that throws is caught and the message is rejected. The Quick start has a complete <code>Processor</code>.</p> <h3 id="queueconsumer">QueueConsumer</h3> <p><code>Phalcon\Queue\Consumer\QueueConsumer</code> binds one or more queues to their processors and drives the consumption loop. It is built from a <code>Context</code>, and <code>bind()</code> registers a queue/processor pair. On each pass it reads the next message from every bound queue and calls the processor; the return value becomes an <code>acknowledge()</code>, a <code>reject()</code> (discard), or a <code>reject()</code> with requeue. A processor that throws is caught and the message is rejected.</p> <p><code>consume()</code> runs the loop until a timeout in milliseconds (<code>0</code> blocks forever). For a process with lifetime limits and signal handling, use a <code>Worker</code> instead.</p> <h3 id="worker">Worker</h3> <p><code>Phalcon\Queue\Consumer\Worker</code> is the operational shell around a <code>QueueConsumer</code>. It runs the loop until a lifetime bound trips, then returns the number of messages processed. With <code>ext-pcntl</code> available it installs handlers for <code>SIGTERM</code>, <code>SIGINT</code> and <code>SIGQUIT</code> and stops gracefully - the message in flight always finishes before the loop ends.</p> <p>The bounds come from <code>Phalcon\Queue\Consumer\WorkerOptions</code>; a value of <code>0</code> means “no limit”. The worker stops on whichever trips first:</p> <ul> <li>
+<code>maxMessages</code> - maximum number of messages to process</li> <li>
+<code>maxSeconds</code> - maximum run time in seconds</li> <li>
+<code>maxMemory</code> - memory ceiling in megabytes</li> <li>
+<code>jitter</code> - seconds added at random to <code>maxSeconds</code>, so a pool of workers does not restart in lockstep</li> </ul> <h3 id="running-multiple-workers">Running multiple workers</h3> <p>One <code>Worker</code> is one process. To process a queue in parallel, run the worker script several times under a process supervisor (systemd, Supervisor, or a container orchestrator). Every worker reads from the same Redis queue as a competing consumer, so each message is delivered to exactly one of them. The lifetime bounds let each process exit periodically to release memory, and <code>jitter</code> staggers those restarts so the pool does not cycle at once.</p> <h3 id="command-line-consumer">Command-line consumer</h3> <p><code>Phalcon\Queue\Cli\ConsumerTask</code> runs a worker from the Phalcon CLI. It reads the context from the <code>queueFactory</code> service and the <code>config-&gt;queue</code> configuration, binds the queue named in the first argument to the processor service named in the second, and runs a <code>Worker</code> whose bounds come from the command options. It is not registered automatically; add it to your own <code>Phalcon\Cli\Console</code>.</p> <figure data-nb-lang="bash"><pre data-language="bash" data-nb-lang="bash">&lt;task&gt; emails sendEmailProcessor \
+    --max-messages=1000 --max-time=3600 --max-memory=128 --jitter=30</pre></figure> <h3 id="events">Events</h3> <p><code>QueueConsumer</code> fires lifecycle events through the events manager, named by the constants on <code>Phalcon\Queue\Consumer\Events</code>: <code>queue:beforeStart</code>, <code>queue:beforeReceive</code>, <code>queue:afterReceive</code>, <code>queue:beforeProcess</code>, <code>queue:afterProcess</code>, <code>queue:processorException</code> and <code>queue:afterEnd</code>. Attach an events manager to add logging or metrics. Returning <code>false</code> from <code>queue:beforeStart</code> prevents the run from starting; returning <code>false</code> from <code>queue:beforeProcess</code> skips the current message.</p> <h2 id="factories">Factories</h2> <p>The factories follow the same conventions as <code>Phalcon\Storage</code> and <code>Phalcon\Cache</code>.</p> <h3 id="adapterfactory">AdapterFactory</h3> <p><code>Phalcon\Queue\AdapterFactory</code> maps an adapter name to its <code>ConnectionFactory</code>:</p> <figure data-nb-lang="php"><pre data-language="php" data-nb-lang="php">use Phalcon\Queue\AdapterFactory;
+
+$adapterFactory    = new AdapterFactory();
+$connectionFactory = $adapterFactory-&gt;newInstance('memory');
+$context           = $connectionFactory-&gt;createContext();</pre></figure> <h3 id="queuefactory">QueueFactory</h3> <p><code>Phalcon\Queue\QueueFactory</code> builds a <code>Context</code> directly from the standard Phalcon config shape (<code>adapter</code> plus an optional <code>options</code> array). It accepts an array or a <code>Phalcon\Config\Config</code> object:</p> <figure data-nb-lang="php"><pre data-language="php" data-nb-lang="php">use Phalcon\Queue\QueueFactory;
+
+$factory = new QueueFactory();
+$context = $factory-&gt;load(
+    [
+        'adapter' =&gt; 'memory',
+        'options' =&gt; [],
+    ]
+);</pre></figure> <h3 id="dependency-injection">Dependency injection</h3> <p><code>Phalcon\Di\FactoryDefault</code> and <code>Phalcon\Di\FactoryDefault\Cli</code> both register a shared <code>queueFactory</code> service, so a context can be built from your application config:</p> <figure data-nb-lang="php"><pre data-language="php" data-nb-lang="php">$context = $di-&gt;get('queueFactory')-&gt;load(
+    $di-&gt;get('config')-&gt;queue
+);</pre></figure> <p>If you prefer a ready-built context available directly as a service, register one in your bootstrap:</p> <figure data-nb-lang="php"><pre data-language="php" data-nb-lang="php">$di-&gt;setShared('queue', function () use ($di) {
+    return $di-&gt;get('queueFactory')-&gt;load($di-&gt;get('config')-&gt;queue);
+});</pre></figure><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; 2011&ndash;2026 Phalcon Framework Team<br>Licensed under the BSD 3-Clause License.<br>
+    <a href="https://docs.phalcon.io/5.24/queue/" class="_attribution-link">https://docs.phalcon.io/5.24/queue/</a>
+  </p>
+</div>

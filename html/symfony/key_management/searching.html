@@ -1,0 +1,96 @@
+<h1 id="searching-encrypted-data">Searching Encrypted Data</h1>      <p>An encrypted column cannot be searched. Encryption draws a fresh nonce every time, so the same address encrypts to different bytes on every write and <code>WHERE email = ?</code> never matches.</p> <p>The answer is a <strong>blind index</strong>: a second column holding a keyed digest of the value, called a tag. Equal values give equal tags, so the row is found by searching for the tag instead of the value. The tag is not reversible and the database never holds the key.</p> <div class="note note-warning"> <p>Warning</p>
+<p>The KeyManagement component is <a href="https://symfony.com/doc/current/contributing/code/bc.html#experimental-features">experimental</a> and is not covered by Symfony's <a href="https://symfony.com/doc/current/contributing/code/bc.html">Backward Compatibility Promise</a>.</p> </div>  <h2 id="registering-an-index">Registering an Index</h2> <p>Start by creating the key that the tags are derived from:</p> <pre data-language="bash">$ php bin/console key-management:generate-data-key alias/app-key</pre> <p>Among other values, the command prints the wrapped key and the <code>key_id</code> of the master key that wrapped it. Keep both: the key id is the one the provider reported, which on AWS is a key ARN rather than the alias that was asked for.</p> <p>Then register one service per index. It needs the client that unwraps that key, the wrapped key and its key id, and a <strong>projection</strong> saying which part of the value is indexed:</p>   <p><strong>YAML</strong></p> <pre data-language="yaml"># config/services.yaml
+services:
+    app.blind_index.user_email:
+        class: Symfony\Component\KeyManagement\BlindIndex
+        arguments:
+            $kms: '@key_management.app'
+            $wrappedKey: !service
+                class: Symfony\Component\KeyManagement\Ciphertext
+                arguments:
+                    # the "wrapped" and "key_id" values the command printed
+                    - '%env(base64:KMS_INDEX_KEY)%'
+                    - '%env(KMS_INDEX_KEY_ID)%'
+            $projection: !service
+                class: Symfony\Component\KeyManagement\BlindIndex\Projection\Email
+        tags:
+            - { name: 'key_management.blind_index', index: 'user-email' }</pre>  <p><strong>PHP</strong></p> <pre data-language="php">// config/services.php
+namespace Symfony\Component\DependencyInjection\Loader\Configurator;
+
+use Symfony\Component\KeyManagement\BlindIndex;
+use Symfony\Component\KeyManagement\BlindIndex\Projection\Email;
+use Symfony\Component\KeyManagement\Ciphertext;
+
+return static function (ContainerConfigurator $container): void {
+    $container-&gt;services()
+        -&gt;set('app.blind_index.user_email', BlindIndex::class)
+            -&gt;arg('$kms', service('key_management.app'))
+            -&gt;arg('$wrappedKey', inline_service(Ciphertext::class)-&gt;args([
+                env('base64:KMS_INDEX_KEY'),
+                env('KMS_INDEX_KEY_ID'),
+            ]))
+            -&gt;arg('$projection', inline_service(Email::class))
+            -&gt;tag('key_management.blind_index', ['index' =&gt; 'user-email'])
+    ;
+};</pre>   <p>The <code>index</code> attribute of the tag is the name of the index. It is what an entity refers to, and it is also mixed into the derivation, so several indexes can share one key without ever giving a value the same tag. With <code>symfony/doctrine-orm-key-management</code> installed, the tag passes that name as the <code>$name</code> argument of the service, and refuses a service that sets another one. Without that package, pass the name as <code>$name</code> yourself.</p> <div class="note note-warning"> <p>Warning</p>
+<p>That key must never be replaced, and the index must never be renamed. Every tag already written was derived under both, and a new key or a new name matches none of them. Changing either means recomputing every tag, which means reading and rewriting every row.</p> </div>    <h2 id="filling-the-column">Filling the Column</h2> <p>Say on the column that holds the tag where its value comes from. With <code>symfony/doctrine-orm-key-management</code> installed, a listener then fills it on every flush, so no write path has to remember it:</p> <pre data-language="php">// src/Entity/User.php
+namespace App\Entity;
+
+use Doctrine\ORM\Mapping as ORM;
+use Symfony\Component\KeyManagement\Bridge\DoctrineOrm\Attribute\BlindIndexed;
+use Symfony\Component\KeyManagement\Bridge\DoctrineOrm\Attribute\Encrypted;
+
+#[ORM\Entity]
+#[ORM\Index(columns: ['email_index'])]
+class User
+{
+    #[ORM\Column]
+    #[Encrypted(key: 'user.email')]
+    private string $email = '';
+
+    #[ORM\Column(length: 64)]
+    #[BlindIndexed('email', 'user-email')]
+    private string $emailIndex = '';
+}</pre> <p>The first argument of the attribute is the property being indexed, and the second one is the name of the index, as set in the <code>index</code> attribute of its tag. It goes on the column holding the tag rather than on the source property, so a value can be indexed by several columns, each under an index of its own.</p> <p>A <code>null</code> value gives a <code>null</code> tag, so the property holding the tag must be nullable when the indexed one is. The listener fills the tag of the entities that a flush inserts or updates, and no other: fill the tags of the rows written before the index existed with a script of your own.</p> <div class="note note-warning"> <p>Warning</p>
+<p>The attribute covers the write path of the ORM and nothing else. A row inserted through DBAL, or a bulk <code>UPDATE ... SET email = ...</code>, never reaches the listener and leaves the tag untouched. That is worse than an empty tag: the search then returns the row that used to hold the value.</p> </div>   <h2 id="searching">Searching</h2> <p>A query has no entity to read the attribute on, so it computes the tag itself, through the same index service:</p> <pre data-language="php">// src/Repository/UserRepository.php
+namespace App\Repository;
+
+use App\Entity\User;
+use Doctrine\Bundle\DoctrineBundle\Repository\ServiceEntityRepository;
+use Doctrine\Persistence\ManagerRegistry;
+use Symfony\Component\DependencyInjection\Attribute\Autowire;
+use Symfony\Component\KeyManagement\BlindIndexInterface;
+
+final class UserRepository extends ServiceEntityRepository
+{
+    public function __construct(
+        ManagerRegistry $registry,
+        #[Autowire(service: 'app.blind_index.user_email')]
+        private readonly BlindIndexInterface $index,
+    ) {
+        parent::__construct($registry, User::class);
+    }
+
+    public function findOneByEmail(string $email): ?User
+    {
+        return $this-&gt;findOneBy(['emailIndex' =&gt; $this-&gt;index-&gt;of($email)]);
+    }
+}</pre> <div class="note note-warning"> <p>Warning</p>
+<p>Equal values give equal tags, so anyone who can read the column learns which rows share a value and how often each occurs. On a column with few distinct values, or one whose distribution is known, that is enough to recover the values themselves by counting: a country, a status, a year of birth. Index what has high entropy and is looked up by equality, such as an address or an account number, and leave the rest to a decrypted scan.</p> </div> <p>A tag isn't authenticated either. A database writer can copy a tag to another row together with the encrypted value. Finding a row by its tag therefore doesn't prove that the value belongs to that row.</p>   <h2 id="choosing-a-projection">Choosing a Projection</h2> <p>A projection decides which part of a value is indexed, both when writing the tag and when searching for it. It is a class rather than a step each call site performs, because a tag computed on a trimmed value and searched on an untrimmed one silently matches nothing, which is the failure a blind index exists to avoid. Three ship with the component:</p> <dl> <dt><a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/KeyManagement/BlindIndex/Projection/Verbatim.php" title="Symfony\Component\KeyManagement\BlindIndex\Projection\Verbatim" rel="external noopener noreferrer" target="_blank">Verbatim</a></dt> <dd> Indexes the value byte for byte. <code>Ada</code> and <code>ada</code> are then two values, and a search has to present the value exactly as written. </dd> <dt><a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/KeyManagement/BlindIndex/Projection/Email.php" title="Symfony\Component\KeyManagement\BlindIndex\Projection\Email" rel="external noopener noreferrer" target="_blank">Email</a></dt> <dd> Indexes an email address, folding the domain only. This is what RFC 5321 says: a domain is case-insensitive, a local part is not. </dd> <dt><a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/KeyManagement/BlindIndex/Projection/EmailDomain.php" title="Symfony\Component\KeyManagement\BlindIndex\Projection\EmailDomain" rel="external noopener noreferrer" target="_blank">EmailDomain</a></dt> <dd> Indexes the domain alone, which answers "every account of that company" without the database holding a single address. It accepts a full address or a bare domain, because the row is indexed from the address and a query has only the domain to go on. </dd> </dl> <p>Folding a domain means converting it to its ASCII form, as UTS #46 describes, rather than lowercasing it. <code>café.example</code> written with a precomposed <code>é</code>, with an <code>e</code> followed by a combining accent, in uppercase or as <code>xn--caf-dma.example</code> therefore all share one tag. A domain that is not a valid internationalized one is lowercased instead. The two email projections also trim the surrounding whitespace and take the domain after the last <code>@</code>.</p> <p><code>Email</code> leaves the local part alone because the standard says the receiving server owns it. Most providers treat it as case-insensitive in practice, so an application letting someone register as <code>Ada@example.com</code> and sign in as <code>ada@example.com</code> won't find the row. Fold the address once where it enters the application, or write a projection that folds it and accept that two addresses the standard considers distinct are indexed as one.</p> <p>Anything more specific belongs in a projection of your own, which is a class with a single <code>project()</code> method:</p> <pre data-language="php">// src/BlindIndex/PhoneNumber.php
+namespace App\BlindIndex;
+
+use Symfony\Component\KeyManagement\BlindIndex\ProjectionInterface;
+
+final class PhoneNumber implements ProjectionInterface
+{
+    public function project(#[\SensitiveParameter] string $value): string
+    {
+        return preg_replace('/\D+/', '', $value);
+    }
+}</pre>   <h2 id="indexing-several-forms-of-one-value">Indexing Several Forms of One Value</h2> <p>Exact equality is as far as one tag goes. A prefix, substring or range search is the same construction over several tags per row: every prefix of a name, or every bucket a number falls in. A projection implementing <a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/KeyManagement/BlindIndex/CoveringProjectionInterface.php" title="Symfony\Component\KeyManagement\BlindIndex\CoveringProjectionInterface" rel="external noopener noreferrer" target="_blank">CoveringProjectionInterface</a> returns those forms, and <a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/KeyManagement/BlindIndexInterface.php#:~:text=function%20allOf" title="Symfony\Component\KeyManagement\BlindIndexInterface::allOf()" rel="external noopener noreferrer" target="_blank">allOf()</a> returns a tag for each:</p> <pre data-language="php">$tags = $this-&gt;index-&gt;allOf($name);   // one tag per form</pre> <p>It is a separate interface so that such an index is refused where one tag is expected, for any value: <code>of()</code> throws an exception pointing to <code>allOf()</code> instead of silently keeping one tag of several. The row then needs a column the database can intersect, <code>text[]</code> with a GIN index on PostgreSQL for instance, and a query that matches any of the tags.</p> <p>Writing that column is left to the application. <code>#[BlindIndexed]</code> fills one column and refuses an index of this kind rather than keeping one tag of several. What the forms are, and how much more they leak, is a decision only the application can make.</p>   <h2 id="deriving-the-key-from-the-store">Deriving the Key from the Store</h2> <p><a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/KeyManagement/BlindIndex.php" title="Symfony\Component\KeyManagement\BlindIndex" rel="external noopener noreferrer" target="_blank">BlindIndex</a> unwraps its key through the KMS, once per index and per process. When a <a href="store.html">store</a> is configured, use <a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/KeyManagement/StoredKeyBlindIndex.php" title="Symfony\Component\KeyManagement\StoredKeyBlindIndex" rel="external noopener noreferrer" target="_blank">StoredKeyBlindIndex</a> instead: it names a key the store holds, which the store decrypts once for every index using it and for everything else encrypting under it.</p> <p>It takes a reference, not a scope, because the key behind a scope is replaced as it ages and no tag already written would match the new one. Read the reference once and record it:</p> <pre data-language="php">// once, in a script or a migration; the reference is 16 binary bytes
+$reference = base64_encode($store-&gt;current('blind-index/tenant-42')-&gt;reference);</pre> <p>Then pass the <code>key_management.store</code> service and that reference, decoded by the <code>base64:</code> environment variable processor, as the <code>$store</code> and <code>$reference</code> arguments of the service, in place of <code>$kms</code> and <code>$wrappedKey</code>. Everything else (the service tag, the projection and the attribute) stays the same.</p>   <h2 id="choosing-the-keyed-function">Choosing the Keyed Function</h2> <p>A tag is 32 bytes, which <a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/KeyManagement/BlindIndex/AlgorithmInterface.php" title="Symfony\Component\KeyManagement\BlindIndex\AlgorithmInterface" rel="external noopener noreferrer" target="_blank">AlgorithmInterface</a> fixes and the component checks on every derivation, since a column sized once would truncate a wider one and a truncated tag matches rows that do not hold the value. <code>of()</code> and <code>allOf()</code> return each tag as 64 hexadecimal characters, hence the <code>length: 64</code> of the column holding it.</p> <p><a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/KeyManagement/BlindIndex/HmacSha256.php" title="Symfony\Component\KeyManagement\BlindIndex\HmacSha256" rel="external noopener noreferrer" target="_blank">HmacSha256</a> is the default and needs nothing beyond what PHP always has. <a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/KeyManagement/BlindIndex/Blake2b.php" title="Symfony\Component\KeyManagement\BlindIndex\Blake2b" rel="external noopener noreferrer" target="_blank">Blake2b</a> is faster for the same tag width but needs <code>ext-sodium</code>. The difference only matters when a row carries many tags. Pass it as the last argument of the index.</p> <p>Which one is in use is part of the stored data, so it is chosen explicitly rather than probed at runtime: the same value gives a different tag under each, and hosts disagreeing about which extensions are loaded would otherwise write tags that only match on some of them. Changing it means recomputing every tag.</p>     <div> This work, including the code samples, is licensed under a <a rel="license" href="https://creativecommons.org/licenses/by-sa/3.0/">Creative Commons BY-SA 3.0</a> license. </div><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; 2004&ndash;2026 Fabien Potencier<br>Licensed under the Creative Commons Attribution-ShareAlike 3.0 Unported License.<br>
+    <a href="https://symfony.com/doc/current/key_management/searching.html" class="_attribution-link">https://symfony.com/doc/current/key_management/searching.html</a>
+  </p>
+</div>

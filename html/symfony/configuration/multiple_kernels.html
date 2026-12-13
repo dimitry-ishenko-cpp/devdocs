@@ -1,0 +1,203 @@
+<h1 id="how-to-create-multiple-symfony-applications-with-a-single-kernel">How to Create Multiple Symfony Applications with a Single Kernel</h1>     <p>In Symfony applications, incoming requests are usually processed by the front controller at <code>public/index.php</code>, which instantiates the <code>src/Kernel.php</code> class to create the application kernel. This kernel loads the bundles and the configuration, and handles the request to generate the response.</p> <p>The current implementation of the Kernel class serves as a convenient default for a single application. However, it can also manage multiple applications. While the Kernel typically runs the same application with different configurations based on various <a href="../configuration.html#configuration-environments">environments</a>, it can be adapted to run different applications with specific bundles and configuration.</p> <p>These are some of the common use cases for creating multiple applications with a single Kernel:</p> <ul> <li>An application that defines an API can be divided into two segments to improve performance. The first segment serves the regular web application, while the second segment exclusively responds to API requests. This approach requires loading fewer bundles and enabling fewer features for the second part, which improves performance;</li> <li>A highly sensitive application could be divided into two parts for enhanced security. The first part would only load routes corresponding to the publicly exposed sections of the application. The second part would load the remainder of the application, with its access protected by the web server;</li> <li>A monolithic application could be gradually transformed into a more distributed architecture, such as micro-services. This approach allows for a smooth migration of a large application while still sharing common configurations and components.</li> </ul>  <h2 id="turning-a-single-application-into-multiple-applications">Turning a Single Application into Multiple Applications</h2> <p>These are the steps required to convert a single application into a new one that supports multiple applications:</p> <ol class="arabic"> <li>Create a new application;</li> <li>Update the Kernel class to support multiple applications;</li> <li>Add a new <code>APP_ID</code> environment variable;</li> <li>Update the front controllers.</li> </ol> <p>The following example shows how to create a new application for the API of a new Symfony project.</p>  <h3 id="step-1-create-a-new-application">Step 1) Create a New Application</h3> <p>This example follows the <a href="http://ddd.fed.wiki.org/view/shared-kernel" rel="external noopener noreferrer" target="_blank">Shared Kernel</a> pattern: all applications maintain an isolated context, but they can share common bundles, configuration, and code if desired. The optimal approach will depend on your specific needs and requirements, so it's up to you to decide which best suits your project.</p> <p>First, create a new <code>apps</code> directory at the root of your project, which will hold all the necessary applications. Each application will follow a simplified directory structure like the one described in <a href="../best_practices.html">Symfony Best Practices</a>:</p> <pre data-language="">your-project/
+├─ apps/
+│  └─ api/
+│     ├─ config/
+│     │  ├─ bundles.php
+│     │  ├─ routes.yaml
+│     │  └─ services.yaml
+│     └─ src/
+├─ bin/
+│  └─ console
+├─ config/
+├─ public/
+│  └─ index.php
+├─ src/
+│  └─ Kernel.php</pre> <div class="note"> <p>Note</p>
+<p>Note that the <code>config/</code> and <code>src/</code> directories at the root of the project will represent the shared context among all applications within the <code>apps/</code> directory. Therefore, you should carefully consider what is common and what should be placed in the specific application.</p> </div> <div class="note"> <p>Tip</p>
+<p>You might also consider renaming the namespace for the shared context, from <code>App</code> to <code>Shared</code>, as it will make it easier to distinguish and provide clearer meaning to this context.</p> </div> <p>Since the new <code>apps/api/src/</code> directory will host the PHP code related to the API, you have to update the <code>composer.json</code> file to include it in the autoload section:</p> <pre data-language="json">{
+    "autoload": {
+        "psr-4": {
+            "Shared\\": "src/",
+            "Api\\": "apps/api/src/"
+        }
+    }
+}</pre> <p>Then, run <code>composer dump-autoload</code> to generate the autoload files.</p>   <h3 id="step-2-update-the-kernel-class-to-support-multiple-applications">Step 2) Update the Kernel Class to Support Multiple Applications</h3> <p>Since there will be multiple applications, it's better to add a new property <code>string $id</code> to the Kernel to identify the application being loaded. This property will also allow you to split the cache, logs, and configuration files in order to avoid collisions with other applications. Moreover, it contributes to performance optimization, as each application will load only the required resources:</p> <pre data-language="php">// src/Kernel.php
+namespace Shared;
+
+use Symfony\Bundle\FrameworkBundle\Kernel\MicroKernelTrait;
+use Symfony\Component\DependencyInjection\Loader\Configurator\ContainerConfigurator;
+use Symfony\Component\HttpKernel\Kernel as BaseKernel;
+use Symfony\Component\Routing\Loader\Configurator\RoutingConfigurator;
+
+class Kernel extends BaseKernel
+{
+    use MicroKernelTrait { getConfigDir as getSharedConfigDir; }
+
+    public function __construct(string $environment, bool $debug, private string $id)
+    {
+        parent::__construct($environment, $debug);
+    }
+
+    public function getAppConfigDir(): string
+    {
+        return $this-&gt;getProjectDir().'/apps/'.$this-&gt;id.'/config';
+    }
+
+    public function registerBundles(): iterable
+    {
+        $sharedBundles = require $this-&gt;getSharedConfigDir().'/bundles.php';
+        $appBundles = require $this-&gt;getAppConfigDir().'/bundles.php';
+
+        // load common bundles, such as the FrameworkBundle, as well as
+        // specific bundles required exclusively for the app itself
+        foreach (array_merge($sharedBundles, $appBundles) as $class =&gt; $envs) {
+            if ($envs[$this-&gt;environment] ?? $envs['all'] ?? false) {
+                yield new $class();
+            }
+        }
+    }
+
+    public function getCacheDir(): string
+    {
+        // divide cache for each application
+        return ($_SERVER['APP_CACHE_DIR'] ?? $this-&gt;getProjectDir().'/var/cache').'/'.$this-&gt;id.'/'.$this-&gt;environment;
+    }
+
+    public function getLogDir(): string
+    {
+        // divide logs for each application
+        return ($_SERVER['APP_LOG_DIR'] ?? $this-&gt;getProjectDir().'/var/log').'/'.$this-&gt;id;
+    }
+
+    protected function configureContainer(ContainerConfigurator $container): void
+    {
+        // load common config files, such as the framework.yaml, as well as
+        // specific configs required exclusively for the app itself
+        $this-&gt;doConfigureContainer($container, $this-&gt;getSharedConfigDir());
+        $this-&gt;doConfigureContainer($container, $this-&gt;getAppConfigDir());
+    }
+
+    protected function configureRoutes(RoutingConfigurator $routes): void
+    {
+        // load common routes files, such as the routes/framework.yaml, as well as
+        // specific routes required exclusively for the app itself
+        $this-&gt;doConfigureRoutes($routes, $this-&gt;getSharedConfigDir());
+        $this-&gt;doConfigureRoutes($routes, $this-&gt;getAppConfigDir());
+    }
+
+    private function doConfigureContainer(ContainerConfigurator $container, string $configDir): void
+    {
+        $container-&gt;import($configDir.'/{packages}/*.{php,yaml}');
+        $container-&gt;import($configDir.'/{packages}/'.$this-&gt;environment.'/*.{php,yaml}');
+
+        if (is_file($configDir.'/services.yaml')) {
+            $container-&gt;import($configDir.'/services.yaml');
+            $container-&gt;import($configDir.'/{services}_'.$this-&gt;environment.'.yaml');
+        } else {
+            $container-&gt;import($configDir.'/{services}.php');
+        }
+    }
+
+    private function doConfigureRoutes(RoutingConfigurator $routes, string $configDir): void
+    {
+        $routes-&gt;import($configDir.'/{routes}/'.$this-&gt;environment.'/*.{php,yaml}');
+        $routes-&gt;import($configDir.'/{routes}/*.{php,yaml}');
+
+        if (is_file($configDir.'/routes.yaml')) {
+            $routes-&gt;import($configDir.'/routes.yaml');
+        } else {
+            $routes-&gt;import($configDir.'/{routes}.php');
+        }
+
+        if (false !== ($fileName = (new \ReflectionObject($this))-&gt;getFileName())) {
+            $routes-&gt;import($fileName, 'attribute');
+        }
+    }
+}</pre> <p>This example reuses the default implementation to import the configuration and routes based on a given configuration directory. As shown earlier, this approach will import both the shared and the app-specific resources.</p>   <h3 id="step-3-add-a-new-app-id-environment-variable">Step 3) Add a New APP_ID Environment Variable</h3> <p>Next, define a new environment variable that identifies the current application. This new variable can be added to the <code>.env</code> file to provide a default value, but it should typically be added to your web server configuration.</p> <pre data-language="bash"># .env
+APP_ID=api</pre> <div class="note note-warning"> <p>Warning</p>
+<p>The value of this variable must match the application directory within <code>apps/</code> as it is used in the Kernel to load the specific application configuration.</p> </div>   <h3 id="step-4-update-the-front-controllers">Step 4) Update the Front Controllers</h3> <p>In this final step, update the front controllers <code>public/index.php</code> and <code>bin/console</code> to pass the value of the <code>APP_ID</code> variable to the Kernel instance. This will allow the Kernel to load and run the specified application:</p> <pre data-language="php">// public/index.php
+use Shared\Kernel;
+// ...
+
+return function (array $context): Kernel {
+    return new Kernel($context['APP_ENV'], (bool) $context['APP_DEBUG'], $context['APP_ID']);
+};</pre> <p>Similar to configuring the required <code>APP_ENV</code> and <code>APP_DEBUG</code> values, the third argument of the Kernel constructor is now also necessary to set the application ID, which is derived from an external configuration.</p> <p>For the second front controller, define a new console option to allow passing the application ID to run in the CLI context:</p> <pre data-language="php">// bin/console
+use Shared\Kernel;
+use Symfony\Bundle\FrameworkBundle\Console\Application;
+use Symfony\Component\Console\Input\InputInterface;
+use Symfony\Component\Console\Input\InputOption;
+
+return function (InputInterface $input, array $context): Application {
+    $kernel = new Kernel($context['APP_ENV'], (bool) $context['APP_DEBUG'], $input-&gt;getParameterOption(['--id', '-i'], $context['APP_ID']));
+
+    $application = new Application($kernel);
+    $application-&gt;getDefinition()
+        -&gt;addOption(new InputOption('--id', '-i', InputOption::VALUE_REQUIRED, 'The App ID'))
+    ;
+
+    return $application;
+};</pre>    <h2 id="executing-commands">Executing Commands</h2> <p>The <code>bin/console</code> script, which is used to run Symfony commands, always uses the <code>Kernel</code> class to build the application and load the commands. If you need to run console commands for a specific application, you can provide the <code>--id</code> option along with the appropriate application ID:</p> <pre data-language="bash">php bin/console cache:clear --id=api
+// or
+php bin/console cache:clear -iapi
+
+// alternatively
+export APP_ID=api
+php bin/console cache:clear</pre> <p>You might want to update the composer auto-scripts section to run multiple commands simultaneously. This example shows the commands of two different applications called <code>api</code> and <code>admin</code>:</p> <pre data-language="json">{
+    "scripts": {
+        "auto-scripts": {
+            "cache:clear -iapi": "symfony-cmd",
+            "cache:clear -iadmin": "symfony-cmd",
+            "assets:install %PUBLIC_DIR% -iapi": "symfony-cmd",
+            "assets:install %PUBLIC_DIR% -iadmin --no-cleanup": "symfony-cmd"
+        }
+    }
+}</pre> <p>Then, run <code>composer auto-scripts</code> to test it!</p> <div class="note"> <p>Note</p>
+<p>The commands available for each console script (e.g. <code>bin/console -iapi</code> and <code>bin/console -iadmin</code>) can differ because they depend on the bundles enabled for each application, which could be different.</p> </div>   <h2 id="rendering-templates">Rendering Templates</h2> <p>Suppose that you need to create another app called <code>admin</code>. If you follow the <a href="../best_practices.html">Symfony Best Practices</a>, the shared Kernel templates will be located in the <code>templates/</code> directory at the project's root. For admin-specific templates, you can create a new directory <code>apps/admin/templates/</code> which you will need to manually configure under the Admin application:</p> <pre data-language="yaml"># apps/admin/config/packages/twig.yaml
+twig:
+    paths:
+        '%kernel.project_dir%/apps/admin/templates': Admin</pre> <p>Then, use this <a href="../templates.html#templates-namespaces">Twig namespace</a> to reference any template within the Admin application only, for example <code>@Admin/form/fields.html.twig</code>.</p>   <h2 id="running-tests">Running Tests</h2> <p>In Symfony applications, <a href="../testing.html#functional-tests">functional tests</a> typically extend from the <a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Bundle/FrameworkBundle/Test/WebTestCase.php" title="Symfony\Bundle\FrameworkBundle\Test\WebTestCase" rel="external noopener noreferrer" target="_blank">WebTestCase</a> class by default. Within its parent class, <code>KernelTestCase</code>, there is a method called <code>createKernel()</code> that attempts to create the kernel responsible for running the application during tests. However, the current logic of this method doesn't include the new application ID argument, so you need to update it:</p> <pre data-language="php">// apps/api/tests/ApiTestCase.php
+namespace Api\Tests;
+
+use Shared\Kernel;
+use Symfony\Bundle\FrameworkBundle\Test\WebTestCase;
+use Symfony\Component\HttpKernel\KernelInterface;
+
+class ApiTestCase extends WebTestCase
+{
+    protected static function createKernel(array $options = []): KernelInterface
+    {
+        $env = $options['environment'] ?? $_ENV['APP_ENV'] ?? $_SERVER['APP_ENV'] ?? 'test';
+        $debug = $options['debug'] ?? (bool) ($_ENV['APP_DEBUG'] ?? $_SERVER['APP_DEBUG'] ?? true);
+
+        return new Kernel($env, $debug, 'api');
+    }
+}</pre> <div class="note"> <p>Note</p>
+<p>This example uses a hardcoded application ID value because the tests extending this <code>ApiTestCase</code> class will focus solely on the <code>api</code> tests.</p> </div> <p>Now, create a <code>tests/</code> directory inside the <code>apps/api/</code> application. Then, update both the <code>composer.json</code> file and <code>phpunit.xml</code> configuration about its existence:</p> <pre data-language="json">{
+    "autoload-dev": {
+        "psr-4": {
+            "Shared\\Tests\\": "tests/",
+            "Api\\Tests\\": "apps/api/tests/"
+        }
+    }
+}</pre> <p>Remember to run <code>composer dump-autoload</code> to generate the autoload files.</p> <p>And here is the update needed for the <code>phpunit.xml</code> file:</p> <pre data-language="xml">&lt;testsuites&gt;
+    &lt;testsuite name="shared"&gt;
+        &lt;directory&gt;tests&lt;/directory&gt;
+    &lt;/testsuite&gt;
+    &lt;testsuite name="api"&gt;
+        &lt;directory&gt;apps/api/tests&lt;/directory&gt;
+    &lt;/testsuite&gt;
+&lt;/testsuites&gt;</pre>   <h2 id="adding-more-applications">Adding More Applications</h2> <p>Now you can begin adding more applications as needed, such as an <code>admin</code> application to manage the project's configuration and permissions. To do that, you only have to repeat step 1:</p> <pre data-language="">your-project/
+├─ apps/
+│  ├─ admin/
+│  │  ├─ config/
+│  │  │  ├─ bundles.php
+│  │  │  ├─ routes.yaml
+│  │  │  └─ services.yaml
+│  │  └─ src/
+│  └─ api/
+│     └─ ...</pre> <p>Additionally, you might need to update your web server configuration to set the <code>APP_ID=admin</code> under a different domain.</p>     <div> This work, including the code samples, is licensed under a <a rel="license" href="https://creativecommons.org/licenses/by-sa/3.0/">Creative Commons BY-SA 3.0</a> license. </div><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; 2004&ndash;2026 Fabien Potencier<br>Licensed under the Creative Commons Attribution-ShareAlike 3.0 Unported License.<br>
+    <a href="https://symfony.com/doc/current/configuration/multiple_kernels.html" class="_attribution-link">https://symfony.com/doc/current/configuration/multiple_kernels.html</a>
+  </p>
+</div>

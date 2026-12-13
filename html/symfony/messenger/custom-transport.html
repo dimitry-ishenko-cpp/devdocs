@@ -1,0 +1,230 @@
+<h1 id="how-to-create-your-own-messenger-transport">How to Create Your own Messenger Transport</h1>     <p>If none of the <a href="../messenger.html#messenger-transports-config">built-in Messenger transports</a> fits your needs, you can create your own. A transport is responsible for communicating with your message broker or third parties: it combines a <em>sender</em> (to send messages) and a <em>receiver</em> (to retrieve them). This article explains how to implement each of them and how to register your own transport.</p>  <h2 id="your-own-sender">Your own Sender</h2> <p>Imagine that you already have an <code>ImportantAction</code> message going through the message bus and being handled by a handler. Now, you also want to send this message as an email (using the <a href="../mailer.html">Mailer</a> component).</p> <p>Using the <a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/Messenger/Transport/Sender/SenderInterface.php" title="Symfony\Component\Messenger\Transport\Sender\SenderInterface" rel="external noopener noreferrer" target="_blank">SenderInterface</a>, you can create your own message sender:</p> <pre data-language="php">namespace App\MessageSender;
+
+use App\Message\ImportantAction;
+use Symfony\Component\Mailer\MailerInterface;
+use Symfony\Component\Messenger\Envelope;
+use Symfony\Component\Messenger\Transport\Sender\SenderInterface;
+use Symfony\Component\Mime\Email;
+
+class ImportantActionToEmailSender implements SenderInterface
+{
+    public function __construct(
+        private MailerInterface $mailer,
+        private string $toEmail,
+    ) {
+    }
+
+    public function send(Envelope $envelope): Envelope
+    {
+        $message = $envelope-&gt;getMessage();
+
+        if (!$message instanceof ImportantAction) {
+            throw new \InvalidArgumentException(sprintf('This transport only supports "%s" messages.', ImportantAction::class));
+        }
+
+        $this-&gt;mailer-&gt;send(
+            (new Email())
+                -&gt;to($this-&gt;toEmail)
+                -&gt;subject('Important action made')
+                -&gt;html('&lt;h1&gt;Important action&lt;/h1&gt;&lt;p&gt;Made by '.$message-&gt;getUsername().'&lt;/p&gt;')
+        );
+
+        return $envelope;
+    }
+}</pre>  <h3 id="sending-messages-in-batches">Sending Messages in Batches</h3> <p>When your transport can send several messages with one request, implement <a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/Messenger/Transport/Sender/BatchSenderInterface.php" title="Symfony\Component\Messenger\Transport\Sender\BatchSenderInterface" rel="external noopener noreferrer" target="_blank">BatchSenderInterface</a> (which extends <code>SenderInterface</code>). Its <code>sendBatch()</code> method receives all the messages of a <a href="../messenger.html#messenger-batch-sending">batch</a> that go to your transport. Send them with as few requests as your transport allows and return the sent envelopes with the same keys. When only some messages were sent, throw a <a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/Messenger/Exception/BatchSendFailedException.php" title="Symfony\Component\Messenger\Exception\BatchSendFailedException" rel="external noopener noreferrer" target="_blank">BatchSendFailedException</a> that tells which ones were sent and which ones failed; any other exception means that none of them were sent.</p> <div class="note"> <p>8.2</p>
+<p>The <code>BatchSenderInterface</code> interface was introduced in Symfony 8.2.</p> </div>    <h2 id="your-own-receiver">Your own Receiver</h2> <p>A receiver is responsible for getting messages from a source and dispatching them to the application.</p> <p>Imagine you already process some "orders" in your application using a <code>NewOrder</code> message. Now you want to integrate with a 3rd party or a legacy application but you can't use an API and need to use a shared CSV file with new orders.</p> <p>You will read this CSV file and dispatch a <code>NewOrder</code> message. To do that, write your own CSV receiver:</p> <pre data-language="php">namespace App\MessageReceiver;
+
+use App\Message\NewOrder;
+use Symfony\Component\Messenger\Envelope;
+use Symfony\Component\Messenger\Exception\MessageDecodingFailedException;
+use Symfony\Component\Messenger\Transport\Receiver\ReceiverInterface;
+use Symfony\Component\Serializer\SerializerInterface;
+
+class NewOrdersFromCsvFileReceiver implements ReceiverInterface
+{
+    private $connection;
+
+    public function __construct(
+        private SerializerInterface $serializer,
+        private string $filePath,
+    ) {
+        // Available connections bundled with the Messenger component
+        // can be found in "Symfony\Component\Messenger\Bridge\*\Transport\Connection".
+        $this-&gt;connection = /* create your connection */;
+    }
+
+    public function get(): iterable
+    {
+        // Receive the envelope according to your transport ($yourEnvelope here),
+        // in most cases, using a connection is the easiest solution.
+        $yourEnvelope = $this-&gt;connection-&gt;get();
+        if (null === $yourEnvelope) {
+            return [];
+        }
+
+        try {
+            $envelope = $this-&gt;serializer-&gt;decode([
+                'body' =&gt; $yourEnvelope['body'],
+                'headers' =&gt; $yourEnvelope['headers'],
+            ]);
+        } catch (MessageDecodingFailedException $exception) {
+            $this-&gt;connection-&gt;reject($yourEnvelope['id']);
+            throw $exception;
+        }
+
+        return [$envelope-&gt;with(new CustomStamp($yourEnvelope['id']))];
+    }
+
+    public function ack(Envelope $envelope): void
+    {
+        // Add information about the handled message
+    }
+
+    public function reject(Envelope $envelope): void
+    {
+        // In the case of a custom connection
+        $id = /* get the message id thanks to information or stamps present in the envelope */;
+
+        $this-&gt;connection-&gt;reject($id);
+    }
+}</pre>   <h2 id="receiver-and-sender-on-the-same-bus">Receiver and Sender on the same Bus</h2> <p>To allow sending and receiving messages on the same bus and prevent an infinite loop, the message bus will add a <a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/Messenger/Stamp/ReceivedStamp.php" title="Symfony\Component\Messenger\Stamp\ReceivedStamp" rel="external noopener noreferrer" target="_blank">ReceivedStamp</a> stamp to the message envelopes and the <a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/Messenger/Middleware/SendMessageMiddleware.php" title="Symfony\Component\Messenger\Middleware\SendMessageMiddleware" rel="external noopener noreferrer" target="_blank">SendMessageMiddleware</a> middleware will know it should not route these messages again to a transport.</p>   <h2 id="create-your-transport-factory">Create your Transport Factory</h2> <p>Once you have written your transport's sender and receiver, you can register your transport factory to be able to use it via a DSN in the Symfony application.</p> <p>You need to give FrameworkBundle the opportunity to create your transport from a DSN. You will need a transport factory:</p> <pre data-language="php">use Symfony\Component\Messenger\Transport\Receiver\ReceiverInterface;
+use Symfony\Component\Messenger\Transport\Sender\SenderInterface;
+use Symfony\Component\Messenger\Transport\Serialization\SerializerInterface;
+use Symfony\Component\Messenger\Transport\TransportFactoryInterface;
+use Symfony\Component\Messenger\Transport\TransportInterface;
+
+class YourTransportFactory implements TransportFactoryInterface
+{
+    public function createTransport(string $dsn, array $options, SerializerInterface $serializer): TransportInterface
+    {
+        return new YourTransport(/* ... */);
+    }
+
+    public function supports(string $dsn, array $options): bool
+    {
+        return 0 === strpos($dsn, 'my-transport://');
+    }
+}</pre> <p>The transport object needs to implement the <a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/Messenger/Transport/TransportInterface.php" title="Symfony\Component\Messenger\Transport\TransportInterface" rel="external noopener noreferrer" target="_blank">TransportInterface</a> (which combines the <a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/Messenger/Transport/Sender/SenderInterface.php" title="Symfony\Component\Messenger\Transport\Sender\SenderInterface" rel="external noopener noreferrer" target="_blank">SenderInterface</a> and <a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/Messenger/Transport/Receiver/ReceiverInterface.php" title="Symfony\Component\Messenger\Transport\Receiver\ReceiverInterface" rel="external noopener noreferrer" target="_blank">ReceiverInterface</a>). Here is a simplified example of a database transport:</p> <pre data-language="php">use Symfony\Component\Messenger\Envelope;
+use Symfony\Component\Messenger\Stamp\TransportMessageIdStamp;
+use Symfony\Component\Messenger\Transport\Serialization\PhpSerializer;
+use Symfony\Component\Messenger\Transport\Serialization\SerializerInterface;
+use Symfony\Component\Messenger\Transport\TransportInterface;
+use Symfony\Component\Uid\Uuid;
+
+class YourTransport implements TransportInterface
+{
+    private SerializerInterface $serializer;
+
+    /**
+     * @param FakeDatabase $db is used for demo purposes. It is not a real class.
+     */
+    public function __construct(
+        private FakeDatabase $db,
+        ?SerializerInterface $serializer = null,
+    ) {
+        $this-&gt;serializer = $serializer ?? new PhpSerializer();
+    }
+
+    public function get(): iterable
+    {
+        // Get a message from "my_queue"
+        $row = $this-&gt;db-&gt;createQuery(
+                'SELECT *
+                FROM my_queue
+                WHERE (delivered_at IS NULL OR delivered_at &lt; :redeliver_timeout)
+                AND handled = FALSE'
+            )
+            -&gt;setParameter('redeliver_timeout', new DateTimeImmutable('-5 minutes'))
+            -&gt;getOneOrNullResult();
+
+        if (null === $row) {
+            return [];
+        }
+
+        $envelope = $this-&gt;serializer-&gt;decode([
+            'body' =&gt; $row['envelope'],
+        ]);
+
+        return [$envelope-&gt;with(new TransportMessageIdStamp($row['id']))];
+    }
+
+    public function ack(Envelope $envelope): void
+    {
+        $stamp = $envelope-&gt;last(TransportMessageIdStamp::class);
+        if (!$stamp instanceof TransportMessageIdStamp) {
+            throw new \LogicException('No TransportMessageIdStamp found on the Envelope.');
+        }
+
+        // Mark the message as "handled"
+        $this-&gt;db-&gt;createQuery('UPDATE my_queue SET handled = TRUE WHERE id = :id')
+            -&gt;setParameter('id', $stamp-&gt;getId())
+            -&gt;execute();
+    }
+
+    public function reject(Envelope $envelope): void
+    {
+        $stamp = $envelope-&gt;last(TransportMessageIdStamp::class);
+        if (!$stamp instanceof TransportMessageIdStamp) {
+            throw new \LogicException('No TransportMessageIdStamp found on the Envelope.');
+        }
+
+        // Delete the message from the "my_queue" table
+        $this-&gt;db-&gt;createQuery('DELETE FROM my_queue WHERE id = :id')
+            -&gt;setParameter('id', $stamp-&gt;getId())
+            -&gt;execute();
+    }
+
+    public function send(Envelope $envelope): Envelope
+    {
+        $encodedMessage = $this-&gt;serializer-&gt;encode($envelope);
+        $uuid = (string) Uuid::v4();
+        // Add a message to the "my_queue" table
+        $this-&gt;db-&gt;createQuery(
+                'INSERT INTO my_queue (id, envelope, delivered_at, handled)
+                VALUES (:id, :envelope, NULL, FALSE)'
+            )
+            -&gt;setParameters([
+                'id' =&gt; $uuid,
+                'envelope' =&gt; $encodedMessage['body'],
+            ])
+            -&gt;execute();
+
+        return $envelope-&gt;with(new TransportMessageIdStamp($uuid));
+    }
+}</pre> <p>The implementation above is not runnable code but illustrates how a <a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/Messenger/Transport/TransportInterface.php" title="Symfony\Component\Messenger\Transport\TransportInterface" rel="external noopener noreferrer" target="_blank">TransportInterface</a> could be implemented. For real implementations see <a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/Messenger/Transport/InMemory/InMemoryTransport.php" title="Symfony\Component\Messenger\Transport\InMemory\InMemoryTransport" rel="external noopener noreferrer" target="_blank">InMemoryTransport</a> and <a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/Messenger/Bridge/Doctrine/Transport/DoctrineReceiver.php" title="Symfony\Component\Messenger\Bridge\Doctrine\Transport\DoctrineReceiver" rel="external noopener noreferrer" target="_blank">DoctrineReceiver</a>.</p>   <h2 id="register-your-factory">Register your Factory</h2> <p>Before using your factory, you must register it. If you're using the <a href="../service_container.html#service-container-services-load-example">default services.yaml configuration</a>, this is already done for you, thanks to <a href="../service_container.html#services-autoconfigure">autoconfiguration</a>. Otherwise, add the following:</p>   <p><strong>YAML</strong></p> <pre data-language="yaml"># config/services.yaml
+services:
+    Your\Transport\YourTransportFactory:
+        tags: [messenger.transport_factory]</pre>  <p><strong>PHP</strong></p> <pre data-language="php">// config/services.php
+namespace Symfony\Component\DependencyInjection\Loader\Configurator;
+
+use Your\Transport\YourTransportFactory;
+
+return App::config([
+    'services' =&gt; [
+        YourTransportFactory::class =&gt; [
+            'tags' =&gt; ['messenger.transport_factory'],
+        ],
+    ],
+]);</pre>     <h2 id="use-your-transport">Use your Transport</h2> <p>Within the <code>framework.messenger.transports.*</code> configuration, create your named transport using your own DSN:</p>   <p><strong>YAML</strong></p> <pre data-language="yaml"># config/packages/messenger.yaml
+framework:
+    messenger:
+        transports:
+            yours: 'my-transport://...'</pre>  <p><strong>PHP</strong></p> <pre data-language="php">// config/packages/messenger.php
+namespace Symfony\Component\DependencyInjection\Loader\Configurator;
+
+return App::config([
+    'framework' =&gt; [
+        'messenger' =&gt; [
+            'transports' =&gt; [
+                'yours' =&gt; 'my-transport://...',
+            ],
+        ],
+    ],
+]);</pre>   <p>In addition to being able to <a href="../messenger.html#messenger-routing">route your messages</a> to the <code>yours</code> sender, this will give you access to the following services:</p> <ol class="arabic"> <li>
+<code>messenger.sender.yours</code>: the sender;</li> <li>
+<code>messenger.receiver.yours</code>: the receiver.</li> </ol>     <div> This work, including the code samples, is licensed under a <a rel="license" href="https://creativecommons.org/licenses/by-sa/3.0/">Creative Commons BY-SA 3.0</a> license. </div><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; 2004&ndash;2026 Fabien Potencier<br>Licensed under the Creative Commons Attribution-ShareAlike 3.0 Unported License.<br>
+    <a href="https://symfony.com/doc/current/messenger/custom-transport.html" class="_attribution-link">https://symfony.com/doc/current/messenger/custom-transport.html</a>
+  </p>
+</div>

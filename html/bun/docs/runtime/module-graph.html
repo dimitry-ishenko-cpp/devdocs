@@ -1,0 +1,107 @@
+<header><h1>ModuleGraph</h1>
+<p>Run many instances of one app in a single process with Bun.ModuleGraph. Each instance gets fresh module state and its own timers and I/O; compiled code is shared.</p></header><div>
+<div data-callout="warning">
+<div>
+<code>Bun.ModuleGraph</code> is experimental.</div>
+</div>
+<p>A <code>Bun.ModuleGraph</code> loads modules into the current global another time. Each graph has its own module instances, its own <code>require.cache</code>, and its own values for the names you pass as <code>globals</code>. Parsed code, bytecode and JIT-compiled code are shared between graphs, for as long as a graph that ran the code is reachable. The first module a graph <code>import()</code>s is that graph's main module: <code>import.meta.main</code> and <code>require.main === module</code> are true in it, and in no other module of the graph.</p>
+<div data-lang="ts">
+<div><span translate="no">host.ts</span></div>
+<div><div><div><div><div data-h="0"><pre data-language="typescript">// A `process` of the tenant's own: its module code sees this one.
+const tenantProcess = Object.create(process, { env: { value: { TENANT: "a" }, enumerable: true } });
+
+const graph = new Bun.ModuleGraph({
+  globals: { process: tenantProcess }, // free identifiers in the graph's modules
+  onError(error, kind) {
+    console.error("tenant failed", kind, error);
+  },
+});
+
+const app = await graph.import("./app.ts");
+await graph.run(() =&gt; app.handle(new Request("http://localhost/")));
+
+graph.dispose();</pre></div></div></div></div></div>
+</div>
+<h2 id="what-a-graph-opens-is-the-graph-s">What a graph opens is the graph's</h2>
+<p>A graph has a context of its own for timers and I/O. Everything its code opens belongs to the graph:</p>
+<ul>
+<li>timers</li>
+<li>
+<code>Bun.serve</code> and <code>Bun.listen</code> servers, sockets, <code>fetch()</code> requests, WebSockets</li>
+<li>watchers</li>
+<li>child processes, including <code>Bun.$</code>, and <code>Bun.Terminal</code> terminals</li>
+<li>workers</li>
+<li>database connections</li>
+<li>files opened through <code>Bun.file().writer()</code>, <code>bun:sqlite</code> and <code>node:sqlite</code>
+</li>
+<li>graphs its code makes</li>
+</ul>
+<p>The context follows the code asynchronously, like <code>AsyncLocalStorage</code>: through <code>await</code>, timers, socket handlers and event listeners.</p>
+<p><code>graph.dispose()</code> closes all of it. From then on the graph hears nothing, like a worker that was terminated:</p>
+<ul>
+<li>No <code>close</code> handler, <code>onExit</code> or <code>'error'</code> event is called.</li>
+<li>A <code>fetch()</code> or a connection that was in flight does not reject.</li>
+<li>A promise waiting on a request, a child's exit, a file read, compression, <code>crypto.subtle</code>, a DNS lookup, <code>Bun.build</code> or a stream never settles.</li>
+<li>
+<code>FinalizationRegistry</code> cleanup callbacks are still called.</li>
+</ul>
+<p>Microtasks and <code>process.nextTick</code> callbacks the graph had already queued still run, once. Whatever that code starts does not start: a connection is not dialed, a UDP socket is not bound, nobody can connect to a server it listens with. Its promise stays pending rather than rejecting, so code that retries on failure stops there.</p>
+<p>The host's references to the graph's objects are dead too. Do not use a graph's socket, worker, child process, stream or <code>Response</code> after <code>dispose()</code>. An operation on one may fail or may never complete: <code>await worker.terminate()</code>, <code>server.close(callback)</code> or waiting for a child's <code>'exit'</code> can wait for ever. From a database the graph had open, the host gets "Database has closed". What was buffered and not yet written is dropped.</p>
+<p><code>dispose()</code> releases what a graph holds. It is not a sandbox:</p>
+<ul>
+<li>A process that leftover code starts with <code>Bun.spawn</code> or <code>child_process.spawn()</code> is started and then killed, so a very short command can finish first.</li>
+<li>Synchronous calls such as <code>Bun.spawnSync</code> and <code>fs.writeFileSync</code> run to completion.</li>
+<li>A <code>node:http</code> or <code>node:https</code> request goes through an <code>Agent</code>, and what an <code>Agent</code> opens belongs to the script that made the <code>Agent</code>. A request with no <code>agent</code> goes through <code>http.globalAgent</code>, which is shared (see <a href="#what-is-shared">What is shared</a>). Such a request is not the graph's: leftover code's still goes out, one in flight is not cut, and its <code>'response'</code> and <code>'error'</code> callbacks are still called after <code>dispose()</code>. Code whose requests should stop with its graph passes an <code>Agent</code> it made itself.</li>
+<li>
+<code>node:quic</code> is not covered yet: an endpoint a graph's code opens stays open after <code>dispose()</code>, and its handlers keep running. Code that opens one closes it before its graph is disposed.</li>
+<li>A file descriptor that script holds is the script's to manage: one from <code>fs.openSync()</code>, and the one inside a <code>FileHandle</code> or a <code>node:fs</code> stream. <code>dispose()</code> does not close it, as terminating a worker does not. Code that opens one closes it before its graph is disposed. A <code>FileHandle</code> that is garbage-collected unclosed is closed then, and reported as it is in any program: Node's <code>ERR_INVALID_STATE</code> ("A FileHandle object was closed during garbage collection") as an uncaught exception of the process.</li>
+</ul>
+<p>Native addons are shared, but their asynchronous work is the graph's too. A Node-API async work item or thread-safe function completes in the context of the graph whose code created it. After <code>dispose()</code> the addon's completion callback still runs, so it can free what it allocated. It cannot call into JavaScript: <code>napi_call_function</code> and the like return <code>napi_cannot_run_js</code>, as they do in a worker that is terminating. A promise it settles for the disposed graph stays pending. A promise it settles for the host or for another graph is settled.</p>
+<p>A thread-safe function keeps the process running only for as long as the graph that created it lives, whichever script asked it to (<code>napi_ref_threadsafe_function</code>). A ref taken after that graph was disposed holds until it is released. Its calls always run in the context of the graph that created it. If an addon keeps one thread-safe function for everybody and calls your JavaScript callbacks from it, load the addon in the host first, so that the function is the host's.</p>
+<h2 id="disposing">Disposing</h2>
+<p><code>graph.dispose()</code> also drops the graph's module registry and <code>require.cache</code>. Code of the graph that is still referenced keeps working, and an error in what still runs in its context, such as a tick it had queued, still goes to <code>onError</code>. From then on:</p>
+<ul>
+<li>
+<code>graph.import()</code>, <code>graph.run()</code> and the graph's <code>require()</code> fail with <code>ERR_INVALID_STATE</code>.</li>
+<li>
+<code>import()</code> from a function of the graph that the host calls fails the same way.</li>
+<li>
+<code>import()</code> by the disposed graph's own leftover code stays pending.</li>
+<li>Modules of the graph that had not run yet never will.</li>
+</ul>
+<p><code>dispose()</code> settles no promise. An <code>import()</code> that had not finished may reject or may never settle: what its modules were waiting for, such as a timer or a request, went with the graph. A host that may dispose a graph while importing into it should race the import the same way as a call, as shown below.</p>
+<h2 id="calling-into-a-graph">Calling into a graph</h2>
+<p>A function runs in its caller's context, whichever graph defined it. Code the host calls directly runs in the host's context, and a function of one graph that another graph's code calls runs in that other graph's. Use <code>run()</code> to enter the graph's own:</p>
+<div data-lang="ts"><div><div><div><div><div data-h="1"><pre data-language="typescript">app.start(); // what this opens is the host's
+graph.run(() =&gt; app.start()); // what this opens is the graph's</pre></div></div></div></div></div></div>
+<p>A promise that <code>run()</code> returns is the graph's: if the graph is disposed before it settles, it never does. When the host awaits a graph's asynchronous function and may dispose the graph meanwhile, race it against a promise of its own:</p>
+<div data-lang="ts"><div><div><div><div><div data-h="2"><pre data-language="typescript">const disposed = Promise.withResolvers&lt;never&gt;();
+const response = await Promise.race([graph.run(() =&gt; app.handle(request)), disposed.promise]);
+// elsewhere: graph.dispose(); disposed.reject(new Error("tenant was disposed"));</pre></div></div></div></div></div></div>
+<p><code>Bun.ModuleGraph.current</code> is the graph whose context the calling code is running in, or <code>undefined</code> in the host's. Host functions that several graphs share through <code>globals</code> can use it to tell their callers apart.</p>
+<p>So a host function a graph calls, such as one passed in <code>globals</code>, runs in that graph's context. The asynchronous work it starts is the graph's and is dropped with it at <code>dispose()</code>. For work that must finish whatever happens to the caller, such as an audit log or billing, leave the graph's context with a snapshot taken in the host:</p>
+<div data-lang="ts"><div><div><div><div><div data-h="3"><pre data-language="typescript">import { AsyncLocalStorage } from "node:async_hooks";
+
+const asHost = AsyncLocalStorage.snapshot(); // taken by the host, outside any graph
+const graph = new Bun.ModuleGraph({
+  globals: { record: (entry: string) =&gt; asHost(() =&gt; appendToAuditLog(entry)) },
+});</pre></div></div></div></div></div></div>
+<h2 id="errors">Errors</h2>
+<p>Uncaught exceptions and unhandled rejections go to the <code>onError</code> of the graph in whose context they happen, instead of the process-wide handlers. It is the same context that owns what the code opens: a graph's modules and everything they start run in the graph's context, and so does what the host calls through <code>run()</code>.</p>
+<p>Whose code threw does not matter, only where it ran. A function of the graph's that the host calls directly runs in the host's context, so what it throws later is the host's; call it through <code>run()</code> for the graph to get it. A host function that the graph's code calls runs in the graph's context, so what it throws there is the graph's.</p>
+<p><code>run()</code> rethrows to its caller what the function throws. If the caller does not catch it either, it is still the graph's: it was thrown in the graph's context, whatever it unwound through afterwards.</p>
+<p>An error that no code threw belongs to whoever opened the thing it happened to. A socket the graph opened that fails with no <code>error</code> handler reports to the graph's <code>onError</code>.</p>
+<p><code>graph.import()</code> returns its promise to whoever called it. If a module throws while it is evaluated the promise rejects, and if nobody handles that promise it is the caller's unhandled rejection, like a specifier that does not resolve or an <code>import()</code> into a disposed graph.</p>
+<p><code>onError</code> itself runs in the context the graph was made in: the host's, or the enclosing graph's for a graph that a graph's code made. What it throws, rejects or starts is that context's, so an error the handler lets escape again goes on to the host and does not come back to the same handler.</p>
+<p>A graph that was given no <code>onError</code> hands its errors to the <code>onError</code> of the graph in whose context it was made, and so on up to the host. It was made in a graph's context if that graph's code made it, or a host function that graph's code called did.</p>
+<h2 id="what-is-shared">What is shared</h2>
+<p>The global object, <code>globalThis</code> properties, plugins and native addons are shared by every graph and the host. So is <code>process</code>, unless you replace it through <code>globals</code>. A graph's listeners on something the host owns are that object's, so they outlive <code>dispose()</code>. That includes signal, <code>process.stdin</code> and <code>'exit'</code> listeners on the shared <code>process</code>, and listeners on an emitter the host passed in. <code>ModuleGraph</code> separates instances of an app you trust from each other. It is not a security sandbox.</p>
+<p><code>http.globalAgent</code> and <code>https.globalAgent</code> are shared too. A connection belongs to the <code>Agent</code> that opened it, and an <code>Agent</code> to the script that made it, so a request a graph makes without an <code>agent</code> uses a connection that is not the graph's: <code>dispose()</code> does not close it, and it keeps the process running like any connection of the host's. Code whose connections should go with its graph passes an <code>Agent</code> it made itself.</p>
+<p>The channels of <code>node:diagnostics_channel</code> are shared. A graph's subscriber hears what the host and other graphs publish, and it stays subscribed after <code>dispose()</code>.</p>
+<p><code>mock.module()</code> in <code>bun test</code> is one of the shared things: it applies to what a graph loads afterwards. A graph that already loaded the module keeps the instance it has.</p>
+</div><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; bun.com, oven-sh, Jarred Sumner<br>Licensed under the MIT License.<br>
+    <a href="https://bun.com/docs/runtime/module-graph" class="_attribution-link">https://bun.com/docs/runtime/module-graph</a>
+  </p>
+</div>

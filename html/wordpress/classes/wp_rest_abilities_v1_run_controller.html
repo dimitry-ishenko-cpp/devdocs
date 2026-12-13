@@ -12,6 +12,14 @@
 <td>Checks if a given request has permission to execute a specific ability.</td>
 </tr>
 <tr class="">
+<td><a href="wp_rest_abilities_v1_run_controller/coerce_input_to_schema.html">WP_REST_Abilities_V1_Run_Controller::coerce_input_to_schema</a></td>
+<td>Coerces raw request input to the types declared in the ability input schema.</td>
+</tr>
+<tr class="">
+<td><a href="wp_rest_abilities_v1_run_controller/ensure_error_status.html">WP_REST_Abilities_V1_Run_Controller::ensure_error_status</a></td>
+<td>Ensures a <a href="wp_error.html" rel="class">WP_Error</a> object carries an HTTP status, adding a default when none is set.</td>
+</tr>
+<tr class="">
 <td><a href="wp_rest_abilities_v1_run_controller/execute_ability.html">WP_REST_Abilities_V1_Run_Controller::execute_ability</a></td>
 <td>Executes an ability.</td>
 </tr>
@@ -28,8 +36,17 @@
 <td>Retrieves the schema for ability execution endpoint.</td>
 </tr>
 <tr class="">
+<td><a href="wp_rest_abilities_v1_run_controller/input_contains_error.html">WP_REST_Abilities_V1_Run_Controller::input_contains_error</a></td>
+<td>Determines whether a sanitized value is, or contains, a <a href="wp_error.html" rel="class">WP_Error</a>.</td>
+</tr>
+<tr class="">
 <td><a href="wp_rest_abilities_v1_run_controller/register_routes.html">WP_REST_Abilities_V1_Run_Controller::register_routes</a></td>
 <td>Registers the routes for ability execution.</td>
+</tr>
+<tr class="">
+<td><a href="wp_rest_abilities_v1_run_controller/sanitize_input_for_ability.html">WP_REST_Abilities_V1_Run_Controller::sanitize_input_for_ability</a></td>
+<td>Returns run input unchanged for backward compatibility. — <span class="deprecated-method">deprecated</span>
+</td>
 </tr>
 <tr class="">
 <td><a href="wp_rest_abilities_v1_run_controller/validate_request_method.html">WP_REST_Abilities_V1_Run_Controller::validate_request_method</a></td>
@@ -85,6 +102,13 @@
 					'callback'            =&gt; array( $this, 'execute_ability' ),
 					'permission_callback' =&gt; array( $this, 'check_ability_permissions' ),
 					'args'                =&gt; $this-&gt;get_run_args(),
+
+					/*
+					 * Serve the ability result as returned, so it follows the ability's output
+					 * schema whether it is an object, an array, or a scalar value: `_fields`,
+					 * `_embed` and response links leave it unchanged.
+					 */
+					'data_processing'     =&gt; false,
 				),
 				'schema' =&gt; array( $this, 'get_run_schema' ),
 			)
@@ -100,7 +124,7 @@
 	 * @return WP_REST_Response|WP_Error Response object on success, or WP_Error object on failure.
 	 */
 	public function execute_ability( $request ) {
-		$ability = wp_get_ability( $request['name'] );
+		$ability = wp_has_ability( $request['name'] ) ? wp_get_ability( $request['name'] ) : null;
 		if ( ! $ability ) {
 			return new WP_Error(
 				'rest_ability_not_found',
@@ -114,6 +138,12 @@
 		if ( is_wp_error( $result ) ) {
 			return $result;
 		}
+
+		/*
+		 * Preserve empty objects when encoding the result as JSON. Preparation can
+		 * convert empty PHP arrays to stdClass, also within object results.
+		 */
+		$result = wp_prepare_json_value_for_client( $result, $ability-&gt;get_output_schema() );
 
 		return rest_ensure_response( $result );
 	}
@@ -156,12 +186,13 @@
 	 * Checks if a given request has permission to execute a specific ability.
 	 *
 	 * @since 6.9.0
+	 * @since 7.2.0 Prepares the input read from the raw request.
 	 *
 	 * @param WP_REST_Request $request Full details about the request.
 	 * @return true|WP_Error True if the request has execution permission, WP_Error object otherwise.
 	 */
 	public function check_ability_permissions( $request ) {
-		$ability = wp_get_ability( $request['name'] );
+		$ability = wp_has_ability( $request['name'] ) ? wp_get_ability( $request['name'] ) : null;
 		if ( ! $ability || ! $ability-&gt;get_meta_item( 'show_in_rest' ) ) {
 			return new WP_Error(
 				'rest_ability_not_found',
@@ -178,12 +209,9 @@
 			return $is_valid;
 		}
 
-		$input    = $this-&gt;get_input_from_request( $request );
-		$input    = $ability-&gt;normalize_input( $input );
-		$is_valid = $ability-&gt;validate_input( $input );
-		if ( is_wp_error( $is_valid ) ) {
-			$is_valid-&gt;add_data( array( 'status' =&gt; 400 ) );
-			return $is_valid;
+		$input = $ability-&gt;prepare_input( $this-&gt;get_input_from_request( $request ) );
+		if ( is_wp_error( $input ) ) {
+			return $this-&gt;ensure_error_status( $input, 400 );
 		}
 
 		$result = $ability-&gt;check_permissions( $input );
@@ -200,6 +228,24 @@
 		}
 
 		return true;
+	}
+
+	/**
+	 * Ensures a WP_Error object carries an HTTP status, adding a default when none is set.
+	 *
+	 * @since 7.1.0
+	 *
+	 * @param WP_Error $error  Error object to update.
+	 * @param int      $status HTTP status code to add if not already present.
+	 * @return WP_Error The error object, with a default status when needed.
+	 */
+	private function ensure_error_status( WP_Error $error, int $status ): WP_Error {
+		$error_data = $error-&gt;get_error_data();
+		if ( ! is_array( $error_data ) || ! isset( $error_data['status'] ) ) {
+			$error-&gt;add_data( array( 'status' =&gt; $status ) );
+		}
+
+		return $error;
 	}
 
 	/**
@@ -223,6 +269,24 @@
 	}
 
 	/**
+	 * Returns run input unchanged for backward compatibility.
+	 *
+	 * This method is no longer registered as the input argument sanitizer.
+	 *
+	 * @since 7.1.0
+	 * @deprecated 7.2.0 Input is prepared by `check_ability_permissions()` and `WP_Ability::execute()`.
+	 *
+	 * @param mixed           $input   Raw input extracted from the request.
+	 * @param WP_REST_Request $request Unused. The request object.
+	 * @return mixed The unchanged input.
+	 */
+	public function sanitize_input_for_ability( $input, $request ) {
+		_deprecated_function( __METHOD__, '7.2.0' );
+
+		return $input;
+	}
+
+	/**
 	 * Retrieves the arguments for ability execution endpoint.
 	 *
 	 * @since 6.9.0
@@ -232,9 +296,11 @@
 	public function get_run_args(): array {
 		return array(
 			'input' =&gt; array(
-				'description' =&gt; __( 'Input parameters for the ability execution.' ),
-				'type'        =&gt; array( 'integer', 'number', 'boolean', 'string', 'array', 'object', 'null' ),
-				'default'     =&gt; null,
+				'description'       =&gt; __( 'Input parameters for the ability execution.' ),
+				'type'              =&gt; array( 'integer', 'number', 'boolean', 'string', 'array', 'object', 'null' ),
+				'default'           =&gt; null,
+				// Keep the raw input for the permission check and execution. This disables default REST coercion.
+				'sanitize_callback' =&gt; null,
 			),
 		);
 	}
@@ -263,7 +329,7 @@
 	}
 }
 </code></pre>
-<p class="wporg-dot-link-list"><a href="https://developer.wordpress.org/reference/files/wp-includes/rest-api/endpoints/class-wp-rest-abilities-v1-run-controller.php/">View all references</a> <a href="https://core.trac.wordpress.org/browser/tags/7.0/src/wp-includes/rest-api/endpoints/class-wp-rest-abilities-v1-run-controller.php#L19">View on Trac</a> <a href="https://github.com/WordPress/wordpress-develop/blob/7.0/src/wp-includes/rest-api/endpoints/class-wp-rest-abilities-v1-run-controller.php#L19-L244">View on GitHub</a></p></section>  <section><h2 id="changelog">Changelog</h2> <section style="margin-top:var(--wp--preset--spacing--20)"><figure class="wp-block-table "><table>
+<p class="wporg-dot-link-list"><a href="https://developer.wordpress.org/reference/file/wp-includes/rest-api/endpoints/class-wp-rest-abilities-v1-run-controller.php/">View all references</a> <a href="https://core.trac.wordpress.org/browser/tags/7.2/src/wp-includes/rest-api/endpoints/class-wp-rest-abilities-v1-run-controller.php#L19">View on Trac</a> <a href="https://github.com/WordPress/wordpress-develop/blob/7.2/src/wp-includes/rest-api/endpoints/class-wp-rest-abilities-v1-run-controller.php#L19-L293">View on GitHub</a></p></section>  <section><h2 id="changelog">Changelog</h2> <section style="margin-top:var(--wp--preset--spacing--20)"><figure class="wp-block-table "><table>
 <thead><tr>
 <th scope="col">Version</th>
 <th scope="col">Description</th>

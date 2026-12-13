@@ -1,0 +1,321 @@
+<h1>Neon Realtime Collection</h1>
+<p>Neon Realtime collections integrate TanStack DB with <a href="https://neon.com/docs/realtime/overview" target="_blank" rel="noopener">Neon Realtime</a>, syncing the results of live SQL queries from Postgres into client-side collections.</p>
+<h2 id="overview">Overview</h2>
+<p>The <code>@neon/realtime-tanstack</code> package, maintained by Neon, allows you to create collections that:</p>
+<ul>
+<li>Sync live SQL query results, including joins, aggregates, ordering, and limits</li>
+<li>Apply complete query results and committed change batches atomically</li>
+<li>Support local live queries with filters, sorts, and joins across collections</li>
+<li>Handle optimistic updates with transaction ID matching and automatic rollback on errors</li>
+</ul>
+<p>Neon Realtime is currently in beta. Follow the <a href="https://neon.com/docs/realtime/quickstart" target="_blank" rel="noopener">Neon Realtime quickstart</a> to enable it on your branch and configure your application's allowed origins before creating a collection.</p>
+<blockquote><p><strong>Version compatibility:</strong> The published <code>@neon/realtime-tanstack@0.1.1</code> adapter supports TanStack DB <strong>0.9 only</strong>. It has not been updated for <strong>1.0 RC</strong>. The TanStack DB examples below use 1.0 RC APIs and require a compatible adapter release. For a working 0.9 integration today, follow <a href="https://neon.com/docs/realtime/examples/tanstack" target="_blank" rel="noopener">Neon's TanStack example</a>.</p></blockquote>
+<h2 id="installation">Installation</h2>
+<p>In an existing TanStack DB 0.9 application, install the Realtime SDK and its adapter:</p>
+<pre data-language="bash">npm install @neon/realtime@0.1.1 @neon/realtime-tanstack@0.1.1</pre>
+<p>Keep your framework integration on a version that depends on <code>@tanstack/db</code> 0.9. The examples below use React's <code>@tanstack/react-db</code> integration. Do not install the current Neon adapter into a 1.0 RC application.</p>
+<h2 id="basic-usage">Basic Usage</h2>
+<p>A Realtime collection needs a client, a sealed query from your backend, and a stable key for each row. A sealed query lets the browser subscribe to an authorized SQL query without being able to change its SQL or parameters.</p>
+<p>The examples share this row type in <code>types.ts</code>:</p>
+<pre data-language="typescript">export type Todo = {
+  id: string
+  title: string
+  completed: boolean
+}</pre>
+<h3 id="seal-a-query-on-the-server">Seal a Query on the Server</h3>
+<p>Define and seal queries in trusted backend code. For example, this handler serves <code>POST /api/todos/live</code>. It assumes a <code>todos</code> table with <code>id</code>, <code>title</code>, <code>completed</code>, and <code>user_id</code> columns, and an application <code>requireUser</code> function that authenticates the request:</p>
+<pre data-language="typescript">import { createRealtime, rawSql } from '@neon/realtime/server'
+import { requireUser } from './auth'
+
+const realtime = createRealtime({
+  secret: process.env.NEON_REALTIME_SECRET!,
+  db: 'neondb',
+})
+
+export async function POST(request: Request) {
+  const user = await requireUser(request)
+  const input: unknown = await request.json()
+
+  if (
+    typeof input !== 'object' ||
+    input === null ||
+    !('userId' in input) ||
+    input.userId !== user.id
+  ) {
+    return new Response('Session changed', { status: 401 })
+  }
+
+  const query = rawSql(
+    'SELECT id, title, completed FROM todos WHERE user_id = $1',
+    [user.id],
+  )
+
+  return Response.json(await realtime.seal({ query }))
+}</pre>
+<p>Use the database name from your connection string for <code>db</code>. Keep <code>NEON_REALTIME_SECRET</code> on the server. Authorize the request before sealing, and derive user-specific parameters from the authenticated session. The browser's <code>userId</code> only checks that the session still belongs to the user who opened the collection; it does not grant access. See Neon's <a href="https://neon.com/docs/realtime/guides/queries" target="_blank" rel="noopener">query and authorization guide</a> for ORM adapters and other ways to expose sealed queries.</p>
+<h3 id="create-the-collection">Create the Collection</h3>
+<p>In browser code, create one Realtime client for your application. Export a factory that fetches the sealed query after sign-in, rather than fetching during module import. For example, in <code>collections.ts</code>:</p>
+<pre data-language="typescript">import { createCollection } from '@tanstack/react-db'
+import { createRealtimeClient } from '@neon/realtime/client'
+import { realtimeCollectionOptions } from '@neon/realtime-tanstack'
+import type { SealedLiveQuery } from '@neon/realtime/client'
+import type { Todo } from './types'
+
+const client = createRealtimeClient({
+  url: 'YOUR_NEON_REALTIME_URL',
+})
+
+async function fetchTodosQuery(
+  userId: string,
+  signal: AbortSignal,
+): Promise&lt;SealedLiveQuery&lt;Todo&gt;&gt; {
+  const response = await fetch('/api/todos/live', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ userId }),
+    signal,
+  })
+
+  if (!response.ok) {
+    throw new Error(`Could not fetch the todos query (${response.status})`)
+  }
+
+  return response.json()
+}
+
+export async function createTodosCollection(userId: string, signal: AbortSignal) {
+  const refreshQuery = () =&gt; fetchTodosQuery(userId, signal)
+  const query = await refreshQuery()
+  signal.throwIfAborted()
+
+  return createCollection(
+    realtimeCollectionOptions({
+      id: `todos:${userId}`,
+      client,
+      query,
+      refreshQuery,
+      getKey: (todo: Todo) =&gt; todo.id,
+      gcTime: 0,
+    }),
+  )
+}
+
+export type TodosCollection = Awaited&lt;ReturnType&lt;typeof createTodosCollection&gt;&gt;</pre>
+<p>Replace <code>YOUR_NEON_REALTIME_URL</code> with the Realtime URL for your branch. The client opens a WebSocket lazily and shares it across subscriptions. The adapter takes the client directly, so it does not need Neon's React <code>RealtimeProvider</code>.</p>
+<p>After sign-in, create an <code>AbortController</code> for that signed-in session and call <code>await createTodosCollection(user.id, controller.signal)</code> in your authenticated route loader or application setup. Handle setup errors there, then pass the result to components. Reuse that collection for the session. <code>gcTime: 0</code> disables automatic garbage collection so the session owner controls cleanup.</p>
+<p>On sign-out or a user switch, remove the collection's consumers, abort the controller, and await <code>todosCollection.cleanup()</code> before discarding it. Aborting also cancels a pending setup request; the factory checks the signal before returning a collection. Create a new controller and collection for the next session. Never reuse the previous user's collection or signal.</p>
+<p>This example is browser-only. For server rendering, use request-scoped collections and follow the <a href="../guides/ssr.html">SSR and hydration guide</a> and <a href="https://neon.com/docs/realtime/examples/tanstack" target="_blank" rel="noopener">Neon's TanStack Start example</a>.</p>
+<h2 id="configuration-options">Configuration Options</h2>
+<p>The <code>realtimeCollectionOptions</code> function accepts the following options:</p>
+<h3 id="required-options">Required Options</h3>
+<table>
+<thead><tr>
+<th>Option</th>
+<th>Description</th>
+</tr></thead>
+<tbody>
+<tr>
+<td><code>client</code></td>
+<td>A reusable <code>RealtimeClient</code> created with <code>createRealtimeClient()</code>
+</td>
+</tr>
+<tr>
+<td><code>query</code></td>
+<td>The initial <code>SealedLiveQuery&lt;Row&gt;</code> for the SQL query backing the collection</td>
+</tr>
+<tr>
+<td><code>getKey</code></td>
+<td>A function that returns a stable, unique string or number key for each row</td>
+</tr>
+</tbody>
+</table>
+<p>Use a primary key or another stable, unique value from the query result for <code>getKey</code>. A Realtime subscription's opaque <code>rowId</code> is not a stable application key.</p>
+<h3 id="optional-options">Optional Options</h3>
+<table>
+<thead><tr>
+<th>Option</th>
+<th>Description</th>
+</tr></thead>
+<tbody>
+<tr>
+<td><code>id</code></td>
+<td>A unique identifier for the collection</td>
+</tr>
+<tr>
+<td><code>refreshQuery</code></td>
+<td>An async function that obtains a fresh sealed query for the same SQL and parameters</td>
+</tr>
+<tr>
+<td><code>schema</code></td>
+<td>A <a href="https://standardschema.dev" target="_blank" rel="noopener">Standard Schema</a> compatible schema for collection validation</td>
+</tr>
+<tr>
+<td>
+<code>onInsert</code>, <code>onUpdate</code>, <code>onDelete</code>
+</td>
+<td>Mutation handlers that persist optimistic writes to your backend</td>
+</tr>
+<tr>
+<td><code>startSync</code></td>
+<td>Start syncing on collection creation instead of waiting for the first subscriber</td>
+</tr>
+<tr>
+<td><code>gcTime</code></td>
+<td>Time in milliseconds before an unused collection is garbage collected</td>
+</tr>
+</tbody>
+</table>
+<p>The adapter uses eager synchronization: it syncs the full result of the sealed SQL query. TanStack DB filters, ordering, joins, and limits run locally over those rows. They do not change the server query or fetch rows outside its result.</p>
+<p>See the <a href="https://neon.com/docs/realtime/sdks/typescript#tanstack-db-realtimecollectionconfig" target="_blank" rel="noopener">Neon SDK reference</a> for all supported options.</p>
+<h3 id="renewing-sealed-queries">Renewing Sealed Queries</h3>
+<p>Sealed queries are short-lived. Provide <code>refreshQuery</code> to renew the subscription before the current query expires. It must return a sealed query for the same SQL and parameter values. To change those parameters, create a collection with a newly sealed query.</p>
+<p>The adapter retries failed refresh requests. Once a collection is ready, it retains its last rows and stays ready while the subscription reconnects or waits for renewal. Readiness alone does not mean those rows are current. A terminal subscription error ends automatic recovery; handle sync failures in the UI as shown below.</p>
+<p>Use your application's auth state to end the session lifecycle described above on sign-out, a user switch, or a 401 renewal response. A failed renewal request alone does not clear the collection's rows. The server's user check prevents a renewal from silently switching the collection to another user's query. Sealed queries are bearer tokens: send them over HTTPS and keep them out of URLs, logs, and persistent browser storage.</p>
+<h2 id="querying-the-collection">Querying the Collection</h2>
+<p>Pass the collection to your components and use TanStack DB's <code>useLiveQuery</code> to derive local views from the synced rows:</p>
+<pre data-language="jsx">import { eq, useLiveQuery } from '@tanstack/react-db'
+import type { Collection } from '@tanstack/react-db'
+import type { RealtimeCollectionUtils } from '@neon/realtime-tanstack'
+import type { Todo } from './types'
+
+export function TodoList({
+  todosCollection,
+}: {
+  todosCollection: Collection&lt;Todo, string, RealtimeCollectionUtils&gt;
+}) {
+  const {
+    data: todos,
+    isReady,
+    isLoading,
+    isLoadingError,
+    isCrashed,
+    isSyncError,
+  } = useLiveQuery({
+    query: (q) =&gt;
+      q
+        .from({ todo: todosCollection })
+        .where(({ todo }) =&gt; eq(todo.completed, false))
+        .orderBy(({ todo }) =&gt; todo.title, 'asc'),
+  })
+
+  if (isLoadingError || isCrashed) return &lt;p&gt;Could not load todos&lt;/p&gt;
+  if (isLoading) return &lt;p&gt;Loading todos...&lt;/p&gt;
+  if (!isReady) return null
+
+  return (
+    &lt;&gt;
+      {isSyncError &amp;&amp; (
+        &lt;p&gt;Live updates stopped. Showing the last synced todos.&lt;/p&gt;
+      )}
+      &lt;ul&gt;
+        {todos.map((todo) =&gt; (
+          &lt;li key={todo.id}&gt;{todo.title}&lt;/li&gt;
+        ))}
+      &lt;/ul&gt;
+    &lt;/&gt;
+  )
+}</pre>
+<p>Sync begins when the first live query subscribes, unless <code>startSync</code> is enabled. The collection becomes ready after the first complete query result arrives. Other views can query the same rows without another sealed query or server round trip.</p>
+<h2 id="persistence-handlers-synchronization">Persistence Handlers &amp; Synchronization</h2>
+<p>Realtime syncs reads. Persist writes through your own backend using <code>onInsert</code>, <code>onUpdate</code>, and <code>onDelete</code>. TanStack DB applies changes optimistically and invokes the matching handler once per transaction, with all of its mutations.</p>
+<p>After the backend commits a write, wait for its Postgres transaction ID with <code>collection.utils.awaitTxId(txid, timeout)</code>. This keeps the optimistic state until the corresponding synced changes have entered TanStack DB's sync queue.</p>
+<p>In <code>collections.ts</code>, keep the existing imports, <code>client</code>, <code>fetchTodosQuery</code>, and <code>TodosCollection</code> type. Add the <code>api</code> import and error class below, and <strong>replace</strong> the existing <code>createTodosCollection</code> function with this writable version. The application API functions send <code>{ userId, batch }</code> in one request, pass <code>signal</code> to <code>fetch</code>, and return <code>{ txid: string | null }</code>, with <code>null</code> when no rows changed:</p>
+<pre data-language="typescript">import { api } from './api'
+
+export class NotSyncedYetError extends Error {}
+
+function notSyncedYet(cause: unknown): never {
+  throw new NotSyncedYetError('Saved, but not synced yet', { cause })
+}
+
+export async function createTodosCollection(userId: string, signal: AbortSignal) {
+  const refreshQuery = () =&gt; fetchTodosQuery(userId, signal)
+  const query = await refreshQuery()
+  signal.throwIfAborted()
+
+  return createCollection(
+    realtimeCollectionOptions({
+      id: `todos:${userId}`,
+      client,
+      query,
+      refreshQuery,
+      getKey: (todo: Todo) =&gt; todo.id,
+      gcTime: 0,
+      onInsert: async ({ transaction, collection }) =&gt; {
+        const { txid } = await api.todos.create({
+          userId,
+          batch: transaction.mutations.map(({ modified }) =&gt; modified),
+          signal,
+        })
+
+        if (txid) {
+          await collection.utils.awaitTxId(txid, 10_000).catch(notSyncedYet)
+        }
+      },
+      onUpdate: async ({ transaction, collection }) =&gt; {
+        const { txid } = await api.todos.update({
+          userId,
+          batch: transaction.mutations.map(({ key, changes }) =&gt; ({ id: key, changes })),
+          signal,
+        })
+
+        if (txid) {
+          await collection.utils.awaitTxId(txid, 10_000).catch(notSyncedYet)
+        }
+      },
+      onDelete: async ({ transaction, collection }) =&gt; {
+        const { txid } = await api.todos.delete({
+          userId,
+          batch: transaction.mutations.map(({ key }) =&gt; key),
+          signal,
+        })
+
+        if (txid) {
+          await collection.utils.awaitTxId(txid, 10_000).catch(notSyncedYet)
+        }
+      },
+    }),
+  )
+}</pre>
+<p>Each backend handler must authenticate the request, reject a <code>userId</code> that differs from the session (as the sealing endpoint does), validate the batch, and scope writes to the authenticated user. Return the ID from the same Postgres transaction that performed the write, after it commits. Use <code>pg_current_xact_id()::text</code> to return the full 64-bit decimal string expected by Neon; for example, include it in a write statement's <code>RETURNING</code> clause. Write each batch atomically so there is one transaction ID to wait for. See Neon's <a href="https://neon.com/docs/realtime/guides/mutations#returning-the-txid-from-your-backend" target="_blank" rel="noopener">backend mutation examples</a>.</p>
+<p>Pass an explicit timeout to <code>awaitTxId</code>. Without one, it can wait until the transaction arrives or the collection is cleaned up. Keep waits bounded because TanStack DB holds synced changes while a mutation handler runs. A rejected write or failed wait rolls back the optimistic change.</p>
+<p>Once the backend returns a committed txid, a failed wait means the saved write is unconfirmed by sync. <code>NotSyncedYetError</code> preserves that distinction: show a saved-but-waiting notice and let sync catch up. Do not automatically retry the write. If your application supports retries after an ambiguous network failure, make backend writes idempotent with a stable request ID or row key.</p>
+<p>With the handlers configured, use the collection passed by your session owner. For example, in <code>addTodo.ts</code>:</p>
+<pre data-language="typescript">import { NotSyncedYetError } from './collections'
+import type { TodosCollection } from './collections'
+
+export async function addTodo(todosCollection: TodosCollection) {
+  const transaction = todosCollection.insert({
+    id: crypto.randomUUID(),
+    title: 'Try Neon Realtime',
+    completed: false,
+  })
+
+  try {
+    await transaction.when('settled')
+    return 'Saved'
+  } catch (error) {
+    if (error instanceof NotSyncedYetError) {
+      return 'Saved. It will appear when live updates reconnect.'
+    }
+    throw error
+  }
+}</pre>
+<p>Render the returned notice in your UI and handle other rejections as write errors. Use <code>todosCollection.update(id, (draft) =&gt; { draft.completed = true })</code> and <code>todosCollection.delete(id)</code> for updates and deletes, with the same settlement handling.</p>
+<p>An optimistic insert needs a complete row with its final key. Wait for a write to settle successfully before sending another write that depends on it, or disable controls while a row's <code>$hasPendingWrites</code> is true. After a <code>NotSyncedYetError</code>, wait for sync to show the saved row before sending a dependent write.</p>
+<h2 id="additional-resources">Additional Resources</h2>
+<ul>
+<li><a href="https://neon.com/docs/realtime/overview" target="_blank" rel="noopener">Neon Realtime documentation</a></li>
+<li><a href="https://neon.com/docs/realtime/guides/reactivity#tanstack-db" target="_blank" rel="noopener">TanStack DB integration guide</a></li>
+<li><a href="https://neon.com/docs/realtime/sdks/typescript#tanstack-db" target="_blank" rel="noopener">TanStack DB SDK reference</a></li>
+<li><a href="https://neon.com/docs/realtime/guides/mutations#with-tanstack-db-collections" target="_blank" rel="noopener">Optimistic mutations with TanStack DB</a></li>
+<li><a href="https://neon.com/docs/realtime/examples/tanstack" target="_blank" rel="noopener">TanStack Start example</a></li>
+<li><a href="../guides/live-queries.html">Live Queries guide</a></li>
+<li><a href="../guides/mutations.html">Mutations guide</a></li>
+<li><a href="../guides/error-handling.html">Error Handling guide</a></li>
+</ul><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; 2021-present Tanner Linsley<br>Licensed under the MIT License.<br>
+    <a href="https://tanstack.com/db/latest/docs/collections/neon-realtime-collection" class="_attribution-link">https://tanstack.com/db/latest/docs/collections/neon-realtime-collection</a>
+  </p>
+</div>

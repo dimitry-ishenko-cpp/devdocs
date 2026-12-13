@@ -1,0 +1,56 @@
+<h1>Testing Relay with Preloaded Queries</h1>
+<p>Components that use preloaded queries (<code>useQueryLoader</code> and <code>usePreloadedQuery</code> hooks) require slightly different and more convoluted test setup.</p> <p>In short, there are two steps that need to be performed <strong>before rendering the component</strong></p> <ol> <li>Configure the query resolver to generate the response via <code>environment.mock.queueOperationResolver</code>
+</li> <li>Record a pending queue invocation via <code>environment.mock.queuePendingOperation</code>
+</li> </ol> <h2 id="symptoms-that-something-is-wrong">Symptoms that something is wrong</h2> <ol> <li>The test doesn't do what is expected from it.</li> <li>The query seems to be blocking instead of executing <ol> <li>E.g. the <code>Suspend</code> doesn't switch from "waiting" to "data loaded" state</li> </ol> </li> <li>If you add the <code>console.log</code> before and after <code>usePreloadedQuery</code>, only the "before" call is hit</li> </ol> <h2 id="tldr">TL;DR</h2> <pre data-language="javascript">const {RelayEnvironmentProvider} = require('react-relay');
+const {MockPayloadGenerator, createMockEnvironment} = require('relay-test-utils');
+const {act, render} = require('@testing-library/react');
+test("...", () =&gt; {
+  // arrange
+  const environment = createMockEnvironment();
+  environment.mock.queueOperationResolver(operation =&gt; {
+      return MockPayloadGenerator.generate(operation, {
+        CurrencyAmount() {
+          return {
+            formatted_amount: "1234$",
+          };
+        },
+      });
+    });
+  const query = YourComponentGraphQLQueryGoesHere; // can be the same, or just identical
+  const variables = {
+    // ACTUAL variables for the invocation goes here
+  };
+  environment.mock.queuePendingOperation(YourComponentGraphQLQuery, variables);
+
+ // act
+  const {getByTestId, ..otherStuffYouMightNeed} = render(
+    &lt;RelayEnvironmentProvider environment={environment}&gt;
+        &lt;YourComponent data-testid="1234" {...componentPropsIfAny}/&gt;
+    &lt;/RelayEnvironmentProvider&gt;
+  );
+  // trigger the loading - click a button, emit an event, etc. or ...
+  act(() =&gt; jest.runAllImmediates()); // ... if loadQuery is in the useEffect()
+  // assert
+  // your assertions go here
+});</pre> <h3 id="configure-the-query-resolver-to-generate-the-response">Configure the query resolver to generate the response</h3> <p>This is done via <code>environment.mock.queueOperationResolver(operation)</code> call, but getting it right might be tricky.</p> <p>The crux of this call is to return a mocked graphql result in a very particular format (as <code>MockResolvers</code> type, to be precise). This is done via a second parameter to <code>generate</code> - it is an object, whose keys are GraphQL types that we want to mock. (See <a href="../testing-relay-components/index.html#mock-payload-generator-and-the-relay_test_operation-directive"><code>mock-payload-generator</code></a>).</p> <p>Continuing on the above example:</p> <pre data-language="javascript">return MockPayloadGenerator.generate(operation, {
+  CurrencyAmount() { // &lt;-- the GraphQL type
+    return {
+      formatted_amount: "response_value" &lt;-- CurrencyAmount fields, selected in the query
+    };
+  }
+});</pre> <p>The tricky thing here is to obtain the name of the GraphQL type and fields to return. This can be done in two ways:</p> <ul> <li>Call <code>console.log(JSON.stringify(operation, null, 2))</code> and look for the <code>concreteType</code> that corresponds to what we want to mock. Then look at the sibling <code>selections</code> array, which describes the fields that are selected from that object.</li> </ul>  <p>It is <strong>possible</strong> to return different data for different query variables via <a href="../testing-relay-components/index.html#mock-resolver-context">Mock Resolver Context</a>. The query variables will be available on the <code>context.args</code>, but only to the <em>innermost function call</em> (for the query above, only <code>offer_ids</code> are available)</p> <pre data-language="javascript">CurrencyAmount(context) {
+  console.log(JSON.stringify(context, null, 2)); // &lt;--
+  return { formatted_amount: mockResponse }
+}
+// &lt;-- logs { ...snip..., "name": "subtotal_price_for_offers", args: { offer_ids: [...] } }</pre> <h3 id="record-a-pending-queue-invocation">Record a pending queue invocation</h3> <p>This is more straightforward - it is done via a call to <code>environment.mock.queuePendingOperation(query, variables)</code></p> <ul> <li>
+<code>Query</code> needs to match the query issues by the component. Simplest (and most robust against query changes) is to export the query from the component module and use it in the test, but having an <em>identical</em> (but not the same) query works as well.</li> <li>
+<code>variables</code> has to match the variables that will be used in this test invocation. <ul> <li>Beware of nested objects and arrays - they are compared via <code>areEqual</code> (<a href="https://github.com/facebook/relay/blob/046f758c6b411608371d4cc2f0a594ced331864e/packages/relay-test-utils/RelayModernMockEnvironment.js#L233">invocation code</a>) <ul> <li>Arrays are compared by values (not by reference), but the order of elements matter</li> <li>Nested objects - performs deep compare, order of keys is not relevant (this is not confirmed - please update this doc if you used a graphql query with "deep" structure*)*</li> </ul> </li> </ul> </li> </ul>  <h2 id="troubleshooting">Troubleshooting</h2> <ul> <li>
+<code>console.log</code>, <code>console.log</code> everywhere! Recommended places: <ul> <li>component: before and after <code>useQueryLoader, usePreloadedQuery, loadQuery</code>
+</li> <li>test: in <code>queueOperationResolver</code> callback</li> <li>library: in <code>RelayModernMockEnvironment.execute</code>, after the <code>const currentOperation = ...</code> call (<a href="https://github.com/facebook/relay/blob/046f758c6b411608371d4cc2f0a594ced331864e/packages/relay-test-utils/RelayModernMockEnvironment.js#L230">here</a>)</li> </ul> </li> <li>If <code>loadQuery</code> is not called - make sure to issue the triggering event. Depending on your component implementation it could be a user-action (like button click or key press), javascript event (via event emitter mechanisms) or a simple "delayed execution" with <code>useEffect</code>. <ul> <li>The <code>useEffect</code> case is probably easiest to miss - make sure to call <code>act(() =&gt; jest.runAllImmediates())</code> <strong>after</strong> rendering the component</li> </ul> </li> <li>If "before" <code>usePreloadedQuery</code> is hit, but "after" is not - the query suspends. This entire guide is written to resolve it - you might want to re-read it. But most likely it is either: <ul> <li>Used a different query - the query resolver would not be called, <code>currentOperation</code> will be <code>null</code>
+</li> <li>Query variables don't match - the query resolver would not be called, <code>currentOperation</code> will be <code>null</code> (make sure to inspect the <code>variables</code>). <ul> <li>Also, make sure arrays are in the same order, if any (or better yet, use sets, if at all possible).</li> </ul> </li> </ul> </li> <li>If data returned from the query is not what you expect, make sure you're generating the right graphql type. <ul> <li>You can tell you're mocking the wrong one if the return values look something like <code>&lt;mock-value-for-field-"formatted_amount"&gt;</code>
+</li> </ul> </li> </ul> <div class="note"><p>Make sure the component and the test use the same environment (i.e. there's no <code>&lt;RelayEnvironmentProvider environment={RelayFBEnvironment}&gt;</code> somewhere nested in your test React tree.</p></div> <h2 id="epilogue">Epilogue</h2> <p>Examples here use <code>testing-library-react</code>, but it works with the <code>react-test-renderer</code> as well.</p><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; Meta Platforms, Inc. and affiliates.<br>Licensed under the MIT License.<br>
+    <a href="https://relay.dev/docs/guides/testing-relay-with-preloaded-queries/" class="_attribution-link">https://relay.dev/docs/guides/testing-relay-with-preloaded-queries/</a>
+  </p>
+</div>

@@ -1,0 +1,117 @@
+<h1>Rendering Partially Cached Data</h1>
+<p>When rendering cached data in Relay, it is possible to perform partial rendering. We define <em>"partial rendering"</em> as the ability to immediately render a query that is partially cached. That is, parts of the query might be missing, but parts of the query might already be cached. In these cases, we want to be able to immediately render the parts of the query that are cached, without waiting on the full query to be fetched.</p> <p>This can be useful in scenarios where we want to render a screen or a page as fast as possible, and we know that some of the data for that page is already cached so we can skip a loading state. For example, take the profile page: it is very likely that the user's name has already been cached at some point during usage of the app, so when visiting a profile page, if the name of the user is cached, we'd like to render immediately, even if the rest of the data for the profile page isn't available yet.</p> <h3 id="fragments-as-boundaries-for-partial-rendering">Fragments as boundaries for partial rendering</h3> <p>To do this, we rely on the ability of fragment components to <em>suspend</em> (see the <a href="../../rendering/loading-states/index.html">Loading States with Suspense</a> section). A fragment component will suspend if any of the data it declared locally is missing during render, and is currently being fetched. Specifically, it will suspend until the data it requires is fetched, that is, until the query to which it belongs (its <em>parent query</em>) is fetched.</p> <p>Let's explain what this means with an example. Say we have the following fragment component:</p> <pre data-language="javascript">/**
+ * UsernameComponent.react.js
+ *
+ * Fragment Component
+ */
+
+import type {UsernameComponent_user$key} from 'UsernameComponent_user.graphql';
+
+const React = require('React');
+const {graphql, useFragment} = require('react-relay');
+
+type Props = {
+  user: UsernameComponent_user$key,
+};
+
+function UsernameComponent(props: Props) {
+  const user = useFragment(
+    graphql`
+      fragment UsernameComponent_user on User {
+        username
+      }
+    `,
+    props.user,
+  );
+  return (...);
+}
+
+module.exports = UsernameComponent;</pre> <p>And we have the following query component, which queries for some data, and also includes the fragment above:</p> <pre data-language="javascript">/**
+ * AppTabs.react.js
+ *
+ * Query Loader Component
+ */
+
+ // ....
+
+  const onSelectHomeTab = () =&gt; {
+    loadHomeTabQuery({id: '4'}, {fetchPolicy: 'store-or-network'});
+  }
+
+ // ...
+
+/**
+ * HomeTab.react.js
+ *
+ * Query Component
+ */
+
+const React = require('React');
+const {graphql, usePreloadedQuery} = require('react-relay');
+
+const UsernameComponent = require('./UsernameComponent.react');
+
+function HomeTab(props: Props) {
+  const data = usePreloadedQuery(
+    graphql`
+      query HomeTabQuery($id: ID!) {
+        user(id: $id) {
+          name
+          ...UsernameComponent_user
+        }
+      }
+    `,
+    props.queryRef,
+  );
+
+  return (
+    &lt;&gt;
+      &lt;h1&gt;{data.user?.name}&lt;/h1&gt;
+      &lt;UsernameComponent user={data.user} /&gt;
+    &lt;/&gt;
+  );
+}</pre> <p>Say that when this <code>HomeTab</code> component is rendered, we've already previously fetched <em>(<em>only</em>)</em> the <code>name</code> for the <code>User</code> with <code>{id: 4}</code>, and it is locally cached in the Relay store associated with our current Relay environment.</p> <p>If we attempt to render the query with a <code>fetchPolicy</code> that allows reusing locally cached data (<code>'store-or-network'</code>, or <code>'store-and-network'</code>), the following will occur:</p> <ul> <li>The query will check if any of its locally-required data is missing. In this case, <em>it isn't</em>. Specifically, the query is only directly selecting the <code>name</code> field, and that field <em>is</em> available in the store. <ul> <li>Relay considers data to be missing only if it is declared locally and missing. In other words, data that is selected within fragment spreads does not affect whether the outer query or fragment is determined to have missing data.</li> </ul> </li> <li>Given that the query doesn't have any data missing, it will render, and then attempt to render the child <code>UsernameComponent</code>.</li> <li>When the <code>UsernameComponent</code> attempts to render the <code>UsernameComponent_user</code> fragment, Relay will notice that some of the data required to render is missing; specifically, the <code>username</code> is missing. At this point, since <code>UsernameComponent</code> has missing data, it will suspend rendering until the network request completes. Note that regardless of which <code>fetchPolicy</code> you choose, a network request will always be started if any piece of data for the full query, i.e. including fragments, is missing.</li> </ul> <p>At this point, when <code>UsernameComponent</code> suspends due to the missing <code>username</code>, ideally we should still be able to render the <code>User</code>'s <code>name</code> immediately, since it's locally cached. However, since we aren't using a <code>Suspense</code> component to catch the fragment's suspension, the suspension will bubble up and the entire <code>App</code> component will be suspended.</p> <p>In order to achieve the desired effect of rendering the <code>name</code> when it's available even if the <code>username</code> is missing, we just need to wrap the <code>UsernameComponent</code> in <code>Suspense,</code> to <em>allow</em> the other parts of <code>App</code> to continue rendering:</p> <pre data-language="javascript">/**
+ * HomeTab.react.js
+ *
+ * Query Component
+ */
+
+const React = require('React');
+const {Suspense} = require('React');
+const {graphql, usePreloadedQuery} = require('react-relay');
+
+const UsernameComponent = require('./UsernameComponent.react');
+
+
+function HomeTab() {
+  const data = usePreloadedQuery(
+    graphql`
+      query AppQuery($id: ID!) {
+        user(id: $id) {
+          name
+          ...UsernameComponent_user
+        }
+      }
+    `,
+    props.queryRef,
+  );
+
+  return (
+    &lt;&gt;
+      &lt;h1&gt;{data.user?.name}&lt;/h1&gt;
+
+      {/*
+        Wrap the UserComponent in Suspense to allow other parts of the
+        App to be rendered even if the username is missing.
+      */}
+      &lt;Suspense fallback={&lt;LoadingSpinner label="Fetching username" /&gt;}&gt;
+        &lt;UsernameComponent user={data.user} /&gt;
+      &lt;/Suspense&gt;
+    &lt;/&gt;
+  );
+}</pre> <p>// @fb-only</p> <p>The process that we described above works the same way for nested fragments (i.e. fragments included within other fragments). This means that if the data required to render a fragment is locally cached, the fragment component will be able to render, regardless of whether data for any of its child or descendant fragments is missing. If data for a child fragment is missing, we can wrap it in a <code>Suspense</code> component to allow other fragments and parts of the app to continue rendering.</p> <p>As mentioned in our motivating example, this is desirable because it can allows us to skip loading states entirely. More specifically, the ability to render data that is partially available allows us to render intermediate UI states that more closely resemble the final rendered state.</p> <p>// @fb-only</p><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; Meta Platforms, Inc. and affiliates.<br>Licensed under the MIT License.<br>
+    <a href="https://relay.dev/docs/guided-tour/reusing-cached-data/rendering-partially-cached-data/" class="_attribution-link">https://relay.dev/docs/guided-tour/reusing-cached-data/rendering-partially-cached-data/</a>
+  </p>
+</div>

@@ -1,0 +1,2532 @@
+<h1>Live Queries</h1>
+<p>TanStack DB provides a powerful, type-safe query system that allows you to fetch, filter, transform, and aggregate data from collections using a SQL-like fluent API. All queries are <strong>live</strong> by default, meaning they automatically update when the underlying data changes.</p>
+<p>The query system is built around an API similar to SQL query builders like Kysely or Drizzle. You chain methods together to compose a query, and each method returns a new query builder. The builder doesn't generally perform operations in call order. Instead, it composes the query into an incremental pipeline that gets compiled and executed efficiently. One exception is repeated <code>orderBy</code> calls: their call order defines sort precedence.</p>
+<p>Live queries resolve to collections that automatically update when their underlying data changes. You can subscribe to changes, iterate over results, and use all the standard collection methods.</p>
+<pre data-language="typescript">import { createCollection, liveQueryCollectionOptions, eq } from '@tanstack/db'
+
+const activeUsers = createCollection(liveQueryCollectionOptions({
+  query: (q) =&gt;
+    q
+      .from({ user: usersCollection })
+      .where(({ user }) =&gt; eq(user.active, true))
+      .select(({ user }) =&gt; ({
+        id: user.id,
+        name: user.name,
+        email: user.email,
+      }))
+}))</pre>
+<p>The result types are automatically inferred from your query structure, providing full TypeScript support. When you use a <code>select</code> clause, the result type matches your projection. Without <code>select</code>, you get the full schema with proper join optionality.</p>
+<h2 id="virtual-properties">Virtual properties</h2>
+<p>Live query results include computed, read-only virtual properties on every row:</p>
+<ul>
+<li>
+<code>$hasPendingWrites</code>: <code>true</code> while a pending local optimistic mutation affects the row; otherwise <code>false</code>. It is always <code>false</code> for local-only collections. It does not indicate server acknowledgement.</li>
+<li>
+<code>$origin</code>: Collection attribution for the current row. Optimistic rows are <code>"local"</code>; source rows use key and timing, not a source client ID. A peer write can be <code>"local"</code>. A truncate does not consume an active mutation's attribution for an untouched key. See <a href="../reference/type-aliases/virtualorigin.html">VirtualOrigin</a> for settlement, truncate, and overlap rules. Local-only Collections always use <code>"local"</code>.</li>
+<li>
+<code>$key</code>: the row key for the result. Joined rows use a composite key for each pair, including whole-source selections and spreads. An explicit <code>getKey</code> replaces that key. Source-attributed selections retain the other source fields.</li>
+<li>
+<code>$collectionId</code>: the selected source Collection's ID for a whole-row <code>.select</code> or a <code>.select</code> projection that spreads a source row, including a joined row. With multiple source spreads, the last spread supplies the metadata. Other projections receive the live-query Collection's ID, regardless of selected virtual field names. A functional <code>.fn.select()</code> retains source metadata only when it returns a source row directly. A new object, including a spread, receives the live-query Collection's metadata.</li>
+</ul>
+<p>These props can be used in <code>where</code>, <code>select</code>, and <code>orderBy</code> clauses. They are added to query outputs automatically and should not be persisted back to storage.</p>
+<p>These metadata rules apply to published Collection row roots, including Collection-valued includes. Intermediate subquery projections, <code>.fn.select()</code>, <code>.fn.where()</code> and <code>.fn.having()</code> inputs, inline includes and Effect outputs keep their authored fields. For example, an intermediate projection with <code>$collectionId: 'application'</code> exposes that string to a downstream callback. Publishing that value as a Collection row supplies genuine computed metadata. Read source metadata before projection when you need the source's attribution.</p>
+<h2 id="table-of-contents">Table of Contents</h2>
+<ul>
+<li><a href="#creating-live-query-collections">Creating Live Query Collections</a></li>
+<li><a href="#one-shot-queries-with-queryonce">One-shot Queries with queryOnce</a></li>
+<li><a href="#from-clause">From Clause</a></li>
+<li><a href="#where-clauses">Where Clauses</a></li>
+<li><a href="#select">Select Projections</a></li>
+<li><a href="#joins">Joins</a></li>
+<li><a href="#subqueries">Subqueries</a></li>
+<li><a href="#includes">Includes</a></li>
+<li><a href="#groupby-and-aggregations">groupBy and Aggregations</a></li>
+<li><a href="#findone">findOne</a></li>
+<li><a href="#distinct">Distinct</a></li>
+<li><a href="#order-by-limit-and-offset">Order By, Limit, and Offset</a></li>
+<li><a href="#composable-queries">Composable Queries</a></li>
+<li><a href="#reactive-effects-createeffect">Reactive Effects (createEffect)</a></li>
+<li><a href="#expression-functions-reference">Expression Functions Reference</a></li>
+<li><a href="#functional-variants">Functional Variants</a></li>
+</ul>
+<h2 id="creating-live-query-collections">Creating Live Query Collections</h2>
+<p>To create a live query collection, you can use <code>liveQueryCollectionOptions</code> with <code>createCollection</code>, or use the convenience function <code>createLiveQueryCollection</code>.</p>
+<h3 id="using-livequerycollectionoptions">Using liveQueryCollectionOptions</h3>
+<p>The fundamental way to create a live query is using <code>liveQueryCollectionOptions</code> with <code>createCollection</code>:</p>
+<pre data-language="typescript">import { createCollection, liveQueryCollectionOptions, eq } from '@tanstack/db'
+
+const activeUsers = createCollection(liveQueryCollectionOptions({
+  query: (q) =&gt;
+    q
+      .from({ user: usersCollection })
+      .where(({ user }) =&gt; eq(user.active, true))
+      .select(({ user }) =&gt; ({
+        id: user.id,
+        name: user.name,
+      }))
+}))</pre>
+<h3 id="configuration-options">Configuration Options</h3>
+<p>For more control, you can specify additional options:</p>
+<pre data-language="typescript">const activeUsers = createCollection(liveQueryCollectionOptions({
+  id: 'active-users', // Optional: auto-generated if not provided
+  query: (q) =&gt;
+    q
+      .from({ user: usersCollection })
+      .where(({ user }) =&gt; eq(user.active, true))
+      .select(({ user }) =&gt; ({
+        id: user.id,
+        name: user.name,
+      })),
+  getKey: (user) =&gt; user.id, // Optional: uses stream key if not provided
+  startSync: true, // Optional: starts the live query's sync run immediately
+}))</pre>
+<table>
+<thead><tr>
+<th>Option</th>
+<th>Type</th>
+<th>Description</th>
+</tr></thead>
+<tbody>
+<tr>
+<td><code>id</code></td>
+<td>
+<code>string</code> (optional)</td>
+<td>An optional unique identifier for the live query. If not provided, it will be auto-generated. This is useful for debugging and logging.</td>
+</tr>
+<tr>
+<td><code>query</code></td>
+<td>
+<code>QueryBuilder</code> or function</td>
+<td>The query definition, this is either a <code>Query</code> instance or a function that returns a <code>Query</code> instance.</td>
+</tr>
+<tr>
+<td><code>getKey</code></td>
+<td>
+<code>(item) =&gt; string | number</code> (optional)</td>
+<td>A function that extracts a unique key from each row. If not provided, the stream's internal key will be used. For simple cases this is the key from the parent collection, but in the case of joins, the auto-generated key will be a composite of the parent keys. Using <code>getKey</code> is useful when you want to use a specific key from a parent collection for the resulting collection.</td>
+</tr>
+<tr>
+<td><code>schema</code></td>
+<td>
+<code>Schema</code> (optional)</td>
+<td>Optional schema for validation</td>
+</tr>
+<tr>
+<td><code>startSync</code></td>
+<td>
+<code>boolean</code> (optional)</td>
+<td>Whether to start the live query's sync run immediately. Defaults to <code>false</code>. A live query reads local memory: until it has a subscriber or a preload, it shows only rows its source collections already hold and starts no network work for them.</td>
+</tr>
+<tr>
+<td><code>gcTime</code></td>
+<td>
+<code>number</code> (optional)</td>
+<td>Garbage collection time in milliseconds. Defaults to <code>5000</code> (5 seconds).</td>
+</tr>
+<tr>
+<td><code>autoIndex</code></td>
+<td>
+<code>'off' | 'eager'</code> (optional)</td>
+<td>Automatic indexing for this live-query collection's output. Defaults to <code>'off'</code>. Eager indexing requires <code>defaultIndexType</code>.</td>
+</tr>
+<tr>
+<td><code>defaultIndexType</code></td>
+<td>
+<code>IndexConstructor</code> (optional)</td>
+<td>Index implementation used for automatic indexes and <code>createIndex</code> calls that omit <code>indexType</code>, such as <code>BasicIndex</code> or <code>BTreeIndex</code>.</td>
+</tr>
+</tbody>
+</table>
+<h3 id="indexing-intermediate-results">Indexing Intermediate Results</h3>
+<p>When another query reads a live-query collection, indexes on that collection can speed up downstream filters and ordered pages. Set the indexing options on the collection that holds the intermediate results:</p>
+<pre data-language="typescript">import { BasicIndex, createLiveQueryCollection } from '@tanstack/db'
+
+const cachedUsers = createLiveQueryCollection({
+  query: (q) =&gt; q.from({ user: usersCollection })
+    .select(({ user }) =&gt; ({ id: user.id, name: user.name })),
+  autoIndex: 'eager',
+  defaultIndexType: BasicIndex,
+})
+
+const firstUsers = createLiveQueryCollection((q) =&gt;
+  q.from({ user: cachedUsers })
+    .orderBy(({ user }) =&gt; user.name)
+    .limit(20)
+)</pre>
+<p>The downstream query creates a matching index on <code>cachedUsers</code> when needed. These options also work inside <code>liveQueryCollectionOptions</code> and framework hook config objects. Each live-query collection controls its own indexing policy; the options do not change its source collections. Setting <code>defaultIndexType</code> alone leaves automatic indexing off and supplies the type for manual indexes. React and Preact retain these options in a mounted binding until its query or nonempty <code>queryKey</code> changes. Independent React Suspense bindings share an output Collection only when their supplied Collection options agree; object and function options must use the same references. <code>DbClient.preloadLiveQuery</code> requires <code>defaultIndexType</code> for every eager declaration, even when rows are already cached.</p>
+<h3 id="convenience-function">Convenience Function</h3>
+<p>For simpler cases, you can use <code>createLiveQueryCollection</code> as a shortcut:</p>
+<pre data-language="typescript">import { createLiveQueryCollection, eq } from '@tanstack/db'
+
+const activeUsers = createLiveQueryCollection((q) =&gt;
+  q
+    .from({ user: usersCollection })
+    .where(({ user }) =&gt; eq(user.active, true))
+    .select(({ user }) =&gt; ({
+      id: user.id,
+      name: user.name,
+    }))
+)</pre>
+<h2 id="one-shot-queries-with-queryonce">One-shot Queries with queryOnce</h2>
+<p>If you need a one-time snapshot (no ongoing reactivity), use <code>queryOnce</code>. It creates a live query collection, preloads it, extracts the results, and cleans up automatically so you do not have to remember to call <code>cleanup()</code>.</p>
+<pre data-language="typescript">import { eq, queryOnce } from '@tanstack/db'
+
+// Basic one-shot query
+const activeUsers = await queryOnce((q) =&gt;
+  q
+    .from({ user: usersCollection })
+    .where(({ user }) =&gt; eq(user.active, true))
+    .select(({ user }) =&gt; ({ id: user.id, name: user.name }))
+)
+
+// Single result with findOne()
+const user = await queryOnce((q) =&gt;
+  q
+    .from({ user: usersCollection })
+    .where(({ user }) =&gt; eq(user.id, userId))
+    .findOne()
+)</pre>
+<p>Use <code>queryOnce</code> for scripts, background tasks, data export, or AI/LLM context building. <code>findOne()</code> resolves to <code>undefined</code> when no rows match. For UI bindings and reactive updates, use live queries instead.</p>
+<h3 id="using-with-frameworks">Using with Frameworks</h3>
+<p>In React, you can use the <code>useLiveQuery</code> hook:</p>
+<pre data-language="jsx">import { eq, useLiveQuery } from '@tanstack/react-db'
+
+function UserList() {
+  const { data: activeUsers } = useLiveQuery({
+    query: (q) =&gt;
+      q
+        .from({ user: usersCollection })
+        .where(({ user }) =&gt; eq(user.active, true)),
+  })
+
+  return (
+    &lt;ul&gt;
+      {activeUsers.map(user =&gt; (
+        &lt;li key={user.id}&gt;{user.name}&lt;/li&gt;
+      ))}
+    &lt;/ul&gt;
+  )
+}</pre>
+<p>In Angular, you can use the <code>injectLiveQuery</code> function:</p>
+<pre data-language="typescript">import { Component } from '@angular/core'
+import { injectLiveQuery } from '@tanstack/angular-db'
+
+@Component({
+  selector: 'user-list',
+  template: `
+    @for (user of activeUsers.data(); track user.id) {
+      &lt;li&gt;{{ user.name }}&lt;/li&gt;
+    }
+  `
+})
+export class UserListComponent {
+  activeUsers = injectLiveQuery((q) =&gt;
+    q
+      .from({ user: usersCollection })
+      .where(({ user }) =&gt; eq(user.active, true))
+  )
+}</pre>
+<blockquote><p><strong>Note:</strong> React hooks derive query identity from structured query IR by default. Dependency-array hook forms were removed in the first 1.0 RC. Use derived query identity or an explicit, nonempty <code>queryKey</code>. In React and Preact, an unhashable query without a nonempty <code>queryKey</code> throws <code>UnhashableQueryIRError</code>. See the <a href="../framework/react/overview.html#query-identity">React Adapter documentation</a> for details.</p></blockquote>
+<p>For server rendering and hydration, live query preloading transports the ordered query result without implicitly serializing its source collections. Explicit collection preloading still transports normalized collection rows. See the <a href="ssr.html">SSR and Hydration guide</a>.</p>
+<h4 id="when-react-needs-a-query-key">When React Needs a Query Key</h4>
+<p>Use <code>queryKey</code> when the query contains opaque runtime logic that cannot be represented in structured IR, such as <code>.fn.where</code>, <code>.fn.select</code>, or <code>.fn.having</code>. The key becomes the explicit identity for that query:</p>
+<pre data-language="jsx">function UserSearch({ search }: { search: string }) {
+  const { data } = useLiveQuery({
+    queryKey: [usersCollection.id, 'search', search],
+    query: (q) =&gt;
+      q
+        .from({ user: usersCollection })
+        .fn.where(({ user }) =&gt;
+          user.name.toLowerCase().includes(search.toLowerCase())
+        ),
+  })
+
+  return &lt;div&gt;{data.length} users&lt;/div&gt;
+}</pre>
+<p>You can also provide a <code>queryKey</code> as a performance escape hatch for a very hot render path, but normal structured queries should omit it.</p>
+<p>For bindings that compare query identity, treat the key and its nested values as immutable. Fresh plain objects and arrays with equal contents keep the authored query; record property order does not matter. Replace changed nested objects and their parents to invalidate the query on the next framework update. Mutating a key in place has no supported invalidation behavior.</p>
+<p>Query identity matters where a hook compares it to decide whether to compile again: React and Preact compare it on every render, and a <code>DbClient</code> matches preloaded and hydrated queries by it. Those hooks throw <code>UnhashableQueryIRError</code> when they compile an opaque, unhashable query without <code>queryKey</code>; an empty <code>queryKey</code> counts as none. React development builds also warn once when deriving identity becomes expensive, pointing to the same <code>queryKey</code> escape hatch. Vue, Solid, Angular, and Svelte without a <code>DbClient</code> compile again whenever their reactive reads change, so they need no identity and accept any query.</p>
+<p>The derived identity names each source by its Collection ID. While a hook that compares identity is mounted, each Collection ID its queries read must keep naming one source Collection object; a different object under an ID the hook already read throws <code>SourceCollectionIdReuseError</code> instead of returning rows from the old source.</p>
+<p>For more details on framework integration, see the <a href="../framework/react/overview.html">React</a>, <a href="https://tanstack.com/db/latest/docs/framework/preact/overview">Preact</a>, <a href="https://tanstack.com/db/latest/docs/framework/vue/overview">Vue</a>, <a href="https://tanstack.com/db/latest/docs/framework/solid/overview">Solid</a>, <a href="https://tanstack.com/db/latest/docs/framework/svelte/overview">Svelte</a>, and <a href="https://tanstack.com/db/latest/docs/framework/angular/overview">Angular</a> adapter documentation.</p>
+<h3 id="using-with-react-suspense">Using with React Suspense</h3>
+<p>For React applications, you can use the <code>useLiveSuspenseQuery</code> hook to integrate with React Suspense boundaries. This hook suspends rendering while data loads initially, then streams updates without re-suspending.</p>
+<p>For SQLite persisted Collections, you can opt into a network-first initial render on every query source. A completed restore can release React or Solid Suspense after a network deadline or source failure. On-demand sources apply this to each query demand that settled online before. React also handles a failed client query stream this way. See <a href="sqlite-persistence.html#render-after-sqlite-restore">Render after SQLite restore</a> for setup and limits.</p>
+<pre data-language="jsx">import { useLiveSuspenseQuery } from '@tanstack/react-db'
+import { Suspense } from 'react'
+
+function UserList() {
+  // This will suspend until data is ready
+  const { data } = useLiveSuspenseQuery({
+    query: (q) =&gt;
+      q
+        .from({ user: usersCollection })
+        .where(({ user }) =&gt; eq(user.active, true)),
+  })
+
+  // data is always defined - no need for optional chaining
+  return (
+    &lt;ul&gt;
+      {data.map(user =&gt; (
+        &lt;li key={user.id}&gt;{user.name}&lt;/li&gt;
+      ))}
+    &lt;/ul&gt;
+  )
+}
+
+function App() {
+  return (
+    &lt;Suspense fallback={&lt;div&gt;Loading users...&lt;/div&gt;}&gt;
+      &lt;UserList /&gt;
+    &lt;/Suspense&gt;
+  )
+}</pre>
+<h4 id="type-safety">Type Safety</h4>
+<p>The key difference from <code>useLiveQuery</code> is that <code>data</code> is always defined (never <code>undefined</code>). The hook suspends during initial load, so by the time your component renders, data is guaranteed to be available:</p>
+<pre data-language="jsx">function UserStats() {
+  const { data } = useLiveSuspenseQuery({
+    query: (q) =&gt; q.from({ user: usersCollection }),
+  })
+
+  // TypeScript knows data is Array&lt;User&gt;, not Array&lt;User&gt; | undefined
+  return &lt;div&gt;Total users: {data.length}&lt;/div&gt;
+}</pre>
+<h4 id="error-handling">Error Handling</h4>
+<p>Combine with Error Boundaries to handle loading errors:</p>
+<pre data-language="jsx">import { ErrorBoundary } from 'react-error-boundary'
+
+function App() {
+  return (
+    &lt;ErrorBoundary fallback={&lt;div&gt;Failed to load users&lt;/div&gt;}&gt;
+      &lt;Suspense fallback={&lt;div&gt;Loading users...&lt;/div&gt;}&gt;
+        &lt;UserList /&gt;
+      &lt;/Suspense&gt;
+    &lt;/ErrorBoundary&gt;
+  )
+}</pre>
+<h4 id="reactive-updates">Reactive Updates</h4>
+<p>After the initial load, data updates stream in without re-suspending:</p>
+<pre data-language="jsx">function UserList() {
+  const { data } = useLiveSuspenseQuery({
+    query: (q) =&gt; q.from({ user: usersCollection }),
+  })
+
+  // Suspends once during initial load
+  // After that, data updates automatically when users change
+  // UI never re-suspends for live updates
+  return (
+    &lt;ul&gt;
+      {data.map(user =&gt; (
+        &lt;li key={user.id}&gt;{user.name}&lt;/li&gt;
+      ))}
+    &lt;/ul&gt;
+  )
+}</pre>
+<h4 id="re-suspending-on-query-identity-changes">Re-suspending on Query Identity Changes</h4>
+<p>When the derived query identity changes, the hook re-suspends to load new data:</p>
+<pre data-language="jsx">function FilteredUsers({ minAge }: { minAge: number }) {
+  const { data } = useLiveSuspenseQuery({
+    query: (q) =&gt;
+      q
+        .from({ user: usersCollection })
+        .where(({ user }) =&gt; gt(user.age, minAge)),
+  })
+
+  return (
+    &lt;ul&gt;
+      {data.map(user =&gt; (
+        &lt;li key={user.id}&gt;{user.name} - {user.age}&lt;/li&gt;
+      ))}
+    &lt;/ul&gt;
+  )
+}</pre>
+<h4 id="when-to-use-which-hook">When to Use Which Hook</h4>
+<ul>
+<li>
+<p><strong>Use <code>useLiveSuspenseQuery</code></strong> when:</p>
+<ul>
+<li>You want to use React Suspense for loading states</li>
+<li>You prefer handling loading/error states with <code>&lt;Suspense&gt;</code> and <code>&lt;ErrorBoundary&gt;</code> components</li>
+<li>You want guaranteed non-undefined data types</li>
+<li>The query always needs to run (not conditional)</li>
+</ul>
+</li>
+<li>
+<p><strong>Use <code>useLiveQuery</code></strong> when:</p>
+<ul>
+<li>You prefer conditional rendering for optional query inputs</li>
+<li>You prefer handling loading/error states within your component</li>
+<li>You want to show loading states inline without Suspense</li>
+<li>You need access to <code>status</code> and <code>isLoading</code> flags</li>
+<li>
+<strong>You're using a router with loaders</strong> (React Router, TanStack Router, etc.) - preload in the loader and use <code>useLiveQuery</code> in the component</li>
+</ul>
+</li>
+</ul>
+<pre data-language="jsx">// useLiveQuery - handle states in component
+function UserList() {
+  const { data, status, isLoading } = useLiveQuery({
+    query: (q) =&gt; q.from({ user: usersCollection }),
+  })
+
+  if (isLoading) return &lt;div&gt;Loading...&lt;/div&gt;
+  if (status === 'error') return &lt;div&gt;Error loading users&lt;/div&gt;
+
+  return &lt;ul&gt;{data?.map(user =&gt; &lt;li key={user.id}&gt;{user.name}&lt;/li&gt;)}&lt;/ul&gt;
+}
+
+// useLiveSuspenseQuery - handle states with Suspense/ErrorBoundary
+function UserList() {
+  const { data } = useLiveSuspenseQuery({
+    query: (q) =&gt; q.from({ user: usersCollection }),
+  })
+
+  return &lt;ul&gt;{data.map(user =&gt; &lt;li key={user.id}&gt;{user.name}&lt;/li&gt;)}&lt;/ul&gt;
+}
+
+// useLiveQuery with router loader - recommended pattern
+// In your route configuration:
+const route = {
+  path: '/users',
+  loader: async () =&gt; {
+    // Preload the collection in the loader
+    await usersCollection.preload()
+    return null
+  },
+  component: UserList,
+}
+
+// In your component:
+function UserList() {
+  // Collection is already loaded, so data is immediately available
+  const { data } = useLiveQuery({
+    query: (q) =&gt; q.from({ user: usersCollection }),
+  })
+
+  return &lt;ul&gt;{data?.map(user =&gt; &lt;li key={user.id}&gt;{user.name}&lt;/li&gt;)}&lt;/ul&gt;
+}</pre>
+<h3 id="stale-data-and-the-health-tree">Stale Data and the Health Tree</h3>
+<p>Every live query hook also returns <code>health</code>, a health tree with one node for the query and one for each source alias. After the query is ready, a source that loses its sync connection keeps its rows, and <code>status</code> stays <code>ready</code>. The problem appears only in <code>health</code>, and <code>isSyncError</code> becomes <code>true</code>:</p>
+<pre data-language="jsx">function UserList() {
+  const { data, isLoading, isLoadingError, isCrashed, isSyncError } =
+    useLiveQuery((q) =&gt; q.from({ user: usersCollection }))
+
+  if (isLoading) return &lt;div&gt;Loading...&lt;/div&gt;
+  if (isLoadingError) return &lt;div&gt;Error loading users&lt;/div&gt;
+  if (isCrashed) return &lt;div&gt;Local storage failed&lt;/div&gt;
+
+  return (
+    &lt;&gt;
+      {isSyncError &amp;&amp; &lt;div&gt;Users may be out of date&lt;/div&gt;}
+      &lt;ul&gt;
+        {data.map((user) =&gt; (
+          &lt;li key={user.id}&gt;{user.name}&lt;/li&gt;
+        ))}
+      &lt;/ul&gt;
+    &lt;/&gt;
+  )
+}</pre>
+<blockquote><p><strong>Important:</strong> <code>isLoadingError</code> means the first load failed and there is nothing to show; offer <code>collection.reload()</code>. <code>isCrashed</code> means local storage broke: only cleanup with its dependents and a fresh start recover. To show a "data may be out of date" banner, check <code>isSyncError</code> or <code>health</code>. <code>useLiveSuspenseQuery</code> also returns <code>health</code>, and after its first render it throws only for a crash.</p></blockquote>
+<p>See <a href="error-handling.html#loading-and-sync-errors">Loading and Sync Errors</a> for the shape of the tree, <code>failureReason</code> and <code>error</code>, and how to reload.</p>
+<h3 id="conditional-queries">Conditional Queries</h3>
+<p>For optional inputs, prefer rendering the query component only after the inputs exist. That avoids creating a live query before all required values exist.</p>
+<pre data-language="jsx">import { useLiveQuery } from '@tanstack/react-db'
+
+function TodosPanel({ userId }: { userId?: string }) {
+  if (!userId) return &lt;div&gt;Please select a user&lt;/div&gt;
+
+  return &lt;TodoList userId={userId} /&gt;
+}
+
+function TodoList({ userId }: { userId: string }) {
+  const { data } = useLiveQuery({
+    query: (q) =&gt;
+      q
+        .from({ todos: todosCollection })
+        .where(({ todos }) =&gt; eq(todos.userId, userId)),
+  })
+
+  return (
+    &lt;ul&gt;
+      {data.map(todo =&gt; (
+        &lt;li key={todo.id}&gt;{todo.text}&lt;/li&gt;
+      ))}
+    &lt;/ul&gt;
+  )
+}</pre>
+<p>The <code>query</code> callback can return <code>undefined</code> or <code>null</code> to disable a query. This still uses derived identity, so captured structured values do not need a dependency array:</p>
+<pre data-language="jsx">const { data, isEnabled, status } = useLiveQuery({
+  query: (q) =&gt; {
+    if (!userId) return undefined
+
+    return q
+      .from({ todos: todosCollection })
+      .where(({ todos }) =&gt; eq(todos.userId, userId))
+  },
+})</pre>
+<p>The top-level callback form supports the same behavior. When the query is disabled:</p>
+<ul>
+<li>
+<code>status</code> is <code>'disabled'</code>
+</li>
+<li>
+<code>data</code>, <code>state</code>, <code>collection</code>, and <code>health</code> are <code>undefined</code>
+</li>
+<li>
+<code>isEnabled</code> is <code>false</code>
+</li>
+<li>
+<code>isReady</code> is <code>true</code>
+</li>
+<li>
+<code>isLoading</code>, <code>isIdle</code>, <code>isLoadingError</code>, <code>isCrashed</code>, <code>isSyncError</code>, and <code>isCleanedUp</code> are all <code>false</code>
+</li>
+</ul>
+<h3 id="alternative-input-forms">Alternative Input Forms</h3>
+<h4 id="returning-a-query-builder-standard">Returning a Query Builder (Standard)</h4>
+<p>The standard React pattern is an object with a query builder. For structured queries, React derives the identity from the query IR:</p>
+<pre data-language="jsx">const { data } = useLiveQuery({
+  query: (q) =&gt;
+    q.from({ todos: todosCollection })
+     .where(({ todos }) =&gt; eq(todos.completed, false)),
+})</pre>
+<h4 id="returning-a-pre-created-collection">Returning a Pre-created Collection</h4>
+<p>You can also subscribe to an existing collection directly:</p>
+<pre data-language="jsx">const activeUsersCollection = createLiveQueryCollection((q) =&gt;
+  q.from({ users: usersCollection })
+   .where(({ users }) =&gt; eq(users.active, true))
+)
+
+function UserList() {
+  const { data } = useLiveQuery(activeUsersCollection)
+
+  return &lt;ul&gt;{data.map(user =&gt; &lt;li key={user.id}&gt;{user.name}&lt;/li&gt;)}&lt;/ul&gt;
+}</pre>
+<h4 id="returning-a-livequerycollectionconfig">Returning a LiveQueryCollectionConfig</h4>
+<p>You can return a configuration object to specify additional options like a custom ID:</p>
+<pre data-language="jsx">const { data } = useLiveQuery({
+  query: (q) =&gt;
+    q.from({ items: itemsCollection })
+     .select(({ items }) =&gt; ({ id: items.id })),
+  id: 'items-view', // Custom ID for debugging
+  gcTime: 10000 // Custom garbage collection time
+})</pre>
+<p>This is particularly useful when you need to:</p>
+<ul>
+<li>Attach a stable ID for debugging or logging</li>
+<li>Configure collection-specific options like <code>gcTime</code> or <code>getKey</code>
+</li>
+<li>Conditionally switch between different collection configurations</li>
+</ul>
+<h2 id="from-clause">From Clause</h2>
+<p>The foundation of every query is the <code>from</code> method, which specifies the source collection or subquery. You can alias the source using object syntax.</p>
+<p>Use <code>from()</code> with a single source. To combine multiple independent sources without a join, use <a href="#source-level-unionall"><code>unionAll()</code></a> instead.</p>
+<h3 id="method-signature">Method Signature</h3>
+<pre data-language="typescript">from({
+  [alias]: Collection | Query
+}): Query</pre>
+<p><strong>Parameters:</strong></p>
+<ul><li>
+<code>[alias]</code> - A Collection or Query instance.</li></ul>
+<h3 id="basic-usage">Basic Usage</h3>
+<p>Start with a basic query that selects all records from a collection:</p>
+<pre data-language="typescript">const allUsers = createCollection(liveQueryCollectionOptions({
+  query: (q) =&gt; q.from({ user: usersCollection })
+}))</pre>
+<p>The result contains all users with their full schema. You can iterate over the results or access them by key:</p>
+<pre data-language="typescript">// Get all users as an array
+const users = allUsers.toArray
+
+// Get a specific user by ID
+const user = allUsers.get(1)
+
+// Check if a user exists
+const hasUser = allUsers.has(1)</pre>
+<p>Use aliases to make your queries more readable, especially when working with multiple collections:</p>
+<pre data-language="typescript">const users = createCollection(liveQueryCollectionOptions({
+  query: (q) =&gt; q.from({ u: usersCollection })
+}))
+
+// Access fields using the alias
+const userNames = createCollection(liveQueryCollectionOptions({
+  query: (q) =&gt;
+    q
+      .from({ u: usersCollection })
+      .select(({ u }) =&gt; ({
+        name: u.name,
+        email: u.email,
+      }))
+}))</pre>
+<h3 id="unionall"><code>unionAll</code></h3>
+<p>Use <code>unionAll()</code> as a start method, in the same place you would use <code>from()</code>, to combine independent sources without a join. It has two forms:</p>
+<pre data-language="typescript">unionAll({
+  [alias]: Collection | Query,
+  [alias2]: Collection | Query
+}): Query
+
+unionAll(branchQuery, branchQuery2, ...branchQueries): Query</pre>
+<h4 id="source-level-unionall">Source-Level <code>unionAll</code>
+</h4>
+<p>The object form combines collection or subquery sources. Conceptually, this behaves like <code>UNION ALL</code>: each raw result row comes from exactly one source alias, and inactive aliases are <code>undefined</code>.</p>
+<pre data-language="typescript">import { coalesce, createLiveQueryCollection } from '@tanstack/db'
+
+const timeline = createLiveQueryCollection((q) =&gt;
+  q
+    .unionAll({
+      message: messagesCollection,
+      toolCall: toolCallsCollection,
+    })
+    .orderBy(({ message, toolCall }) =&gt;
+      coalesce(message.timestamp, toolCall.timestamp),
+    )
+)</pre>
+<p>Without <code>select()</code>, the result type is an exclusive union:</p>
+<pre data-language="typescript">type TimelineRow =
+  | { message: Message; toolCall?: undefined }
+  | { message?: undefined; toolCall: ToolCall }</pre>
+<p>Use subqueries when each branch needs its own filtering or shaping before the sources are combined.</p>
+<p>If you project branch values with <code>select()</code>, you control the inactive branch shape. For example, <code>caseWhen()</code> projections use <code>null</code> when no branch matches unless you provide a default value.</p>
+<h4 id="query-branch-unionall">Query-Branch <code>unionAll</code>
+</h4>
+<p>You can also pass built queries directly. This form unions the result rows from each branch query. Downstream clauses operate on that shared result shape, so ordering can reference shared fields directly instead of using <code>coalesce()</code>. A branch without <code>select()</code> keeps its normal query result shape; for example, a joined branch enters the union as a namespaced row.</p>
+<pre data-language="typescript">const timeline = createLiveQueryCollection((q) =&gt; {
+  const messageRows = q
+    .from({ message: messagesCollection })
+    .select(({ message }) =&gt; ({
+      type: `message` as const,
+      id: message.id,
+      body: message.text,
+      timestamp: message.timestamp,
+    }))
+
+  const toolCallRows = q
+    .from({ toolCall: toolCallsCollection })
+    .select(({ toolCall }) =&gt; ({
+      type: `toolCall` as const,
+      id: toolCall.id,
+      body: toolCall.name,
+      timestamp: toolCall.timestamp,
+    }))
+
+  return q
+    .unionAll(messageRows, toolCallRows)
+    .orderBy(({ timestamp }) =&gt; timestamp)
+})</pre>
+<h2 id="where-clauses">Where Clauses</h2>
+<p>Use <code>where</code> clauses to filter your data based on conditions. You can chain multiple <code>where</code> calls - they are combined with <code>and</code> logic.</p>
+<p>The <code>where</code> method takes a callback function that receives an object containing your table aliases and returns a boolean expression. You build these expressions using comparison functions like <code>eq()</code>, <code>gt()</code>, and logical operators like <code>and()</code> and <code>or()</code>. This declarative approach allows the query system to optimize your filters efficiently. These are described in more detail in the <a href="#expression-functions-reference">Expression Functions Reference</a> section. This is very similar to how you construct queries using Kysely or Drizzle.</p>
+<p>It's important to note that the <code>where</code> method is not a function that is executed on each row or the results, its a way to describe the query that will be executed. This declarative approach works well for almost all use cases, but if you need to use a more complex condition, there is the functional variant as <code>fn.where</code> which is described in the <a href="#functional-variants">Functional Variants</a> section.</p>
+<h3 id="method-signature-2">Method Signature</h3>
+<pre data-language="typescript">where(
+  condition: (row: TRow) =&gt; Expression&lt;boolean&gt;
+): Query</pre>
+<p><strong>Parameters:</strong></p>
+<ul><li>
+<code>condition</code> - A callback function that receives the row object with table aliases and returns a boolean expression</li></ul>
+<h3 id="basic-filtering">Basic Filtering</h3>
+<p>Filter users by a simple condition:</p>
+<pre data-language="typescript">import { eq } from '@tanstack/db'
+
+const activeUsers = createCollection(liveQueryCollectionOptions({
+  query: (q) =&gt;
+    q
+      .from({ user: usersCollection })
+      .where(({ user }) =&gt; eq(user.active, true))
+}))</pre>
+<h3 id="multiple-conditions">Multiple Conditions</h3>
+<p>Chain multiple <code>where</code> calls for AND logic:</p>
+<pre data-language="typescript">import { eq, gt } from '@tanstack/db'
+
+const adultActiveUsers = createCollection(liveQueryCollectionOptions({
+  query: (q) =&gt;
+    q
+      .from({ user: usersCollection })
+      .where(({ user }) =&gt; eq(user.active, true))
+      .where(({ user }) =&gt; gt(user.age, 18))
+}))</pre>
+<h3 id="complex-conditions">Complex Conditions</h3>
+<p>Use logical operators to build complex conditions:</p>
+<pre data-language="typescript">import { eq, gt, or, and } from '@tanstack/db'
+
+const specialUsers = createLiveQueryCollection((q) =&gt;
+  q
+    .from({ user: usersCollection })
+    .where(({ user }) =&gt; 
+      and(
+        eq(user.active, true),
+        or(
+          gt(user.age, 25),
+          eq(user.role, 'admin')
+        )
+      )
+    )
+)</pre>
+<h3 id="available-operators">Available Operators</h3>
+<p>The query system provides several comparison operators:</p>
+<pre data-language="typescript">import { eq, gt, gte, lt, lte, like, ilike, inArray, and, or, not } from '@tanstack/db'
+
+// Equality
+eq(user.id, 1)
+
+// Comparisons
+gt(user.age, 18)    // greater than
+gte(user.age, 18)   // greater than or equal
+lt(user.age, 65)    // less than
+lte(user.age, 65)   // less than or equal
+
+// String matching
+like(user.name, 'John%')    // case-sensitive pattern matching
+ilike(user.name, 'john%')   // case-insensitive pattern matching
+
+// Array membership
+inArray(user.id, [1, 2, 3])
+
+// Logical operators
+and(condition1, condition2)
+or(condition1, condition2)
+not(condition)</pre>
+<p>For a complete reference of all available functions, see the <a href="#expression-functions-reference">Expression Functions Reference</a> section.</p>
+<h3 id="comparison-semantics">Comparison semantics</h3>
+<p>Comparisons follow SQL/PostgreSQL conventions rather than raw JavaScript:</p>
+<ul>
+<li>
+<strong><code>null</code> / <code>undefined</code> use three-valued logic.</strong> Any comparison involving <code>null</code> or <code>undefined</code> evaluates to <code>UNKNOWN</code>, so the row is not matched. For example <code>eq(user.score, null)</code> matches nothing — use a dedicated null check (e.g. <code>isUndefined</code>) to match missing values.</li>
+<li>
+<strong><code>NaN</code> follows PostgreSQL float semantics.</strong> <code>NaN</code> is treated as equal to itself and greater than every other (non-null) value. So <code>eq(row.value, NaN)</code> matches <code>NaN</code> rows, <code>gt(row.value, x)</code> includes <code>NaN</code>, and ordering by such a field places <code>NaN</code> last. (Invalid <code>Date</code> values, whose timestamp is <code>NaN</code>, behave the same way.) This differs from JavaScript, where <code>NaN === NaN</code> is <code>false</code>, and matches how PostgreSQL orders and indexes floating-point values.</li>
+</ul>
+<h2 id="select">Select</h2>
+<p>Use <code>select</code> to specify which fields to include in your results and transform your data. Without <code>select</code>, you get the full schema.</p>
+<p>Similar to the <code>where</code> clause, the <code>select</code> method takes a callback function that receives an object containing your table aliases and returns an object with the fields you want to include in your results. These can be combined with functions from the <a href="#expression-functions-reference">Expression Functions Reference</a> section to create computed fields. You can also use the spread operator to include all fields from a table.</p>
+<h3 id="method-signature-3">Method Signature</h3>
+<pre data-language="typescript">select(
+  projection: (row: TRow) =&gt; Record&lt;string, Expression&gt;
+): Query</pre>
+<p><strong>Parameters:</strong></p>
+<ul><li>
+<code>projection</code> - A callback function that receives the row object with table aliases and returns the selected fields object</li></ul>
+<h3 id="basic-selects">Basic Selects</h3>
+<p>Select specific fields from your data:</p>
+<pre data-language="typescript">const userNames = createLiveQueryCollection((q) =&gt;
+  q
+    .from({ user: usersCollection })
+    .select(({ user }) =&gt; ({
+      id: user.id,
+      name: user.name,
+      email: user.email,
+    }))
+)
+
+/*
+Result type: { id: number, name: string, email: string }
+
+```ts
+for (const row of userNames) {
+  console.log(row.name)
+}
+```
+*/</pre>
+<h3 id="field-renaming">Field Renaming</h3>
+<p>Rename fields in your results:</p>
+<pre data-language="typescript">const userProfiles = createLiveQueryCollection((q) =&gt;
+  q
+    .from({ user: usersCollection })
+    .select(({ user }) =&gt; ({
+      userId: user.id,
+      fullName: user.name,
+      contactEmail: user.email,
+    }))
+)</pre>
+<h3 id="computed-fields">Computed Fields</h3>
+<p>Create computed fields using expressions:</p>
+<pre data-language="typescript">import { gt, length } from '@tanstack/db'
+
+const userStats = createLiveQueryCollection((q) =&gt;
+  q
+    .from({ user: usersCollection })
+    .select(({ user }) =&gt; ({
+      id: user.id,
+      name: user.name,
+      isAdult: gt(user.age, 18),
+      nameLength: length(user.name),
+    }))
+)</pre>
+<h3 id="using-functions-and-including-all-fields">Using Functions and Including All Fields</h3>
+<p>Transform your data using built-in functions:</p>
+<pre data-language="typescript">import { concat, upper, gt } from '@tanstack/db'
+
+const formattedUsers = createCollection(liveQueryCollectionOptions({
+  query: (q) =&gt;
+    q
+      .from({ user: usersCollection })
+      .select(({ user }) =&gt; ({
+        ...user, // Include all user fields
+        displayName: upper(concat(user.firstName, ' ', user.lastName)),
+        isAdult: gt(user.age, 18),
+      }))
+}))
+
+/*
+Result type:
+{
+  id: number,
+  name: string,
+  email: string,
+  displayName: string,
+  isAdult: boolean,
+}
+*/</pre>
+<p>For a complete list of available functions, see the <a href="#expression-functions-reference">Expression Functions Reference</a> section.</p>
+<h2 id="joins">Joins</h2>
+<p>Use <code>join</code> to combine data from multiple collections. Joins default to <code>left</code> join type and support equality conditions combined with <code>and()</code>.</p>
+<p>Joins in TanStack DB are a way to combine data from multiple collections, and are conceptually very similar to SQL joins. When two collections are joined, the result is a new collection that contains the combined data as single rows. The new collection is a live query collection, and will automatically update when the underlying data changes.</p>
+<p>A <code>join</code> without a <code>select</code> will return row objects that are namespaced with the aliases of the joined collections.</p>
+<p>The result type of a join will take into account the join type, with the optionality of the joined fields being determined by the join type.</p>
+<div class="_note">
+<strong>Tip</strong><p>If you need hierarchical results instead of flat joined rows (e.g., each project with its nested issues), see <a href="#includes">Includes</a> below.</p>
+</div>
+<h3 id="method-signature-4">Method Signature</h3>
+<pre data-language="typescript">join(
+  { [alias]: Collection | Query },
+  condition: (row: TRow) =&gt; Expression&lt;boolean&gt;, // `eq(...)` or `and(eq(...), ...)`
+  joinType?: 'left' | 'right' | 'inner' | 'full'
+): Query</pre>
+<p><strong>Parameters:</strong></p>
+<ul>
+<li>
+<code>aliases</code> - An object where keys are alias names and values are collections or subqueries to join</li>
+<li>
+<code>condition</code> - A callback function that receives the combined row object and returns an equality or a conjunction of equalities</li>
+<li>
+<code>joinType</code> - Optional join type: <code>'left'</code> (default), <code>'right'</code>, <code>'inner'</code>, or <code>'full'</code>
+</li>
+</ul>
+<h3 id="basic-joins">Basic Joins</h3>
+<p>Join users with their posts:</p>
+<pre data-language="typescript">const userPosts = createLiveQueryCollection((q) =&gt;
+  q
+    .from({ user: usersCollection })
+    .join({ post: postsCollection }, ({ user, post }) =&gt; 
+      eq(user.id, post.userId)
+    )
+)
+
+/*
+Result type: 
+{ 
+  user: User,
+  post?: Post, // post is optional because it is a left join
+}
+
+```ts
+for (const row of userPosts) {
+  console.log(row.user.name, row.post?.title)
+}
+```
+*/</pre>
+<h3 id="compound-join-conditions">Compound Join Conditions</h3>
+<p>Use <code>and()</code> when rows must match on more than one field:</p>
+<pre data-language="typescript">const inventory = createLiveQueryCollection((q) =&gt;
+  q.from({ product: productsCollection })
+    .innerJoin({ stock: inventoryCollection }, ({ product, stock }) =&gt;
+      and(eq(product.sku, stock.sku), eq(product.region, stock.region))
+    )
+)</pre>
+<p>Every equality must match. Nested <code>and()</code> expressions and reversed equality operands are supported. A <code>null</code> or <code>undefined</code> operand does not match, even when the opposite operand is also nullish. Outer joins still retain unmatched rows. <code>or()</code> and comparisons such as <code>gt()</code> are not supported in join conditions. Each equality must compare an expression from the joined source with one from an available source. A field-to-literal filter such as <code>eq(stock.active, true)</code> belongs in <code>.where()</code>, not the join condition. Invalid source bindings fail during query compilation.</p>
+<p>For on-demand sources, the first equality controls candidate loading and index selection. Later equalities filter those candidates in the join. Put a selective equality on a plain field first: starting with a region may load more rows than starting with a SKU. A computed joined-side operand such as <code>lower(stock.code)</code> can disable lazy loading and load the whole joined source, even when a later condition uses a plain field. Choose this order before creating the live-query Collection. Reordered equalities have the same semantic query identity. A React hook that reuses an existing Collection keeps that Collection's original loading plan, so reordering during a rerender does not replan it. A newly compiled Collection uses the supplied order. A tuple with any nullish component contributes no keyed demand when lazy loading applies.</p>
+<h3 id="join-types">Join Types</h3>
+<p>Specify the join type as the third parameter:</p>
+<pre data-language="typescript">const activeUserPosts = createLiveQueryCollection((q) =&gt;
+  q
+    .from({ user: usersCollection })
+    .join(
+      { post: postsCollection }, 
+      ({ user, post }) =&gt; eq(user.id, post.userId),
+      'inner', // `inner`, `left`, `right` or `full`
+    )
+)</pre>
+<p>Or using the aliases <code>leftJoin</code>, <code>rightJoin</code>, <code>innerJoin</code> and <code>fullJoin</code> methods:</p>
+<h3 id="left-join">Left Join</h3>
+<pre data-language="typescript">// Left join - all users, even without posts
+const allUsers = createLiveQueryCollection((q) =&gt;
+  q
+    .from({ user: usersCollection })
+    .leftJoin(
+      { post: postsCollection }, 
+      ({ user, post }) =&gt; eq(user.id, post.userId),
+    )
+)
+
+/*
+Result type:
+{
+  user: User,
+  post?: Post, // post is optional because it is a left join
+}
+*/</pre>
+<h3 id="right-join">Right Join</h3>
+<pre data-language="typescript">// Right join - all posts, even without users
+const allPosts = createLiveQueryCollection((q) =&gt;
+  q
+    .from({ user: usersCollection })
+    .rightJoin(
+      { post: postsCollection }, 
+      ({ user, post }) =&gt; eq(user.id, post.userId),
+    )
+)
+
+/*
+Result type:
+{
+  user?: User, // user is optional because it is a right join
+  post: Post,
+}
+*/</pre>
+<h3 id="inner-join">Inner Join</h3>
+<pre data-language="typescript">// Inner join - only matching records
+const activeUserPosts = createLiveQueryCollection((q) =&gt;
+  q
+    .from({ user: usersCollection })
+    .innerJoin(
+      { post: postsCollection }, 
+      ({ user, post }) =&gt; eq(user.id, post.userId),
+    )
+)
+
+/*
+Result type:
+{
+  user: User,
+  post: Post,
+}
+*/</pre>
+<h3 id="full-join">Full Join</h3>
+<pre data-language="typescript">// Full join - all users and all posts
+const allUsersAndPosts = createLiveQueryCollection((q) =&gt;
+  q
+    .from({ user: usersCollection })
+    .fullJoin(
+      { post: postsCollection }, 
+      ({ user, post }) =&gt; eq(user.id, post.userId),
+    )
+)
+
+/*
+Result type:
+{
+  user?: User, // user is optional because it is a full join
+  post?: Post, // post is optional because it is a full join
+}
+*/</pre>
+<h3 id="multiple-joins">Multiple Joins</h3>
+<p>Chain multiple joins in a single query:</p>
+<pre data-language="typescript">const userPostComments = createLiveQueryCollection((q) =&gt;
+  q
+    .from({ user: usersCollection })
+    .join({ post: postsCollection }, ({ user, post }) =&gt; 
+      eq(user.id, post.userId)
+    )
+    .join({ comment: commentsCollection }, ({ post, comment }) =&gt; 
+      eq(post.id, comment.postId)
+    )
+    .select(({ user, post, comment }) =&gt; ({
+      userName: user.name,
+      postTitle: post.title,
+      commentText: comment.text,
+    }))
+)</pre>
+<h2 id="subqueries">Subqueries</h2>
+<p>Subqueries allow you to use the result of one query as input to another, they are embedded within the query itself and are compile to a single query pipeline. They are very similar to SQL subqueries that are executed as part of a single operation.</p>
+<p>Note that subqueries are not the same as using a live query result in a <code>from</code> or <code>join</code> clause in a new query. When you do that the intermediate result is fully computed and accessible to you, subqueries are internal to their parent query and not materialised to a collection themselves and so are more efficient.</p>
+<p>See the <a href="#caching-intermediate-results">Caching Intermediate Results</a> section for more details on using live query results in a <code>from</code> or <code>join</code> clause in a new query.</p>
+<h3 id="subqueries-in-from-clauses">Subqueries in <code>from</code> Clauses</h3>
+<p>Use a subquery as the main source:</p>
+<pre data-language="typescript">const activeUserPosts = createCollection(liveQueryCollectionOptions({
+  query: (q) =&gt; {
+    // Build the subquery first
+    const activeUsers = q
+      .from({ user: usersCollection })
+      .where(({ user }) =&gt; eq(user.active, true))
+    
+    // Use the subquery in the main query
+    return q
+      .from({ activeUser: activeUsers })
+      .join({ post: postsCollection }, ({ activeUser, post }) =&gt; 
+        eq(activeUser.id, post.userId)
+      )
+  }
+}))</pre>
+<h3 id="subqueries-in-join-clauses">Subqueries in <code>join</code> Clauses</h3>
+<p>Join with a subquery result:</p>
+<pre data-language="typescript">const userRecentPosts = createCollection(liveQueryCollectionOptions({
+  query: (q) =&gt; {
+    // Build the subquery first
+    const recentPosts = q
+      .from({ post: postsCollection })
+      .where(({ post }) =&gt; gt(post.createdAt, '2024-01-01'))
+      .orderBy(({ post }) =&gt; post.createdAt, 'desc')
+      .limit(1)
+    
+    // Use the subquery in the main query
+    return q
+      .from({ user: usersCollection })
+      .join({ recentPost: recentPosts }, ({ user, recentPost }) =&gt; 
+        eq(user.id, recentPost.userId)
+      )
+  }
+}))</pre>
+<h3 id="subquery-deduplication">Subquery deduplication</h3>
+<p>When the same subquery is used multiple times within a query, it's automatically deduplicated and executed only once:</p>
+<pre data-language="typescript">const complexQuery = createCollection(liveQueryCollectionOptions({
+  query: (q) =&gt; {
+    // Build the subquery once
+    const activeUsers = q
+      .from({ user: usersCollection })
+      .where(({ user }) =&gt; eq(user.active, true))
+    
+    // Use the same subquery multiple times
+    return q
+      .from({ activeUser: activeUsers })
+      .join({ post: postsCollection }, ({ activeUser, post }) =&gt; 
+        eq(activeUser.id, post.userId)
+      )
+      .join({ comment: commentsCollection }, ({ activeUser, comment }) =&gt; 
+        eq(activeUser.id, comment.userId)
+      )
+  }
+}))</pre>
+<p>In this example, the <code>activeUsers</code> subquery is used twice but executed only once, improving performance.</p>
+<h3 id="complex-nested-subqueries">Complex Nested Subqueries</h3>
+<p>Build complex queries with multiple levels of nesting:</p>
+<pre data-language="typescript">import { count, createCollection, eq, liveQueryCollectionOptions } from '@tanstack/db'
+
+const topUsers = createCollection(liveQueryCollectionOptions({
+  query: (q) =&gt; {
+    // Build the post count subquery
+    const postCounts = q
+      .from({ post: postsCollection })
+      .groupBy(({ post }) =&gt; post.userId)
+      .select(({ post }) =&gt; ({
+        userId: post.userId,
+        count: count(post.id),
+      }))
+    
+    // Build the user stats subquery
+    const userStats = q
+      .from({ user: usersCollection })
+      .join({ postCount: postCounts }, ({ user, postCount }) =&gt; 
+        eq(user.id, postCount.userId)
+      )
+      .select(({ user, postCount }) =&gt; ({
+        id: user.id,
+        name: user.name,
+        postCount: postCount.count,
+      }))
+      .orderBy(({ $selected }) =&gt; $selected.postCount, 'desc')
+      .limit(10)
+    
+    // Use the user stats subquery in the main query
+    return q.from({ userStats })
+  }
+}))</pre>
+<h2 id="includes">Includes</h2>
+<p>Includes let you nest subqueries inside <code>.select()</code> to produce hierarchical results. Instead of joins that flatten 1:N relationships into repeated rows, each parent row gets a nested collection of its related items.</p>
+<p>Wrap a child query in <code>include()</code> to get a live child Collection, or in <code>toArray()</code> or <code>materialize()</code> to get inline values. A child query in <code>.select()</code> without one of these throws <code>IncludeOperatorRequiredError</code>. These functions bring the include code with them, so an app that never includes subqueries does not bundle it.</p>
+<pre data-language="typescript">import { createLiveQueryCollection, eq, include } from '@tanstack/db'
+
+const projectsWithIssues = createLiveQueryCollection((q) =&gt;
+  q.from({ p: projectsCollection }).select(({ p }) =&gt; ({
+    id: p.id,
+    name: p.name,
+    issues: include(q
+      .from({ i: issuesCollection })
+      .where(({ i }) =&gt; eq(i.projectId, p.id))
+      .select(({ i }) =&gt; ({
+        id: i.id,
+        title: i.title,
+      }))),
+  })),
+)</pre>
+<p>Each project's <code>issues</code> field is a live <code>Collection</code> that updates incrementally as the underlying data changes.</p>
+<h3 id="correlation-condition">Correlation Condition</h3>
+<p>The child query's <code>.where()</code> must contain an <code>eq()</code> that links a child field to a parent field — this is the <strong>correlation condition</strong>. It tells the system how children relate to parents.</p>
+<pre data-language="typescript">// The correlation condition: links issues to their parent project
+.where(({ i }) =&gt; eq(i.projectId, p.id))</pre>
+<p>The correlation condition can appear as a standalone <code>.where()</code>, or inside an <code>and()</code>:</p>
+<pre data-language="typescript">// Also valid — correlation is extracted from inside and()
+.where(({ i }) =&gt; and(eq(i.projectId, p.id), eq(i.status, 'open')))</pre>
+<p>The correlation field does not need to be included in the parent's <code>.select()</code>.</p>
+<h3 id="additional-filters">Additional Filters</h3>
+<p>Child queries support additional <code>.where()</code> clauses beyond the correlation condition, including filters that reference parent fields:</p>
+<pre data-language="typescript">q.from({ p: projectsCollection }).select(({ p }) =&gt; ({
+  id: p.id,
+  name: p.name,
+  issues: include(q
+    .from({ i: issuesCollection })
+    .where(({ i }) =&gt; eq(i.projectId, p.id))       // correlation
+    .where(({ i }) =&gt; eq(i.createdBy, p.createdBy)) // parent-referencing filter
+    .where(({ i }) =&gt; eq(i.status, 'open'))          // pure child filter
+    .select(({ i }) =&gt; ({
+      id: i.id,
+      title: i.title,
+    }))),
+}))</pre>
+<p>Parent-referencing filters are fully reactive — if a parent's field changes, the child results update automatically.</p>
+<h3 id="ordering-and-limiting">Ordering and Limiting</h3>
+<p>Child queries support <code>.orderBy()</code> and <code>.limit()</code>, applied per parent:</p>
+<pre data-language="typescript">q.from({ p: projectsCollection }).select(({ p }) =&gt; ({
+  id: p.id,
+  name: p.name,
+  issues: include(q
+    .from({ i: issuesCollection })
+    .where(({ i }) =&gt; eq(i.projectId, p.id))
+    .orderBy(({ i }) =&gt; i.createdAt, 'desc')
+    .limit(5)
+    .select(({ i }) =&gt; ({
+      id: i.id,
+      title: i.title,
+    }))),
+}))</pre>
+<p>Each project gets its own top-5 issues, not 5 issues shared across all projects.</p>
+<h3 id="toarray">toArray</h3>
+<p><code>include()</code> makes each child result a live <code>Collection</code>. If you want a plain array instead, wrap the child query with <code>toArray()</code>:</p>
+<pre data-language="typescript">import { createLiveQueryCollection, eq, toArray } from '@tanstack/db'
+
+const projectsWithIssues = createLiveQueryCollection((q) =&gt;
+  q.from({ p: projectsCollection }).select(({ p }) =&gt; ({
+    id: p.id,
+    name: p.name,
+    issues: toArray(
+      q
+        .from({ i: issuesCollection })
+        .where(({ i }) =&gt; eq(i.projectId, p.id))
+        .select(({ i }) =&gt; ({
+          id: i.id,
+          title: i.title,
+        })),
+    ),
+  })),
+)</pre>
+<p>With <code>toArray()</code>, the project row is re-emitted whenever its issues change. With <code>include()</code>, the child <code>Collection</code> updates independently.</p>
+<h3 id="materialize">materialize</h3>
+<p><code>materialize()</code> is a single helper that covers both multi-row and single-row includes:</p>
+<ul>
+<li>When the wrapped subquery returns multiple rows, the parent receives <code>Array&lt;T&gt;</code> — same shape as <code>toArray()</code>.</li>
+<li>When the wrapped subquery ends in <code>.findOne()</code>, the parent receives <code>T | undefined</code> — a single object, or <code>undefined</code> when no child matches.</li>
+</ul>
+<p>This spares callers from unwrapping a singleton array whenever they know the child query yields at most one row. Reactive semantics match <code>toArray()</code>: the parent row is re-emitted whenever the underlying children change, including insert / update / delete transitions and rows moving in or out of a match.</p>
+<pre data-language="typescript">import { createLiveQueryCollection, eq, materialize } from '@tanstack/db'
+
+// Multi-row → issues: Array&lt;Issue&gt;
+const projectsWithIssues = createLiveQueryCollection((q) =&gt;
+  q.from({ p: projectsCollection }).select(({ p }) =&gt; ({
+    ...p,
+    issues: materialize(
+      q
+        .from({ i: issuesCollection })
+        .where(({ i }) =&gt; eq(i.projectId, p.id)),
+    ),
+  })),
+)
+
+// Singleton → project: Project | undefined
+const issuesWithProject = createLiveQueryCollection((q) =&gt;
+  q.from({ i: issuesCollection }).select(({ i }) =&gt; ({
+    ...i,
+    project: materialize(
+      q
+        .from({ p: projectsCollection })
+        .where(({ p }) =&gt; eq(p.id, i.projectId))
+        .findOne(),
+    ),
+  })),
+)</pre>
+<p>The singleton vs. array result type is inferred from whether the wrapped query ends in <code>.findOne()</code> — no extra type annotation is required.</p>
+<p>Like <code>toArray()</code>, <code>materialize()</code> is only valid as a top-level value in <code>.select()</code> — it cannot be nested inside expression helpers such as <code>coalesce()</code> or <code>eq()</code>.</p>
+<p>Do not return child queries, <code>toArray()</code>, <code>materialize()</code>, or query expressions such as <code>eq()</code> and <code>caseWhen()</code> from <code>.fn.select()</code>. Functional select callbacks run after the compiler builds the query graph, so they cannot add query operations to it.</p>
+<h3 id="aggregates">Aggregates</h3>
+<p>You can use aggregate functions in child queries. Aggregates are computed per parent:</p>
+<pre data-language="typescript">import { count, createLiveQueryCollection, eq, include } from '@tanstack/db'
+
+const projectsWithCounts = createLiveQueryCollection((q) =&gt;
+  q.from({ p: projectsCollection }).select(({ p }) =&gt; ({
+    id: p.id,
+    name: p.name,
+    issueCount: include(q
+      .from({ i: issuesCollection })
+      .where(({ i }) =&gt; eq(i.projectId, p.id))
+      .select(({ i }) =&gt; ({ total: count(i.id) }))),
+  })),
+)</pre>
+<p>Each project gets its own count. The count updates reactively as issues are added or removed.</p>
+<h3 id="nested-includes">Nested Includes</h3>
+<p>Includes nest arbitrarily. For example, projects can include issues, which include comments:</p>
+<pre data-language="typescript">const tree = createLiveQueryCollection((q) =&gt;
+  q.from({ p: projectsCollection }).select(({ p }) =&gt; ({
+    id: p.id,
+    name: p.name,
+    issues: include(q
+      .from({ i: issuesCollection })
+      .where(({ i }) =&gt; eq(i.projectId, p.id))
+      .select(({ i }) =&gt; ({
+        id: i.id,
+        title: i.title,
+        comments: include(q
+          .from({ c: commentsCollection })
+          .where(({ c }) =&gt; eq(c.issueId, i.id))
+          .select(({ c }) =&gt; ({
+            id: c.id,
+            body: c.body,
+          }))),
+      }))),
+  })),
+)</pre>
+<p>Each level updates independently and incrementally — adding a comment to an issue does not re-process other issues or projects.</p>
+<h3 id="using-includes-with-react">Using Includes with React</h3>
+<p>When using includes with React, each child <code>Collection</code> needs its own <code>useLiveQuery</code> subscription to receive reactive updates. Pass the child collection to a subcomponent that calls <code>useLiveQuery(childCollection)</code>:</p>
+<pre data-language="jsx">import { useLiveQuery } from '@tanstack/react-db'
+import { eq, include } from '@tanstack/db'
+
+function ProjectList() {
+  const { data: projects } = useLiveQuery({
+    query: (q) =&gt;
+      q.from({ p: projectsCollection }).select(({ p }) =&gt; ({
+        id: p.id,
+        name: p.name,
+        issues: include(q
+          .from({ i: issuesCollection })
+          .where(({ i }) =&gt; eq(i.projectId, p.id))
+          .select(({ i }) =&gt; ({
+            id: i.id,
+            title: i.title,
+          }))),
+      })),
+  })
+
+  return (
+    &lt;ul&gt;
+      {projects.map((project) =&gt; (
+        &lt;li key={project.id}&gt;
+          {project.name}
+          {/* Pass the child collection to a subcomponent */}
+          &lt;IssueList issuesCollection={project.issues} /&gt;
+        &lt;/li&gt;
+      ))}
+    &lt;/ul&gt;
+  )
+}
+
+function IssueList({ issuesCollection }) {
+  // Subscribe to the child collection for reactive updates
+  const { data: issues } = useLiveQuery(issuesCollection)
+
+  return (
+    &lt;ul&gt;
+      {issues.map((issue) =&gt; (
+        &lt;li key={issue.id}&gt;{issue.title}&lt;/li&gt;
+      ))}
+    &lt;/ul&gt;
+  )
+}</pre>
+<p>Each <code>IssueList</code> component independently subscribes to its project's issues. When an issue is added or removed, only the affected <code>IssueList</code> re-renders — the parent <code>ProjectList</code> does not.</p>
+<div class="_note">
+<strong>Note</strong><p>You must pass the child collection to a subcomponent and subscribe with <code>useLiveQuery</code>. Reading <code>project.issues</code> directly in the parent without subscribing will give you the collection object, but the component won't re-render when the child data changes.</p>
+</div>
+<h2 id="groupby-and-aggregations">groupBy and Aggregations</h2>
+<p>Use <code>groupBy</code> to group your data and apply aggregate functions. When you use aggregates in <code>select</code> without <code>groupBy</code>, the entire result set is treated as a single group.</p>
+<p>Aggregate functions such as <code>count()</code> bring the grouping code with them. A <code>groupBy</code> with no aggregate wraps its keys in <code>groupKeys()</code> instead; without it, the query throws <code>GroupingOperatorRequiredError</code>:</p>
+<pre data-language="typescript">import { createLiveQueryCollection, groupKeys } from '@tanstack/db'
+
+const departments = createLiveQueryCollection((q) =&gt;
+  q
+    .from({ user: usersCollection })
+    .groupBy(groupKeys(({ user }) =&gt; user.departmentId))
+    .select(({ user }) =&gt; ({ departmentId: user.departmentId })),
+)</pre>
+<p><code>groupKeys()</code> built outside <code>.groupBy()</code> needs the query's context as a type argument. Without it, the callback is untyped:</p>
+<pre data-language="typescript">import { groupKeys } from '@tanstack/db'
+import type { ContextFromSource } from '@tanstack/db'
+
+type UserQuery = ContextFromSource&lt;{ user: typeof usersCollection }&gt;
+export const byDepartment = groupKeys&lt;UserQuery&gt;(({ user }) =&gt; user.departmentId)</pre>
+<h3 id="method-signature-5">Method Signature</h3>
+<pre data-language="typescript">groupBy(
+  grouper: (row: TRow) =&gt; Expression | Expression[]
+): Query</pre>
+<p><strong>Parameters:</strong></p>
+<ul><li>
+<code>grouper</code> - A callback function that receives the row object and returns the grouping key(s). Can return a single value or an array for multi-column grouping</li></ul>
+<h3 id="basic-grouping">Basic Grouping</h3>
+<p>Group users by their department and count them:</p>
+<pre data-language="typescript">import { count, avg } from '@tanstack/db'
+
+const departmentStats = createCollection(liveQueryCollectionOptions({
+  query: (q) =&gt;
+    q
+      .from({ user: usersCollection })
+      .groupBy(({ user }) =&gt; user.departmentId)
+      .select(({ user }) =&gt; ({
+        departmentId: user.departmentId,
+        userCount: count(user.id),
+        avgAge: avg(user.age),
+      }))
+}))</pre>
+<div class="_note">
+<strong>Note</strong><p>In <code>groupBy</code> queries, and in a <code>select</code> that uses an aggregate without <code>groupBy</code>, every property in your <code>select</code> clause must have one value per group. Each property must be one of these, or an expression built only from them:</p>
+<ul>
+<li>An aggregate function (like <code>count</code>, <code>sum</code>, <code>avg</code>)</li>
+<li>A property that was used in the <code>groupBy</code> clause</li>
+<li>A literal value</li>
+<li>In an included subquery, a field of the parent row</li>
+</ul>
+<p>A source field outside an aggregate throws, and so does a spread. The same rule applies to <code>having</code>, which can also read <code>$selected</code>.</p>
+</div>
+<div class="_note">
+<strong>Warning</strong><p><code>fn.select()</code> cannot be used with <code>groupBy()</code>. The <code>groupBy</code> operator needs to statically analyze the <code>select</code> clause to discover which aggregate functions (<code>count</code>, <code>sum</code>, <code>max</code>, etc.) to compute for each group. Since <code>fn.select()</code> is an opaque JavaScript function, the compiler cannot inspect it. Use the standard <code>.select()</code> API when combining with <code>groupBy()</code>.</p>
+</div>
+<h3 id="multiple-column-grouping">Multiple Column Grouping</h3>
+<p>Group by multiple columns by returning an array from the callback:</p>
+<pre data-language="typescript">const userStats = createCollection(liveQueryCollectionOptions({
+  query: (q) =&gt;
+    q
+      .from({ user: usersCollection })
+      .groupBy(({ user }) =&gt; [user.departmentId, user.role])
+      .select(({ user }) =&gt; ({
+        departmentId: user.departmentId,
+        role: user.role,
+        count: count(user.id),
+        avgSalary: avg(user.salary),
+      }))
+}))</pre>
+<h3 id="aggregate-functions">Aggregate Functions</h3>
+<p>Use various aggregate functions to summarize your data:</p>
+<pre data-language="typescript">import { count, sum, avg, min, max } from '@tanstack/db'
+
+const orderStats = createCollection(liveQueryCollectionOptions({
+  query: (q) =&gt;
+    q
+      .from({ order: ordersCollection })
+      .groupBy(({ order }) =&gt; order.customerId)
+      .select(({ order }) =&gt; ({
+        customerId: order.customerId,
+        totalOrders: count(order.id),
+        totalAmount: sum(order.amount),
+        avgOrderValue: avg(order.amount),
+        minOrder: min(order.amount),
+        maxOrder: max(order.amount),
+      }))
+}))</pre>
+<p>See the <a href="#aggregate-functions">Aggregate Functions</a> section for a complete list of available aggregate functions.</p>
+<h3 id="having-clauses">Having Clauses</h3>
+<p>Filter aggregated results using <code>having</code> - this is similar to the <code>where</code> clause, but is applied after the aggregation has been performed.</p>
+<h4 id="method-signature-6">Method Signature</h4>
+<pre data-language="typescript">having(
+  condition: (row: TRow) =&gt; Expression&lt;boolean&gt;
+): Query</pre>
+<p><strong>Parameters:</strong></p>
+<ul><li>
+<code>condition</code> - A callback function that receives table references (and <code>$selected</code> if the query contains a <code>select()</code> clause) and returns a boolean expression</li></ul>
+<pre data-language="typescript">// Using aggregate functions directly
+const highValueCustomers = createLiveQueryCollection((q) =&gt;
+  q
+    .from({ order: ordersCollection })
+    .groupBy(({ order }) =&gt; order.customerId)
+    .having(({ order }) =&gt; gt(sum(order.amount), 1000))
+)
+
+// Using SELECT fields via $selected (recommended when select() is used)
+const highValueCustomersWithSelect = createLiveQueryCollection((q) =&gt;
+  q
+    .from({ order: ordersCollection })
+    .groupBy(({ order }) =&gt; order.customerId)
+    .select(({ order }) =&gt; ({
+      customerId: order.customerId,
+      totalSpent: sum(order.amount),
+      orderCount: count(order.id),
+    }))
+    .having(({ $selected }) =&gt; gt($selected.totalSpent, 1000))
+)</pre>
+<h3 id="implicit-single-group-aggregation">Implicit Single-Group Aggregation</h3>
+<p>When you use aggregates without <code>groupBy</code>, the entire result set is grouped:</p>
+<pre data-language="typescript">const overallStats = createLiveQueryCollection((q) =&gt;
+  q
+    .from({ user: usersCollection })
+    .select(({ user }) =&gt; ({
+      totalUsers: count(user.id),
+      avgAge: avg(user.age),
+      maxSalary: max(user.salary),
+    }))
+)</pre>
+<p>This is equivalent to grouping the entire collection into a single group.</p>
+<h3 id="accessing-grouped-data">Accessing Grouped Data</h3>
+<p>Grouped results can be accessed by the group key:</p>
+<pre data-language="typescript">const deptStats = createCollection(liveQueryCollectionOptions({
+  query: (q) =&gt;
+    q
+      .from({ user: usersCollection })
+      .groupBy(({ user }) =&gt; user.departmentId)
+      .select(({ user }) =&gt; ({
+        departmentId: user.departmentId,
+        count: count(user.id),
+      }))
+}))
+
+// Access by department ID
+const engineeringStats = deptStats.get(1)</pre>
+<blockquote>
+<p><strong>Note</strong>: Grouped results are keyed differently based on the grouping:</p>
+<ul>
+<li>
+<strong>Single column grouping</strong>: A string or number group value is the key (e.g., <code>deptStats.get(1)</code>). A <code>null</code>, <code>undefined</code>, boolean, or bigint group value gets a string key instead, because Collection keys are strings or numbers. A string that starts with TanStack DB's reserved <code>\u0000tanstack-db:</code> prefix also gets a different string key. Read these keys from the row's <code>$key</code>.</li>
+<li>
+<strong>Multiple column grouping</strong>: Keyed by a JSON string of the grouped values (e.g., <code>userStats.get('[1,"admin"]')</code>)</li>
+<li>
+<strong>Custom keys</strong>: A <code>getKey</code> option on the live query replaces these keys.</li>
+</ul>
+</blockquote>
+<h2 id="findone">findOne</h2>
+<p>Use <code>findOne</code> to return a single result instead of an array. This is useful when you expect to find at most one matching record, such as when querying by a unique identifier.</p>
+<p>The <code>findOne</code> method changes the return type from an array to a single object or <code>undefined</code>. When no matching record is found, the result is <code>undefined</code>.</p>
+<h3 id="method-signature-7">Method Signature</h3>
+<pre data-language="typescript">findOne(): Query</pre>
+<h3 id="basic-usage-2">Basic Usage</h3>
+<p>Find a specific user by ID:</p>
+<pre data-language="typescript">const user = createLiveQueryCollection((q) =&gt;
+  q
+    .from({ users: usersCollection })
+    .where(({ users }) =&gt; eq(users.id, 1))
+    .findOne()
+)
+
+// Result type: User | undefined
+// If user with id=1 exists: { id: 1, name: 'John', ... }
+// If not found: undefined</pre>
+<h3 id="with-react-hooks">With React Hooks</h3>
+<p>Use <code>findOne</code> with <code>useLiveQuery</code> to get a single record:</p>
+<pre data-language="jsx">import { useLiveQuery } from '@tanstack/react-db'
+import { eq } from '@tanstack/db'
+
+function UserProfile({ userId }: { userId: string }) {
+  const { data: user, isLoading } = useLiveQuery({
+    query: (q) =&gt;
+      q
+        .from({ users: usersCollection })
+        .where(({ users }) =&gt; eq(users.id, userId))
+        .findOne(),
+  })
+
+  if (isLoading) return &lt;div&gt;Loading...&lt;/div&gt;
+  if (!user) return &lt;div&gt;User not found&lt;/div&gt;
+
+  return &lt;div&gt;{user.name}&lt;/div&gt;
+}</pre>
+<h3 id="with-select">With Select</h3>
+<p>Combine <code>findOne</code> with <code>select</code> to project specific fields:</p>
+<pre data-language="typescript">const userEmail = createLiveQueryCollection((q) =&gt;
+  q
+    .from({ users: usersCollection })
+    .where(({ users }) =&gt; eq(users.id, 1))
+    .select(({ users }) =&gt; ({
+      id: users.id,
+      email: users.email,
+    }))
+    .findOne()
+)
+
+// Result type: { id: number, email: string } | undefined</pre>
+<h3 id="return-type-behavior">Return Type Behavior</h3>
+<p>The return type changes based on whether <code>findOne</code> is used:</p>
+<pre data-language="typescript">// Without findOne - returns array
+const users = createLiveQueryCollection((q) =&gt;
+  q.from({ users: usersCollection })
+)
+// Type: Array&lt;User&gt;
+
+// With findOne - returns single object or undefined
+const user = createLiveQueryCollection((q) =&gt;
+  q.from({ users: usersCollection }).findOne()
+)
+// Type: User | undefined</pre>
+<h3 id="best-practices">Best Practices</h3>
+<p><strong>Use when:</strong></p>
+<ul>
+<li>Querying by unique identifiers (ID, email, etc.)</li>
+<li>You expect at most one result</li>
+<li>You want type-safe single-record access without array indexing</li>
+</ul>
+<p><strong>Avoid when:</strong></p>
+<ul>
+<li>You might have multiple matching records (use regular queries instead)</li>
+<li>You need to iterate over results</li>
+</ul>
+<h2 id="distinct">Distinct</h2>
+<p>Use <code>distinct</code> to remove duplicate rows from your query results based on the selected columns. The <code>distinct</code> operator ensures that each unique combination of selected values appears only once in the result set.</p>
+<p>Implicit result keys are not guaranteed to stay the same across query rebuilds. Configure <code>getKey</code> from the selected values when your application needs stable keys.</p>
+<div class="_note">
+<strong>Important</strong><p>The <code>distinct</code> operator requires a <code>select</code> clause. You cannot use <code>distinct</code> without specifying which columns to select.</p>
+</div>
+<h3 id="method-signature-8">Method Signature</h3>
+<pre data-language="typescript">distinct(): Query</pre>
+<h3 id="basic-usage-3">Basic Usage</h3>
+<p>Get unique values from a single column:</p>
+<pre data-language="typescript">const uniqueCountries = createLiveQueryCollection((q) =&gt;
+  q
+    .from({ user: usersCollection })
+    .select(({ user }) =&gt; ({ country: user.country }))
+    .distinct()
+)
+
+// Result contains only unique countries
+// If you have users from USA, Canada, and UK, the result will have 3 items</pre>
+<h3 id="multiple-column-distinct">Multiple Column Distinct</h3>
+<p>Get unique combinations of multiple columns:</p>
+<pre data-language="typescript">const uniqueRoleSalaryPairs = createLiveQueryCollection((q) =&gt;
+  q
+    .from({ user: usersCollection })
+    .select(({ user }) =&gt; ({
+      role: user.role,
+      salary: user.salary,
+    }))
+    .distinct()
+)
+
+// Result contains only unique role-salary combinations
+// e.g., Developer-75000, Developer-80000, Manager-90000</pre>
+<h3 id="edge-cases">Edge Cases</h3>
+<h4 id="null-values">Null Values</h4>
+<p>Null values are treated as distinct values:</p>
+<pre data-language="typescript">const uniqueValues = createLiveQueryCollection((q) =&gt;
+  q
+    .from({ user: usersCollection })
+    .select(({ user }) =&gt; ({ department: user.department }))
+    .distinct()
+)
+
+// If some users have null departments, null will appear as a distinct value
+// Result might be: ['Engineering', 'Marketing', null]</pre>
+<h2 id="order-by-limit-and-offset">Order By, Limit, and Offset</h2>
+<p>Use <code>orderBy</code>, <code>limit</code>, and <code>offset</code> to control the order and pagination of your results. Ordering is performed incrementally for optimal performance.</p>
+<p>For ordered on-demand pagination, each sort expression must have one supported non-nullish value type across its source domain. Null and undefined may accompany that type. For example, keep an ID column consistently numeric or consistently textual; numeric <code>2</code> and textual <code>"2"</code> in the same sort column are unsupported. String values use the configured string collation, including its tie behavior. This requirement does not change fully loaded local queries. Collection keys may still mix numeric and string values; this restriction applies to the authored sort expressions.</p>
+<p>The resolved sort comparison must also be consistent across the declared source domain, as in SQL sorting. Comparison-zero defines sort equivalence; strict comparison is transitive; and exactly one of less, equal or greater holds for every non-nullish pair. Two sort-equivalent values must compare with the same sign against any third value in either argument position. This applies to configured string collation and existing recursive comparison of supported Array values. It does not make sort equivalence the same as <code>eq</code>, adopt SQL's type/coercion rules, broaden supported value types, or change fully loaded local queries. No runtime scan, new rejection or automatic fallback is required. See the <a href="https://tanstack.com/db/latest/docs/contributing/oracle-reviews/2026-12-02-sql-sort-consistency">SQL ordering decision</a> for the authority and bounded examples.</p>
+<h3 id="method-signatures">Method Signatures</h3>
+<pre data-language="typescript">orderBy(
+  selector: (row: TRow) =&gt; Expression,
+  direction?: 'asc' | 'desc'
+): Query
+
+limit(count: number): Query
+
+offset(count: number): Query</pre>
+<p><strong>Parameters:</strong></p>
+<ul>
+<li>
+<code>selector</code> - A callback function that receives the row object and returns the value to sort by</li>
+<li>
+<code>direction</code> - Sort direction: <code>'asc'</code> (default) or <code>'desc'</code>
+</li>
+<li>
+<code>count</code> - Number of rows to limit or skip</li>
+</ul>
+<h3 id="basic-ordering">Basic Ordering</h3>
+<p>Sort results by a single column:</p>
+<pre data-language="typescript">const sortedUsers = createLiveQueryCollection((q) =&gt;
+  q
+    .from({ user: usersCollection })
+    .orderBy(({ user }) =&gt; user.name)
+    .select(({ user }) =&gt; ({
+      id: user.id,
+      name: user.name,
+    }))
+)</pre>
+<h3 id="multiple-column-ordering">Multiple Column Ordering</h3>
+<p>Order by multiple columns with repeated <code>orderBy</code> calls. Call order defines precedence: the first orderBy call is the primary sort. Each later call appends a tie-breaker, so it is used only when all earlier terms compare equal:</p>
+<pre data-language="typescript">const sortedUsers = createLiveQueryCollection((q) =&gt;
+  q
+    .from({ user: usersCollection })
+    .orderBy(({ user }) =&gt; user.departmentId, 'asc')
+    .orderBy(({ user }) =&gt; user.name, 'asc')
+    .select(({ user }) =&gt; ({
+      id: user.id,
+      name: user.name,
+      departmentId: user.departmentId,
+    }))
+)</pre>
+<p>Repeated calls are additive. This lets a reusable query that already has an ordering be extended with another tie-breaker without replacing its earlier terms.</p>
+<h3 id="ordering-is-explicit">Ordering Is Explicit</h3>
+<p>Without an explicit orderBy, the iteration order of query results is not guaranteed. An ordered source collection does not implicitly propagate its order through a derived query; add an <code>orderBy</code> to every query whose result order matters.</p>
+<p>If an API returns rows in a meaningful order but does not include an ordering field, store that position on each row and explicitly order by it. For example, a Query Collection can add a <code>sourcePosition</code> when it receives the response:</p>
+<pre data-language="typescript">import { createCollection, createLiveQueryCollection } from '@tanstack/db'
+import { QueryClient } from '@tanstack/query-core'
+import { queryCollectionOptions } from '@tanstack/query-db-collection'
+
+const queryClient = new QueryClient()
+
+const postsCollection = createCollection(
+  queryCollectionOptions({
+    queryClient,
+    queryKey: ['posts'],
+    queryFn: async () =&gt; {
+      const posts = await api.posts.list()
+      return posts.map((post, sourcePosition) =&gt; ({
+        ...post,
+        sourcePosition,
+      }))
+    },
+    getKey: (post) =&gt; post.id,
+  }),
+)
+
+const postsInSourceOrder = createLiveQueryCollection((q) =&gt;
+  q
+    .from({ post: postsCollection })
+    .orderBy(({ post }) =&gt; post.sourcePosition, 'asc'),
+)</pre>
+<p>Include <code>sourcePosition</code> in the collection's row type or schema. If another derived query must preserve the same API order, give that query its own <code>orderBy</code> call as well.</p>
+<h3 id="unionall-ordering">
+<code>unionAll</code> Ordering</h3>
+<p>When ordering a source-level <code>unionAll</code> query, use a combined expression such as <code>coalesce()</code> to produce one comparable value across branches. Query-branch <code>unionAll()</code> can instead order by shared selected fields, as shown in the <a href="#unionall"><code>unionAll()</code> examples</a>.</p>
+<p>If the order expression sorts strings and the branch collections have different default string collation settings, TanStack DB uses the first source collection's collation as the default. Pass explicit <code>orderBy</code> compare options when you need a specific string collation for the combined ordering:</p>
+<pre data-language="typescript">const timeline = createLiveQueryCollection((q) =&gt;
+  q
+    .unionAll({
+      message: messagesCollection,
+      toolCall: toolCallsCollection,
+    })
+    .select(({ message, toolCall }) =&gt; ({
+      label: coalesce(message.title, toolCall.name),
+    }))
+    .orderBy(({ $selected }) =&gt; $selected.label, {
+      stringSort: `locale`,
+      locale: `en-US`,
+    })
+)</pre>
+<h3 id="ordering-by-select-fields">Ordering by SELECT Fields</h3>
+<p>When you use <code>select()</code> with aggregates or computed values, you can order by those fields using the <code>$selected</code> namespace:</p>
+<pre data-language="typescript">const topCustomers = createLiveQueryCollection((q) =&gt;
+  q
+    .from({ order: ordersCollection })
+    .groupBy(({ order }) =&gt; order.customerId)
+    .select(({ order }) =&gt; ({
+      customerId: order.customerId,
+      totalSpent: sum(order.amount),
+      orderCount: count(order.id),
+      latestOrder: max(order.createdAt),
+    }))
+    .orderBy(({ $selected }) =&gt; $selected.totalSpent, 'desc')
+    .limit(10)
+)</pre>
+<p>An aggregate in <code>orderBy</code>, such as <code>.orderBy(({ order }) =&gt; sum(order.amount))</code>, reads the value of the same aggregate in <code>select()</code>, as an aggregate in <code>having</code> does. Select it as a field first. Otherwise the query throws <code>AggregateFunctionNotInSelectError</code>.</p>
+<h3 id="descending-order">Descending Order</h3>
+<p>Use <code>desc</code> for descending order:</p>
+<pre data-language="typescript">const recentPosts = createLiveQueryCollection((q) =&gt;
+  q
+    .from({ post: postsCollection })
+    .orderBy(({ post }) =&gt; post.createdAt, 'desc')
+    .select(({ post }) =&gt; ({
+      id: post.id,
+      title: post.title,
+      createdAt: post.createdAt,
+    }))
+)</pre>
+<h3 id="pagination-with-limit-and-offset">Pagination with <code>limit</code> and <code>offset</code>
+</h3>
+<p>Skip results using <code>offset</code>:</p>
+<pre data-language="typescript">const page2Users = createLiveQueryCollection((q) =&gt;
+  q
+    .from({ user: usersCollection })
+    .orderBy(({ user }) =&gt; user.name, 'asc')
+    .limit(20)
+    .offset(20) // Skip first 20 results
+    .select(({ user }) =&gt; ({
+      id: user.id,
+      name: user.name,
+    }))
+)</pre>
+<h2 id="pooled-live-queries">Pooled Live Queries</h2>
+<p>Pooling is an optional performance feature for screens with dozens or more live queries of the same shape, such as one per list row. These queries can share their work. Pass <code>pooledLiveQueries</code> as <code>pool</code> in a hook's query config. Queries that filter one eager source with <code>eq(field, literal)</code> then read one shared partition instead of compiling a graph each:</p>
+<pre data-language="jsx">import { eq, pooledLiveQueries } from '@tanstack/db'
+import { useLiveQuery } from '@tanstack/react-db'
+
+function TodoRow({ listId }: { listId: string }) {
+  const { data } = useLiveQuery({
+    query: (q) =&gt;
+      q.from({ todo: todosCollection }).where(({ todo }) =&gt; eq(todo.listId, listId)),
+    pool: pooledLiveQueries,
+  })
+  // ...
+}</pre>
+<p>Results are the same with or without pooling. Without <code>pool</code>, each query compiles its own live-query Collection, and the app does not bundle pooling. Suspense hooks and queries with a <code>DbClient</code> never pool. A pooled config can contain only <code>query</code>, <code>pool</code>, and <code>gcTime</code>. Any other option, including <code>autoIndex</code>, <code>defaultIndexType</code>, or an explicitly supplied <code>undefined</code> field, compiles its own Collection. Omit those fields when you want pooling.</p>
+<h2 id="composable-queries">Composable Queries</h2>
+<p>Build complex queries by composing smaller, reusable parts. This approach makes your queries more maintainable and allows for better performance through caching.</p>
+<h3 id="conditional-query-building">Conditional Query Building</h3>
+<p>Build queries based on runtime conditions:</p>
+<pre data-language="typescript">import { Query, eq } from '@tanstack/db'
+
+function buildUserQuery(options: { activeOnly?: boolean; limit?: number }) {
+  let query = new Query().from({ user: usersCollection })
+  
+  if (options.activeOnly) {
+    query = query.where(({ user }) =&gt; eq(user.active, true))
+  }
+  
+  if (options.limit) {
+    query = query.limit(options.limit)
+  }
+  
+  return query.select(({ user }) =&gt; ({
+    id: user.id,
+    name: user.name,
+  }))
+}
+
+const activeUsers = createLiveQueryCollection(buildUserQuery({ activeOnly: true, limit: 10 }))</pre>
+<h3 id="caching-intermediate-results">Caching Intermediate Results</h3>
+<p>The result of a live query collection is a collection itself, and will automatically update when the underlying data changes. This means that you can use the result of a live query collection as a source in another live query collection. This pattern is useful for building complex queries where you want to cache intermediate results to make further queries faster.</p>
+<pre data-language="typescript">// Base query for active users
+const activeUsers = createLiveQueryCollection((q) =&gt;
+  q
+    .from({ user: usersCollection })
+    .where(({ user }) =&gt; eq(user.active, true))
+)
+
+// Query that depends on active users
+const activeUserPosts = createLiveQueryCollection((q) =&gt;
+  q
+    .from({ user: activeUsers })
+    .join({ post: postsCollection }, ({ user, post }) =&gt; 
+      eq(user.id, post.userId)
+    )
+    .select(({ user, post }) =&gt; ({
+      userName: user.name,
+      postTitle: post.title,
+    }))
+)</pre>
+<h3 id="reusable-query-definitions">Reusable Query Definitions</h3>
+<p>You can use the <code>Query</code> class to create reusable query definitions. This is useful for building complex queries where you want to reuse the same query builder instance multiple times throughout your application.</p>
+<pre data-language="typescript">import { Query, createLiveQueryCollection, eq } from '@tanstack/db'
+
+// Create a reusable query builder
+const userQuery = new Query()
+  .from({ user: usersCollection })
+  .where(({ user }) =&gt; eq(user.active, true))
+
+// Use it in different contexts
+const activeUsers = createLiveQueryCollection({
+  query: userQuery.select(({ user }) =&gt; ({
+    id: user.id,
+    name: user.name,
+  }))
+})
+
+// Or as a subquery
+const userPosts = createLiveQueryCollection((q) =&gt;
+  q
+    .from({ activeUser: userQuery })
+    .join({ post: postsCollection }, ({ activeUser, post }) =&gt; 
+      eq(activeUser.id, post.userId)
+    )
+)</pre>
+<h3 id="reusable-callback-functions">Reusable Callback Functions</h3>
+<p>Creating reusable query logic is a common pattern that improves code organization and maintainability. The recommended approach is to use callback functions with the <code>Ref&lt;T&gt;</code> type rather than trying to type <code>QueryBuilder</code> instances directly.</p>
+<h4 id="the-recommended-pattern">The Recommended Pattern</h4>
+<p>Use <code>Ref&lt;MyType&gt;</code> to create reusable filter and transform functions:</p>
+<pre data-language="typescript">import type { Ref } from '@tanstack/db'
+import { eq, gt, and } from '@tanstack/db'
+
+// Create reusable filter callbacks
+const isActiveUser = ({ user }: { user: Ref&lt;User&gt; }) =&gt;
+  eq(user.active, true)
+
+const isAdultUser = ({ user }: { user: Ref&lt;User&gt; }) =&gt;
+  gt(user.age, 18)
+
+const isActiveAdult = ({ user }: { user: Ref&lt;User&gt; }) =&gt;
+  and(isActiveUser({ user }), isAdultUser({ user }))
+
+// Use them in queries - they work seamlessly with .where()
+const activeAdults = createCollection(liveQueryCollectionOptions({
+  query: (q) =&gt;
+    q
+      .from({ user: usersCollection })
+      .where(isActiveUser)
+      .where(isAdultUser)
+      .select(({ user }) =&gt; ({
+        id: user.id,
+        name: user.name,
+        age: user.age,
+      }))
+}))</pre>
+<p>The callback signature <code>({ user }: { user: Ref&lt;User&gt; }) =&gt; Expression</code> matches exactly what <code>.where()</code> expects, making it type-safe and composable.</p>
+<h4 id="chaining-multiple-filters">Chaining Multiple Filters</h4>
+<p>You can chain multiple reusable filters:</p>
+<pre data-language="jsx">import { useLiveQuery } from '@tanstack/react-db'
+
+const { data } = useLiveQuery({
+  query: (q) =&gt;
+    q
+      .from({ item: itemsCollection })
+      .where(({ item }) =&gt; eq(item.id, 1))
+      .where(activeItemFilter)      // Reusable filter 1
+      .where(verifiedItemFilter)     // Reusable filter 2
+      .select(({ item }) =&gt; ({ ...item })),
+})</pre>
+<h4 id="using-with-different-aliases">Using with Different Aliases</h4>
+<p>The pattern works with any table alias:</p>
+<pre data-language="typescript">const activeFilter = ({ item }: { item: Ref&lt;Item&gt; }) =&gt;
+  eq(item.active, true)
+
+// Works with any alias name
+const query1 = new Query()
+  .from({ item: itemsCollection })
+  .where(activeFilter)
+
+const query2 = new Query()
+  .from({ i: itemsCollection })
+  .where(({ i }) =&gt; activeFilter({ item: i }))  // Map the alias</pre>
+<h4 id="callbacks-with-multiple-tables">Callbacks with Multiple Tables</h4>
+<p>For queries with joins, create callbacks that accept multiple refs:</p>
+<pre data-language="typescript">const isHighValueCustomer = ({ user, order }: {
+  user: Ref&lt;User&gt;
+  order: Ref&lt;Order&gt;
+}) =&gt; and(
+  eq(user.active, true),
+  gt(order.amount, 1000)
+)
+
+// Use directly in where clause
+const highValueCustomers = createCollection(liveQueryCollectionOptions({
+  query: (q) =&gt;
+    q
+      .from({ user: usersCollection })
+      .join({ order: ordersCollection }, ({ user, order }) =&gt;
+        eq(user.id, order.userId)
+      )
+      .where(isHighValueCustomer)
+      .select(({ user, order }) =&gt; ({
+        userName: user.name,
+        orderAmount: order.amount,
+      }))
+}))</pre>
+<h4 id="why-not-type-querybuilder">Why Not Type QueryBuilder?</h4>
+<p>You might be tempted to create functions that accept and return <code>QueryBuilder</code>:</p>
+<pre data-language="typescript">// ❌ Not recommended - overly complex typing
+const applyFilters = &lt;T extends QueryBuilder&lt;unknown&gt;&gt;(query: T): T =&gt; {
+  return query.where(({ item }) =&gt; eq(item.active, true))
+}</pre>
+<p>This approach has several issues:</p>
+<ol>
+<li>
+<strong>Complex Types</strong>: <code>QueryBuilder&lt;T&gt;</code> generic represents the entire query context including base schema, current schema, joins, result types, etc.</li>
+<li>
+<strong>Type Inference</strong>: The type changes with every method call, making it impractical to type manually</li>
+<li>
+<strong>Limited Flexibility</strong>: Hard to compose multiple filters or use with different table aliases</li>
+</ol>
+<p>Instead, use callback functions that work with the <code>.where()</code>, <code>.select()</code>, and other query methods directly.</p>
+<h4 id="reusable-select-transformations">Reusable Select Transformations</h4>
+<p>You can also create reusable select projections:</p>
+<pre data-language="typescript">const basicUserInfo = ({ user }: { user: Ref&lt;User&gt; }) =&gt; ({
+  id: user.id,
+  name: user.name,
+  email: user.email,
+})
+
+const userWithStats = ({ user }: { user: Ref&lt;User&gt; }) =&gt; ({
+  ...basicUserInfo({ user }),
+  isAdult: gt(user.age, 18),
+  isActive: eq(user.active, true),
+})
+
+const users = createLiveQueryCollection((q) =&gt;
+  q
+    .from({ user: usersCollection })
+    .select(userWithStats)
+)</pre>
+<p>This approach makes your query logic more modular, testable, and reusable across your application.</p>
+<h2 id="reactive-effects-createeffect">Reactive Effects (createEffect)</h2>
+<p>While live query collections materialise query results into a collection you can subscribe to and iterate over, <strong>reactive effects</strong> let you respond to query result <em>changes</em> without materialising the full result set. Effects fire callbacks when rows enter, exit, or update within a query result.</p>
+<p>This is useful for triggering side effects — sending notifications, syncing to external systems, generating AI responses, updating counters — whenever your data changes.</p>
+<h3 id="when-to-use-effects-vs-live-query-collections">When to Use Effects vs Live Query Collections</h3>
+<table>
+<thead><tr>
+<th>Use case</th>
+<th>Approach</th>
+</tr></thead>
+<tbody>
+<tr>
+<td>Display query results in UI</td>
+<td>Live query collection + <code>useLiveQuery</code>
+</td>
+</tr>
+<tr>
+<td>React to changes (side effects)</td>
+<td>
+<code>createEffect</code> / <code>useLiveQueryEffect</code>
+</td>
+</tr>
+<tr>
+<td>Track new items entering a result set</td>
+<td>
+<code>createEffect</code> with <code>onEnter</code>
+</td>
+</tr>
+<tr>
+<td>Monitor items leaving a result set</td>
+<td>
+<code>createEffect</code> with <code>onExit</code>
+</td>
+</tr>
+<tr>
+<td>Respond to updates within a result set</td>
+<td>
+<code>createEffect</code> with <code>onUpdate</code>
+</td>
+</tr>
+</tbody>
+</table>
+<h3 id="basic-usage-4">Basic Usage</h3>
+<pre data-language="typescript">import { createEffect, eq } from '@tanstack/db'
+
+const effect = createEffect({
+  query: (q) =&gt;
+    q
+      .from({ msg: messagesCollection })
+      .where(({ msg }) =&gt; eq(msg.role, 'user')),
+  onEnter: async (event) =&gt; {
+    console.log('New user message:', event.value)
+    await generateResponse(event.value)
+  },
+})
+
+// Later: stop the effect
+await effect.dispose()</pre>
+<h3 id="configuration">Configuration</h3>
+<p><code>createEffect</code> accepts an <code>EffectConfig</code> object:</p>
+<pre data-language="typescript">const effect = createEffect({
+  id: 'my-effect',            // Optional: auto-generated if not provided
+  query: (q) =&gt; q.from(...), // Query to watch
+  onEnter: (event, ctx) =&gt; { ... },  // Per-enter callback
+  onUpdate: (event, ctx) =&gt; { ... }, // Per-update callback
+  onExit: (event, ctx) =&gt; { ... },   // Per-exit callback
+  onBatch: (events, ctx) =&gt; { ... }, // Full batch callback
+  onError: (error, event) =&gt; { ... }, // Callback error handler
+  onSourceError: (error) =&gt; { ... },  // Source collection error callback
+  skipInitial: false,          // Skip deltas during initial load
+})</pre>
+<table>
+<thead><tr>
+<th>Option</th>
+<th>Type</th>
+<th>Description</th>
+</tr></thead>
+<tbody>
+<tr>
+<td><code>id</code></td>
+<td>
+<code>string</code> (optional)</td>
+<td>Identifier for debugging/tracing. Auto-generated as <code>live-query-effect-{n}</code> if not provided.</td>
+</tr>
+<tr>
+<td><code>query</code></td>
+<td>
+<code>QueryBuilder</code> or function</td>
+<td>The query to watch. Accepts the same builder function or <code>QueryBuilder</code> instance as live query collections.</td>
+</tr>
+<tr>
+<td><code>onEnter</code></td>
+<td>
+<code>(event, ctx) =&gt; void | Promise&lt;void&gt;</code> (optional)</td>
+<td>Called once for each row entering the query result.</td>
+</tr>
+<tr>
+<td><code>onUpdate</code></td>
+<td>
+<code>(event, ctx) =&gt; void | Promise&lt;void&gt;</code> (optional)</td>
+<td>Called once for each row updating within the query result.</td>
+</tr>
+<tr>
+<td><code>onExit</code></td>
+<td>
+<code>(event, ctx) =&gt; void | Promise&lt;void&gt;</code> (optional)</td>
+<td>Called once for each row exiting the query result.</td>
+</tr>
+<tr>
+<td><code>onBatch</code></td>
+<td>
+<code>(events, ctx) =&gt; void | Promise&lt;void&gt;</code> (optional)</td>
+<td>Called once per graph run with the full unfiltered batch of delta events.</td>
+</tr>
+<tr>
+<td><code>onError</code></td>
+<td>
+<code>(error, event) =&gt; void</code> (optional)</td>
+<td>Called when <code>onEnter</code>, <code>onUpdate</code>, <code>onExit</code>, or <code>onBatch</code> throws or rejects.</td>
+</tr>
+<tr>
+<td><code>onHealthChange</code></td>
+<td>
+<code>(health) =&gt; void</code> (optional)</td>
+<td>Called with the Effect's health tree when a source's sync errors or a request error change after the Effect's initial load.</td>
+</tr>
+<tr>
+<td><code>onSourceError</code></td>
+<td>
+<code>(error) =&gt; void</code> (optional)</td>
+<td>Called when a source collection fails its first load, crashes, or is cleaned up with <code>{ dependents: true }</code>. The effect is automatically disposed after this fires. If not provided, the error is logged to <code>console.error</code>.</td>
+</tr>
+<tr>
+<td><code>skipInitial</code></td>
+<td>
+<code>boolean</code> (optional)</td>
+<td>When <code>true</code>, deltas from the initial data load are suppressed. Only subsequent changes fire handlers. Defaults to <code>false</code>.</td>
+</tr>
+</tbody>
+</table>
+<h3 id="delta-events">Delta Events</h3>
+<p>Each delta event describes a single row change within the query result:</p>
+<pre data-language="typescript">interface DeltaEvent&lt;TRow, TKey&gt; {
+  type: 'enter' | 'exit' | 'update'
+  key: TKey
+  value: TRow
+  previousValue?: TRow  // Only present for 'update' events
+}</pre>
+<table>
+<thead><tr>
+<th>Event type</th>
+<th>Meaning</th>
+<th><code>value</code></th>
+<th><code>previousValue</code></th>
+</tr></thead>
+<tbody>
+<tr>
+<td><code>enter</code></td>
+<td>Row entered the query result</td>
+<td>The new row</td>
+<td>—</td>
+</tr>
+<tr>
+<td><code>exit</code></td>
+<td>Row left the query result</td>
+<td>The exiting row</td>
+<td>—</td>
+</tr>
+<tr>
+<td><code>update</code></td>
+<td>Row changed but stayed in the result</td>
+<td>The new row</td>
+<td>The row before the change</td>
+</tr>
+</tbody>
+</table>
+<p>Unordered Effects classify graph deltas using result membership. They keep result keys without retaining projected rows or comparing projected values. A graph update can therefore notify handlers even when the projected fields compare equal. Ordered Effects retain the last coherent result for repair across graph runs and suppress equal-value updates. Callback presence does not change the delta values.</p>
+<h3 id="named-callbacks">Named Callbacks</h3>
+<p>Use the callback that matches the query-result transition you care about:</p>
+<pre data-language="typescript">// Only new rows entering the result
+createEffect({ onEnter: (event) =&gt; { ... }, ... })
+
+// Only rows leaving the result
+createEffect({ onExit: (event) =&gt; { ... }, ... })
+
+// Only rows that changed but stayed in the result
+createEffect({ onUpdate: (event) =&gt; { ... }, ... })
+
+// Inspect the full mixed batch for a graph run
+createEffect({ onBatch: (events) =&gt; { ... }, ... })</pre>
+<h3 id="per-row-callbacks-vs-onbatch">Per-Row Callbacks vs <code>onBatch</code>
+</h3>
+<p>You can provide per-row callbacks, <code>onBatch</code>, or both:</p>
+<pre data-language="typescript">createEffect({
+  query: (q) =&gt; q.from({ user: usersCollection }),
+
+  onEnter: (event, ctx) =&gt; {
+    console.log(`enter: ${event.key}`)
+  },
+
+  onExit: (event, ctx) =&gt; {
+    console.log(`exit: ${event.key}`)
+  },
+
+  onBatch: (events, ctx) =&gt; {
+    console.log(`Batch of ${events.length} events`)
+  },
+})</pre>
+<p>Both handlers receive an <code>EffectContext</code>:</p>
+<pre data-language="typescript">interface EffectContext {
+  effectId: string   // The effect's ID
+  signal: AbortSignal // Aborted when effect.dispose() is called
+}</pre>
+<p>The <code>signal</code> is useful for cancelling in-flight async work when the effect is disposed:</p>
+<pre data-language="typescript">createEffect({
+  query: (q) =&gt; q.from({ task: tasksCollection }),
+  onEnter: async (event, ctx) =&gt; {
+    const result = await fetch('/api/process', {
+      method: 'POST',
+      body: JSON.stringify(event.value),
+      signal: ctx.signal, // Cancelled on dispose
+    })
+    // ...
+  },
+})</pre>
+<h3 id="skipping-initial-data">Skipping Initial Data</h3>
+<p>By default, effects process all data including the initial load. Set <code>skipInitial: true</code> to only respond to changes that happen after the initial sync:</p>
+<pre data-language="typescript">// Only react to NEW messages, not existing ones
+const effect = createEffect({
+  query: (q) =&gt;
+    q.from({ msg: messagesCollection })
+     .where(({ msg }) =&gt; eq(msg.role, 'user')),
+  skipInitial: true,
+  onEnter: async (event) =&gt; {
+    await sendNotification(event.value)
+  },
+})</pre>
+<h3 id="error-handling-2">Error Handling</h3>
+<p>Errors thrown by <code>onEnter</code>, <code>onUpdate</code>, <code>onExit</code>, or <code>onBatch</code> (sync or async) are caught and routed to <code>onError</code>. If no <code>onError</code> is provided, they are logged to <code>console.error</code>:</p>
+<pre data-language="typescript">createEffect({
+  query: (q) =&gt; q.from({ order: ordersCollection }),
+  onEnter: async (event) =&gt; {
+    await processOrder(event.value)
+  },
+  onError: (error, event) =&gt; {
+    console.error(`Failed to process order ${event.key}:`, error)
+    reportToErrorTracker(error)
+  },
+})</pre>
+<p>If a source collection fails its first load, crashes, or is cleaned up with <code>{ dependents: true }</code>, the effect automatically disposes itself. Use <code>onSourceError</code> to handle this. Other problems after the effect's initial load do not dispose it; they reach <code>onHealthChange</code>:</p>
+<pre data-language="typescript">createEffect({
+  query: (q) =&gt; q.from({ data: dataCollection }),
+  onBatch: (events) =&gt; { ... },
+  onSourceError: (error) =&gt; {
+    console.warn('Data source failed, effect disposed:', error.message)
+  },
+})</pre>
+<h3 id="disposal">Disposal</h3>
+<p><code>createEffect</code> returns an <code>Effect</code> handle with a <code>dispose()</code> method:</p>
+<pre data-language="typescript">const effect = createEffect({ ... })
+
+// Check if disposed
+console.log(effect.disposed) // false
+
+// Dispose: unsubscribes from sources, aborts the signal,
+// and waits for in-flight async handlers to settle
+await effect.dispose()
+
+console.log(effect.disposed) // true</pre>
+<p><code>dispose()</code> is idempotent — calling it multiple times is safe. It returns a promise that resolves when all in-flight async handlers have settled (via <code>Promise.allSettled</code>).</p>
+<h3 id="query-features">Query Features</h3>
+<p>Effects support the full query system — everything you can do with live query collections works with effects:</p>
+<pre data-language="typescript">// Joins
+createEffect({
+  query: (q) =&gt;
+    q
+      .from({ user: usersCollection })
+      .join({ post: postsCollection }, ({ user, post }) =&gt;
+        eq(user.id, post.userId)
+      )
+      .select(({ user, post }) =&gt; ({
+        userName: user.name,
+        postTitle: post.title,
+      })),
+  onEnter: (event) =&gt; {
+    console.log(`${event.value.userName} published "${event.value.postTitle}"`)
+  },
+})
+
+// Filters
+createEffect({
+  query: (q) =&gt;
+    q
+      .from({ user: usersCollection })
+      .where(({ user }) =&gt; eq(user.role, 'admin')),
+  onEnter: (event) =&gt; {
+    console.log(`New admin: ${event.value.name}`)
+  },
+})
+
+// OrderBy + Limit (top-K window)
+createEffect({
+  query: (q) =&gt;
+    q
+      .from({ score: scoresCollection })
+      .orderBy(({ score }) =&gt; score.points, 'desc')
+      .limit(10),
+  onBatch: (events) =&gt; {
+    // Fires once per graph run with all enter/update/exit events
+    for (const event of events) {
+      console.log(`${event.type}: ${event.value.name} (${event.value.points} pts)`)
+    }
+  },
+})</pre>
+<p>When using <code>orderBy</code> with <code>limit</code>, effects track a top-K window. You receive <code>enter</code> events when items enter the window and <code>exit</code> events when they're displaced.</p>
+<h3 id="transaction-coalescing">Transaction Coalescing</h3>
+<p>When multiple changes occur within a single transaction, effects coalesce them into a single batch. This means your handlers are called once with all the changes from that transaction, not once per individual write:</p>
+<pre data-language="typescript">createEffect({
+  query: (q) =&gt; q.from({ item: itemsCollection }),
+  onBatch: (events) =&gt; {
+    // If 3 items are inserted in one transaction,
+    // this fires once with all 3 events
+    console.log(`${events.length} items added`)
+  },
+})</pre>
+<h3 id="using-with-react">Using with React</h3>
+<p>The <code>useLiveQueryEffect</code> hook manages the effect lifecycle automatically — creating on mount, disposing on unmount, and recreating when effect dependencies change:</p>
+<pre data-language="jsx">import { useLiveQueryEffect } from '@tanstack/react-db'
+import { eq } from '@tanstack/db'
+
+function ChatComponent({ channelId }: { channelId: string }) {
+  useLiveQueryEffect(
+    {
+      query: (q) =&gt;
+        q
+          .from({ msg: messagesCollection })
+          .where(({ msg }) =&gt; eq(msg.channelId, channelId)),
+      skipInitial: true,
+      onEnter: async (event) =&gt; {
+        await playNotificationSound()
+      },
+    },
+    [channelId] // Recreate effect when channelId changes
+  )
+
+  return &lt;div&gt;...&lt;/div&gt;
+}</pre>
+<p>The second argument is still a React-style dependency array for the effect lifecycle. This is separate from <code>useLiveQuery</code> identity: React live query hooks derive identity from structured IR by default and use <code>queryKey</code> only for opaque or hot-path queries.</p>
+<h3 id="complete-example">Complete Example</h3>
+<p>Here's a more complete example showing an effect that monitors order status changes and sends notifications:</p>
+<pre data-language="typescript">import { createEffect, eq } from '@tanstack/db'
+
+const orderEffect = createEffect({
+  id: 'order-status-monitor',
+  query: (q) =&gt;
+    q
+      .from({ order: ordersCollection })
+      .join({ customer: customersCollection }, ({ order, customer }) =&gt;
+        eq(order.customerId, customer.id)
+      )
+      .where(({ order }) =&gt; eq(order.status, 'shipped'))
+      .select(({ order, customer }) =&gt; ({
+        orderId: order.id,
+        customerEmail: customer.email,
+        trackingNumber: order.trackingNumber,
+      })),
+  skipInitial: true,
+
+  onEnter: async (event, ctx) =&gt; {
+    await sendShipmentEmail({
+      to: event.value.customerEmail,
+      orderId: event.value.orderId,
+      tracking: event.value.trackingNumber,
+      signal: ctx.signal,
+    })
+  },
+
+  onError: (error, event) =&gt; {
+    console.error(`Failed to notify for order ${event.key}:`, error)
+  },
+
+  onSourceError: (error) =&gt; {
+    alertOpsTeam('Order monitoring effect failed', error)
+  },
+})
+
+// On application shutdown
+await orderEffect.dispose()</pre>
+<h2 id="expression-functions-reference">Expression Functions Reference</h2>
+<p>The query system provides a comprehensive set of functions for filtering, transforming, and aggregating data.</p>
+<h3 id="comparison-operators">Comparison Operators</h3>
+<h4 id="eq-left-right"><code>eq(left, right)</code></h4>
+<p>Equality comparison:</p>
+<pre data-language="typescript">eq(user.id, 1)
+eq(user.name, 'John')</pre>
+<h4 id="gt-left-right-gte-left-right-lt-left-right-lte-left-right">
+<code>gt(left, right)</code>, <code>gte(left, right)</code>, <code>lt(left, right)</code>, <code>lte(left, right)</code>
+</h4>
+<p>Numeric, string and date comparisons:</p>
+<pre data-language="typescript">gt(user.age, 18)
+gte(user.salary, 50000)
+lt(user.createdAt, new Date('2024-01-01'))
+lte(user.rating, 5)</pre>
+<h4 id="inarray-value-array"><code>inArray(value, array)</code></h4>
+<p>Check if a value is in an array:</p>
+<pre data-language="typescript">inArray(user.id, [1, 2, 3])
+inArray(user.role, ['admin', 'moderator'])</pre>
+<h4 id="like-value-pattern-ilike-value-pattern">
+<code>like(value, pattern)</code>, <code>ilike(value, pattern)</code>
+</h4>
+<p>String pattern matching:</p>
+<pre data-language="typescript">like(user.name, 'John%')    // Case-sensitive
+ilike(user.email, '%@gmail.com')  // Case-insensitive</pre>
+<h4 id="isundefined-value-isnull-value">
+<code>isUndefined(value)</code>, <code>isNull(value)</code>
+</h4>
+<p>Check for missing vs null values:</p>
+<pre data-language="typescript">// Check if a property is missing/undefined
+isUndefined(user.profile)
+
+// Check if a value is explicitly null
+isNull(user.profile)</pre>
+<p>These functions are particularly important when working with joins and optional properties, as they distinguish between:</p>
+<ul>
+<li>
+<code>undefined</code>: The property is absent or not present</li>
+<li>
+<code>null</code>: The property exists but is explicitly set to null</li>
+</ul>
+<p><strong>Example with joins:</strong></p>
+<pre data-language="typescript">// Find users without a matching profile (left join resulted in undefined)
+const usersWithoutProfiles = createLiveQueryCollection((q) =&gt;
+  q
+    .from({ user: usersCollection })
+    .leftJoin(
+      { profile: profilesCollection },
+      ({ user, profile }) =&gt; eq(user.id, profile.userId)
+    )
+    .where(({ profile }) =&gt; isUndefined(profile))
+)
+
+// Find users with explicitly null bio field
+const usersWithNullBio = createLiveQueryCollection((q) =&gt;
+  q
+    .from({ user: usersCollection })
+    .where(({ user }) =&gt; isNull(user.bio))
+)</pre>
+<h3 id="logical-operators">Logical Operators</h3>
+<h4 id="and-conditions"><code>and(...conditions)</code></h4>
+<p>Combine conditions with AND logic:</p>
+<pre data-language="typescript">and(
+  eq(user.active, true),
+  gt(user.age, 18),
+  eq(user.role, 'user')
+)</pre>
+<h4 id="or-conditions"><code>or(...conditions)</code></h4>
+<p>Combine conditions with OR logic:</p>
+<pre data-language="typescript">or(
+  eq(user.role, 'admin'),
+  eq(user.role, 'moderator')
+)</pre>
+<h4 id="not-condition"><code>not(condition)</code></h4>
+<p>Negate a condition:</p>
+<pre data-language="typescript">not(eq(user.active, false))</pre>
+<h3 id="string-functions">String Functions</h3>
+<h4 id="upper-value-lower-value">
+<code>upper(value)</code>, <code>lower(value)</code>
+</h4>
+<p>Convert case:</p>
+<pre data-language="typescript">upper(user.name)  // 'JOHN'
+lower(user.email) // 'john@example.com'</pre>
+<h4 id="length-value"><code>length(value)</code></h4>
+<p>Get string or array length:</p>
+<pre data-language="typescript">length(user.name)     // String length
+length(user.tags)     // Array length</pre>
+<h4 id="concat-values"><code>concat(...values)</code></h4>
+<p>Concatenate strings:</p>
+<pre data-language="typescript">concat(user.firstName, ' ', user.lastName)
+concat('User: ', user.name, ' (', user.id, ')')</pre>
+<h3 id="mathematical-functions">Mathematical Functions</h3>
+<h4 id="add-left-right"><code>add(left, right)</code></h4>
+<p>Add two numbers:</p>
+<pre data-language="typescript">add(user.salary, user.bonus)</pre>
+<h4 id="subtract-left-right"><code>subtract(left, right)</code></h4>
+<p>Subtract two numbers:</p>
+<pre data-language="typescript">subtract(user.salary, user.deductions)</pre>
+<h4 id="multiply-left-right"><code>multiply(left, right)</code></h4>
+<p>Multiply two numbers:</p>
+<pre data-language="typescript">multiply(item.price, item.quantity)</pre>
+<h4 id="divide-left-right"><code>divide(left, right)</code></h4>
+<p>Divide two numbers (returns <code>null</code> on divide-by-zero):</p>
+<pre data-language="typescript">divide(order.total, order.itemCount)</pre>
+<h4 id="computed-columns-in-orderby">Computed Columns in orderBy</h4>
+<p>You can use math functions directly in <code>orderBy</code> to sort by computed values. This is useful for ranking algorithms that combine multiple factors:</p>
+<pre data-language="typescript">import { subtract, multiply, divide } from '@tanstack/db'
+
+// HN-style ranking: balance rating with recency
+// Date.now() is captured when this query is created. Recreate the query if
+// you need the recency score to advance as time passes.
+const rankedRecipes = createLiveQueryCollection((q) =&gt;
+  q
+    .from({ r: recipesCollection })
+    .orderBy(
+      ({ r }) =&gt;
+        subtract(
+          multiply(r.rating, r.timesMade), // weighted rating
+          divide(
+            subtract(Date.now(), r.lastMadeAt), // time since last made
+            3600000 * 24 // convert ms to days
+          )
+        ),
+      'desc'
+    )
+    .limit(20)
+)</pre>
+<blockquote><p><strong>Note:</strong> When using computed expressions in <code>orderBy</code> with <code>limit()</code>, lazy loading optimization is skipped (all matching data is loaded first, then sorted). For large collections where this matters, consider pre-computing the ranking score as a stored field.</p></blockquote>
+<h3 id="utility-functions">Utility Functions</h3>
+<h4 id="coalesce-values"><code>coalesce(...values)</code></h4>
+<p>Return the first non-null/undefined value:</p>
+<pre data-language="typescript">coalesce(user.displayName, user.name, 'Unknown')</pre>
+<p>This is useful for display fallbacks when the stored value is <code>null</code> or <code>undefined</code>:</p>
+<pre data-language="typescript">.select(({ document }) =&gt; ({
+  ...document,
+  displayTitle: coalesce(document.title, 'Untitled document'),
+}))</pre>
+<p>If you also need to treat another value, such as an empty string, as missing, use <code>caseWhen</code> to express that condition explicitly.</p>
+<h4 id="casewhen-condition-value"><code>caseWhen(condition, value, ...)</code></h4>
+<p>Return the value for the first matching condition, similar to SQL <code>CASE WHEN</code>. Arguments are provided as condition/value pairs followed by an optional default value:</p>
+<pre data-language="typescript">caseWhen(gt(user.age, 65), 'senior', gt(user.age, 18), 'adult', 'minor')</pre>
+<p>If no condition matches and no default value is provided, scalar expressions return <code>null</code>.</p>
+<p>Use <code>caseWhen</code> when a computed field needs conditional logic that cannot be represented with <code>coalesce</code> alone. For example, to display a fallback for both <code>null</code>/<code>undefined</code> and empty-string titles:</p>
+<pre data-language="typescript">.select(({ document }) =&gt; ({
+  ...document,
+  displayTitle: caseWhen(
+    eq(coalesce(document.title, ''), ''),
+    'Untitled document',
+    document.title,
+  ),
+}))</pre>
+<p><code>caseWhen</code> can also be used in expression contexts such as <code>select</code>, <code>where</code>, <code>orderBy</code>, <code>groupBy</code>, <code>having</code>, and equality join operands.</p>
+<h3 id="aggregate-functions-2">Aggregate Functions</h3>
+<h4 id="count-value"><code>count(value)</code></h4>
+<p>Count non-null values:</p>
+<pre data-language="typescript">count(user.id)        // Count all users
+count(user.postId)    // Count users with posts</pre>
+<h4 id="sum-value"><code>sum(value)</code></h4>
+<p>Sum numeric values:</p>
+<pre data-language="typescript">sum(order.amount)
+sum(user.salary)</pre>
+<h4 id="avg-value"><code>avg(value)</code></h4>
+<p>Calculate average:</p>
+<pre data-language="typescript">avg(user.salary)
+avg(order.amount)</pre>
+<h4 id="min-value-max-value">
+<code>min(value)</code>, <code>max(value)</code>
+</h4>
+<p>Find minimum and maximum values:</p>
+<pre data-language="typescript">min(user.salary)
+max(order.amount)</pre>
+<h3 id="function-composition">Function Composition</h3>
+<p>Functions can be composed and chained:</p>
+<pre data-language="typescript">// Complex condition
+and(
+  eq(user.active, true),
+  or(
+    gt(user.age, 25),
+    eq(user.role, 'admin')
+  ),
+  not(inArray(user.id, bannedUserIds))
+)
+
+// Complex transformation
+concat(
+  upper(user.firstName),
+  ' ',
+  upper(user.lastName),
+  ' (',
+  user.id,
+  ')'
+)
+
+// Complex aggregation
+avg(add(user.salary, coalesce(user.bonus, 0)))</pre>
+<h2 id="functional-variants">Functional Variants</h2>
+<p>The functional variant API provides an alternative to the standard API, offering more flexibility for complex transformations. With functional variants, the callback functions contain actual code that gets executed to perform the operation, giving you the full power of JavaScript at your disposal.</p>
+<div class="_note">
+<strong>Warning</strong><p>The functional variant API cannot be optimized by the query optimizer or use collection indexes. It is intended for use in rare cases where the standard API is not sufficient.</p>
+</div>
+<h3 id="functional-select">Functional Select</h3>
+<div class="_note">
+<strong>Warning</strong><p><code>fn.select()</code> cannot consume Collection-valued includes, even when the callback ignores or passes through that field. This also applies to nested Collection-valued includes. Use <code>toArray()</code> or <code>materialize()</code> in the upstream <code>.select()</code> to provide inline child values. Keep these helpers outside the functional callback.</p>
+</div>
+<p>Inline child updates rerun the functional projection. Arrays support JavaScript calculations, but do not expose Collection methods such as <code>get()</code>, <code>createIndex()</code>, or <code>subscribeChanges()</code>. To keep live child Collections, use standard <code>.select()</code>, or perform parent-only <code>.fn.select()</code> work before adding the child include.</p>
+<div class="_note">
+<strong>Warning</strong><p><code>fn.select()</code> cannot be used with <code>groupBy()</code>. The <code>groupBy</code> operator needs to statically analyze the <code>select</code> clause to discover which aggregate functions to compute, which is not possible with an opaque JavaScript function. Use the standard <code>.select()</code> API for grouped queries.</p>
+</div>
+<p>Use <code>fn.select()</code> for complex transformations with JavaScript logic:</p>
+<pre data-language="typescript">const userProfiles = createLiveQueryCollection((q) =&gt;
+  q
+    .from({ user: usersCollection })
+    .fn.select((row) =&gt; ({
+      id: row.user.id,
+      displayName: `${row.user.firstName} ${row.user.lastName}`,
+      salaryTier: row.user.salary &gt; 100000 ? 'senior' : 'junior',
+      emailDomain: row.user.email.split('@')[1],
+      isHighEarner: row.user.salary &gt; 75000,
+    }))
+)</pre>
+<h3 id="functional-where">Functional Where</h3>
+<p>Use <code>fn.where()</code> for complex filtering logic:</p>
+<pre data-language="typescript">const specialUsers = createLiveQueryCollection((q) =&gt;
+  q
+    .from({ user: usersCollection })
+    .fn.where((row) =&gt; {
+      const user = row.user
+      return user.active &amp;&amp; 
+             (user.age &gt; 25 || user.role === 'admin') &amp;&amp;
+             user.email.includes('@company.com')
+    })
+)</pre>
+<h3 id="functional-having">Functional Having</h3>
+<p>Use <code>fn.having()</code> for complex aggregation filtering:</p>
+<pre data-language="typescript">const highValueCustomers = createLiveQueryCollection((q) =&gt;
+  q
+    .from({ order: ordersCollection })
+    .groupBy(({ order }) =&gt; order.customerId)
+    .select(({ order }) =&gt; ({
+      customerId: order.customerId,
+      totalSpent: sum(order.amount),
+      orderCount: count(order.id),
+    }))
+    .fn.having(({ $selected }) =&gt; {
+      return $selected.totalSpent &gt; 1000 &amp;&amp; $selected.orderCount &gt;= 3
+    })
+)</pre>
+<h3 id="complex-transformations">Complex Transformations</h3>
+<p>Functional variants excel at complex data transformations:</p>
+<pre data-language="typescript">const userProfiles = createLiveQueryCollection((q) =&gt;
+  q
+    .from({ user: usersCollection })
+    .fn.select((row) =&gt; {
+      const user = row.user
+      const fullName = `${user.firstName} ${user.lastName}`.trim()
+      const emailDomain = user.email.split('@')[1]
+      const ageGroup = user.age &lt; 25 ? 'young' : user.age &lt; 50 ? 'adult' : 'senior'
+      
+      return {
+        userId: user.id,
+        displayName: fullName || user.name,
+        contactInfo: {
+          email: user.email,
+          domain: emailDomain,
+          isCompanyEmail: emailDomain === 'company.com'
+        },
+        demographics: {
+          age: user.age,
+          ageGroup: ageGroup,
+          isAdult: user.age &gt;= 18
+        },
+        status: user.active ? 'active' : 'inactive',
+        profileStrength: fullName &amp;&amp; user.email &amp;&amp; user.age ? 'complete' : 'incomplete'
+      }
+    })
+)</pre>
+<h3 id="type-inference">Type Inference</h3>
+<p>Functional variants maintain full TypeScript support:</p>
+<pre data-language="typescript">const processedUsers = createLiveQueryCollection((q) =&gt;
+  q
+    .from({ user: usersCollection })
+    .fn.select((row): ProcessedUser =&gt; ({
+      id: row.user.id,
+      name: row.user.name.toUpperCase(),
+      age: row.user.age,
+      ageGroup: row.user.age &lt; 25 ? 'young' : row.user.age &lt; 50 ? 'adult' : 'senior',
+    }))
+)</pre>
+<h3 id="when-to-use-functional-variants">When to Use Functional Variants</h3>
+<p>Use functional variants when you need:</p>
+<ul>
+<li>Complex JavaScript logic that can't be expressed with built-in functions</li>
+<li>Integration with external libraries or utilities</li>
+<li>Full JavaScript power for custom operations</li>
+</ul>
+<p>The callbacks in functional variants are actual JavaScript functions that get executed, unlike the standard API which uses declarative expressions. This gives you complete control over the logic but comes with the trade-off of reduced optimization opportunities.</p>
+<p>However, prefer the standard API when possible, as it provides better performance and optimization opportunities.</p><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; 2021-present Tanner Linsley<br>Licensed under the MIT License.<br>
+    <a href="https://tanstack.com/db/latest/docs/guides/live-queries" class="_attribution-link">https://tanstack.com/db/latest/docs/guides/live-queries</a>
+  </p>
+</div>

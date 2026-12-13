@@ -1,0 +1,250 @@
+<h1 id="how-to-upload-files">How to Upload Files</h1>     <div class="note"> <p>Note</p>
+<p>Instead of handling file uploading yourself, you may consider using the <a href="https://github.com/dustin10/VichUploaderBundle" rel="external noopener noreferrer" target="_blank">VichUploaderBundle</a> community bundle. This bundle provides all the common operations (such as file renaming, saving and deleting) and it's tightly integrated with Doctrine ORM, MongoDB ODM, PHPCR ODM and Propel.</p> </div> <p>This article uploads files with Symfony forms. If you don't need a form (e.g. in an API endpoint), use the <a href="../controller.html#controller_map-uploaded-file">MapUploadedFile</a> attribute to get and validate the uploaded files in your controller.</p> <p>Imagine that you have a <code>Product</code> entity in your application and you want to add a PDF brochure for each product. To do so, add a new property called <code>brochureFilename</code> in the <code>Product</code> entity:</p> <pre data-language="php">// src/Entity/Product.php
+namespace App\Entity;
+
+use Doctrine\ORM\Mapping as ORM;
+
+class Product
+{
+    // ...
+
+    #[ORM\Column(type: 'string')]
+    private string $brochureFilename;
+
+    public function getBrochureFilename(): string
+    {
+        return $this-&gt;brochureFilename;
+    }
+
+    public function setBrochureFilename(string $brochureFilename): self
+    {
+        $this-&gt;brochureFilename = $brochureFilename;
+
+        return $this;
+    }
+}</pre> <p>Note that the type of the <code>brochureFilename</code> column is <code>string</code> instead of <code>binary</code> or <code>blob</code> because it only stores the PDF file name instead of the file contents.</p> <p>The next step is to add a new field to the form that manages the <code>Product</code> entity. This must be a <a href="../reference/forms/types/file.html">FileType</a> field so the browsers can display the file upload widget. The trick to make it work is to add the form field as <a href="../forms.html#form-unmapped-fields">unmapped</a>, so Symfony doesn't try to get/set its value from the related entity:</p> <pre data-language="php">// src/Form/ProductType.php
+namespace App\Form;
+
+use App\Entity\Product;
+use Symfony\Component\Form\AbstractType;
+use Symfony\Component\Form\Extension\Core\Type\FileType;
+use Symfony\Component\Form\FormBuilderInterface;
+use Symfony\Component\OptionsResolver\OptionsResolver;
+use Symfony\Component\Validator\Constraints as Assert;
+
+class ProductType extends AbstractType
+{
+    public function buildForm(FormBuilderInterface $builder, array $options): void
+    {
+        $builder
+            // ...
+            -&gt;add('brochure', FileType::class, [
+                'label' =&gt; 'Brochure (PDF file)',
+
+                // unmapped means that this field is not associated with any entity property
+                'mapped' =&gt; false,
+
+                // make it optional so you don't have to re-upload the PDF file
+                // every time you edit the Product details
+                'required' =&gt; false,
+
+                // unmapped fields can't define their validation using attributes
+                // in the associated entity, so you can use the PHP constraint classes
+                'constraints' =&gt; [
+                    new Assert\File(
+                        maxSize: '1024k',
+                        extensions: ['pdf'],
+                        extensionsMessage: 'Please upload a valid PDF document',
+                    )
+                ],
+            ])
+            // ...
+        ;
+    }
+
+    public function configureOptions(OptionsResolver $resolver): void
+    {
+        $resolver-&gt;setDefaults([
+            'data_class' =&gt; Product::class,
+        ]);
+    }
+}</pre> <p>Now, update the template that renders the form to display the new <code>brochure</code> field (the exact template code to add depends on the method used by your application to <a href="../form/form_customization.html">customize form rendering</a>):</p> <pre data-language="html">{# templates/product/new.html.twig #}
+&lt;h1&gt;Adding a new product&lt;/h1&gt;
+
+{{ form_start(form) }}
+    {# ... #}
+
+    {{ form_row(form.brochure) }}
+{{ form_end(form) }}</pre> <p>Finally, you need to update the code of the controller that handles the form:</p> <pre data-language="php">// src/Controller/ProductController.php
+namespace App\Controller;
+
+use App\Entity\Product;
+use App\Form\ProductType;
+use Symfony\Bundle\FrameworkBundle\Controller\AbstractController;
+use Symfony\Component\DependencyInjection\Attribute\Autowire;
+use Symfony\Component\HttpFoundation\File\Exception\FileException;
+use Symfony\Component\HttpFoundation\File\UploadedFile;
+use Symfony\Component\HttpFoundation\Request;
+use Symfony\Component\HttpFoundation\Response;
+use Symfony\Component\Routing\Attribute\Route;
+use Symfony\Component\String\Slugger\SluggerInterface;
+
+class ProductController extends AbstractController
+{
+    #[Route('/product/new', name: 'app_product_new')]
+    public function new(
+        Request $request,
+        SluggerInterface $slugger,
+        #[Autowire('%kernel.project_dir%/public/uploads/brochures')] string $brochuresDirectory
+    ): Response
+    {
+        $product = new Product();
+        $form = $this-&gt;createForm(ProductType::class, $product);
+        $form-&gt;handleRequest($request);
+
+        if ($form-&gt;isSubmitted() &amp;&amp; $form-&gt;isValid()) {
+            /** @var UploadedFile $brochureFile */
+            $brochureFile = $form-&gt;get('brochure')-&gt;getData();
+
+            // this condition is needed because the 'brochure' field is not required
+            // so the PDF file must be processed only when a file is uploaded
+            if ($brochureFile) {
+                $originalFilename = pathinfo($brochureFile-&gt;getClientOriginalName(), PATHINFO_FILENAME);
+                // this is needed to safely include the file name as part of the URL
+                $safeFilename = $slugger-&gt;slug($originalFilename);
+                $newFilename = $safeFilename.'-'.uniqid().'.'.$brochureFile-&gt;guessExtension();
+
+                // Move the file to the directory where brochures are stored
+                try {
+                    $brochureFile-&gt;move($brochuresDirectory, $newFilename);
+                } catch (FileException $e) {
+                    // ... handle exception if something happens during file upload
+                }
+
+                // updates the 'brochureFilename' property to store the PDF file name
+                // instead of its contents
+                $product-&gt;setBrochureFilename($newFilename);
+            }
+
+            // ... persist the $product variable or any other work
+
+            return $this-&gt;redirectToRoute('app_product_list');
+        }
+
+        return $this-&gt;render('product/new.html.twig', [
+            'form' =&gt; $form,
+        ]);
+    }
+}</pre> <p>There are some important things to consider in the code of the above controller:</p> <ol class="arabic"> <li>In Symfony applications, uploaded files are objects of the <a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/HttpFoundation/File/UploadedFile.php" title="Symfony\Component\HttpFoundation\File\UploadedFile" rel="external noopener noreferrer" target="_blank">UploadedFile</a> class. This class provides methods for the most common operations when handling uploaded files;</li> <li>A well-known security best practice is to never trust the input provided by users. This also applies to the files uploaded by your visitors. The <code>UploadedFile</code> class provides methods to get the original file extension (<a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/HttpFoundation/File/UploadedFile.php#:~:text=function%20getClientOriginalExtension" title="Symfony\Component\HttpFoundation\File\UploadedFile::getClientOriginalExtension()" rel="external noopener noreferrer" target="_blank">getClientOriginalExtension()</a>), the original file size (<a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/HttpFoundation/File/UploadedFile.php#:~:text=function%20getSize" title="Symfony\Component\HttpFoundation\File\UploadedFile::getSize()" rel="external noopener noreferrer" target="_blank">getSize()</a>), the original file name (<a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/HttpFoundation/File/UploadedFile.php#:~:text=function%20getClientOriginalName" title="Symfony\Component\HttpFoundation\File\UploadedFile::getClientOriginalName()" rel="external noopener noreferrer" target="_blank">getClientOriginalName()</a>) and the original file path (<a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/HttpFoundation/File/UploadedFile.php#:~:text=function%20getClientOriginalPath" title="Symfony\Component\HttpFoundation\File\UploadedFile::getClientOriginalPath()" rel="external noopener noreferrer" target="_blank">getClientOriginalPath()</a>). However, they are considered <em>not safe</em> because a malicious user could tamper with that information. That's why it's always better to generate a unique name and use the <a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/HttpFoundation/File/UploadedFile.php#:~:text=function%20guessExtension" title="Symfony\Component\HttpFoundation\File\UploadedFile::guessExtension()" rel="external noopener noreferrer" target="_blank">guessExtension()</a> method to let Symfony guess the right extension according to the file <a href="../mime_types.html">MIME type</a>;</li> </ol> <div class="note"> <p>Note</p>
+<p>If a directory was uploaded, <code>getClientOriginalPath()</code> will contain the <strong>webkitRelativePath</strong> as provided by the browser. Otherwise this value will be identical to <code>getClientOriginalName()</code>.</p> </div> <p>You can use the following code to link to the PDF brochure of a product:</p> <pre data-language="html">&lt;a href="{{ asset('uploads/brochures/' ~ product.brochureFilename) }}.html"&gt;View brochure (PDF)&lt;/a&gt;</pre> <div class="note"> <p>Tip</p>
+<p>When creating a form to edit an already persisted item, the file form type still expects a <a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/HttpFoundation/File/File.php" title="Symfony\Component\HttpFoundation\File\File" rel="external noopener noreferrer" target="_blank">File</a> instance. As the persisted entity now contains only the relative file path, you first have to concatenate the upload path (e.g. the <code>$brochuresDirectory</code> argument injected in the previous controller example) with the stored filename and create a new <code>File</code> class:</p> <pre data-language="php">use Symfony\Component\HttpFoundation\File\File;
+// ...
+
+if (!$form-&gt;isSubmitted() &amp;&amp; $product-&gt;getBrochureFilename()) {
+    $form-&gt;setData(['brochure' =&gt; new File($brochuresDirectory.DIRECTORY_SEPARATOR.$product-&gt;getBrochureFilename())]);
+}
+
+if ($form-&gt;isSubmitted() &amp;&amp; $form-&gt;isValid()) {
+    // ...
+}</pre> </div>  <h2 id="uploading-multiple-files">Uploading Multiple Files</h2> <p>If you want to allow multiple files to be uploaded at once, set the <code>multiple</code> option of <code>FileType</code> to <code>true</code>. The form field's data is then an array of <a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/HttpFoundation/File/UploadedFile.php" title="Symfony\Component\HttpFoundation\File\UploadedFile" rel="external noopener noreferrer" target="_blank">UploadedFile</a> instances instead of a single one, so you must wrap the <code>File</code> constraint inside the <a href="../reference/constraints/all.html">All</a> constraint to validate each uploaded file:</p> <pre data-language="php">// src/Form/ProductType.php
+// ...
+
+use Symfony\Component\Validator\Constraints as Assert;
+
+$builder
+    -&gt;add('brochures', FileType::class, [
+        'label' =&gt; 'Brochures (PDF files)',
+        'mapped' =&gt; false,
+        'required' =&gt; false,
+        'multiple' =&gt; true,
+        'constraints' =&gt; [
+            new Assert\All([
+                new Assert\File(
+                    maxSize: '1024k',
+                    extensions: ['pdf'],
+                    extensionsMessage: 'Please upload a valid PDF document',
+                ),
+            ]),
+        ],
+    ])
+;</pre> <div class="note"> <p>Note</p>
+<p>The <code>multiple</code> option automatically adds the <code>multiple</code> HTML attribute to the <code>&lt;input type="file"&gt;</code> element, so no template changes are required.</p> </div> <p>In the controller, the field returns an array of uploaded files, so iterate over them and process each file individually:</p> <pre data-language="php">if ($form-&gt;isSubmitted() &amp;&amp; $form-&gt;isValid()) {
+    /** @var UploadedFile[] $brochureFiles */
+    $brochureFiles = $form-&gt;get('brochures')-&gt;getData();
+
+    $filenames = [];
+    foreach ($brochureFiles as $brochureFile) {
+        // $fileUploader is a custom service explained in the next section
+        $filenames[] = $fileUploader-&gt;upload($brochureFile);
+    }
+
+    // store the list of filenames as you prefer (e.g. a JSON column on the
+    // Product entity, a related ``ProductBrochure`` entity, etc.)
+    // ...
+ }</pre>   <h2 id="creating-an-uploader-service">Creating an Uploader Service</h2> <p>To avoid putting too much logic in controllers and making them big, you can extract the upload logic to a separate service:</p> <pre data-language="php">// src/Service/FileUploader.php
+namespace App\Service;
+
+use Symfony\Component\DependencyInjection\Attribute\Autowire;
+use Symfony\Component\HttpFoundation\File\Exception\FileException;
+use Symfony\Component\HttpFoundation\File\UploadedFile;
+use Symfony\Component\String\Slugger\SluggerInterface;
+
+class FileUploader
+{
+    public function __construct(
+        #[Autowire('%kernel.project_dir%/public/uploads/brochures')]
+        private string $targetDirectory,
+        private SluggerInterface $slugger,
+    ) {
+    }
+
+    public function upload(UploadedFile $file): string
+    {
+        $originalFilename = pathinfo($file-&gt;getClientOriginalName(), PATHINFO_FILENAME);
+        $safeFilename = $this-&gt;slugger-&gt;slug($originalFilename);
+        $fileName = $safeFilename.'-'.uniqid().'.'.$file-&gt;guessExtension();
+
+        try {
+            $file-&gt;move($this-&gt;getTargetDirectory(), $fileName);
+        } catch (FileException $e) {
+            // ... handle exception if something happens during file upload
+        }
+
+        return $fileName;
+    }
+
+    public function getTargetDirectory(): string
+    {
+        return $this-&gt;targetDirectory;
+    }
+}</pre> <div class="note"> <p>Tip</p>
+<p>In addition to the generic <a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/HttpFoundation/File/Exception/FileException.php" title="Symfony\Component\HttpFoundation\File\Exception\FileException" rel="external noopener noreferrer" target="_blank">FileException</a> class there are other exception classes to handle failed file uploads: <a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/HttpFoundation/File/Exception/CannotWriteFileException.php" title="Symfony\Component\HttpFoundation\File\Exception\CannotWriteFileException" rel="external noopener noreferrer" target="_blank">CannotWriteFileException</a>, <a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/HttpFoundation/File/Exception/ExtensionFileException.php" title="Symfony\Component\HttpFoundation\File\Exception\ExtensionFileException" rel="external noopener noreferrer" target="_blank">ExtensionFileException</a>, <a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/HttpFoundation/File/Exception/FormSizeFileException.php" title="Symfony\Component\HttpFoundation\File\Exception\FormSizeFileException" rel="external noopener noreferrer" target="_blank">FormSizeFileException</a>, <a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/HttpFoundation/File/Exception/IniSizeFileException.php" title="Symfony\Component\HttpFoundation\File\Exception\IniSizeFileException" rel="external noopener noreferrer" target="_blank">IniSizeFileException</a>, <a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/HttpFoundation/File/Exception/NoFileException.php" title="Symfony\Component\HttpFoundation\File\Exception\NoFileException" rel="external noopener noreferrer" target="_blank">NoFileException</a>, <a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/HttpFoundation/File/Exception/NoTmpDirFileException.php" title="Symfony\Component\HttpFoundation\File\Exception\NoTmpDirFileException" rel="external noopener noreferrer" target="_blank">NoTmpDirFileException</a>, and <a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/HttpFoundation/File/Exception/PartialFileException.php" title="Symfony\Component\HttpFoundation\File\Exception\PartialFileException" rel="external noopener noreferrer" target="_blank">PartialFileException</a>.</p> </div> <p>Thanks to the <code>#[Autowire]</code> attribute, the service is ready to be used in the controller without defining any configuration for it:</p> <pre data-language="php">// src/Controller/ProductController.php
+namespace App\Controller;
+
+use App\Service\FileUploader;
+use Symfony\Component\HttpFoundation\Request;
+use Symfony\Component\HttpFoundation\Response;
+
+// ...
+public function new(Request $request, FileUploader $fileUploader): Response
+{
+    // ...
+
+    if ($form-&gt;isSubmitted() &amp;&amp; $form-&gt;isValid()) {
+        /** @var UploadedFile $brochureFile */
+        $brochureFile = $form-&gt;get('brochure')-&gt;getData();
+        if ($brochureFile) {
+            $brochureFileName = $fileUploader-&gt;upload($brochureFile);
+            $product-&gt;setBrochureFilename($brochureFileName);
+        }
+
+        // ...
+    }
+
+    // ...
+}</pre>   <h2 id="using-a-doctrine-listener">Using a Doctrine Listener</h2> <p>The previous versions of this article explained how to handle file uploads using <a href="../doctrine/events.html#doctrine-lifecycle-listener">Doctrine listeners</a>. However, this is no longer recommended, because Doctrine events shouldn't be used for your domain logic.</p> <p>Moreover, Doctrine listeners are often dependent on internal Doctrine behavior which may change in future versions. Also, they can introduce performance issues unintentionally (because your listener persists entities which cause other entities to be changed and persisted).</p> <p>As an alternative, you can use <a href="../event_dispatcher.html">Symfony events, listeners and subscribers</a>.</p>     <div> This work, including the code samples, is licensed under a <a rel="license" href="https://creativecommons.org/licenses/by-sa/3.0/">Creative Commons BY-SA 3.0</a> license. </div><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; 2004&ndash;2026 Fabien Potencier<br>Licensed under the Creative Commons Attribution-ShareAlike 3.0 Unported License.<br>
+    <a href="https://symfony.com/doc/current/controller/upload_file.html" class="_attribution-link">https://symfony.com/doc/current/controller/upload_file.html</a>
+  </p>
+</div>

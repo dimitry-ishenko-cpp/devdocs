@@ -1,0 +1,147 @@
+<h1>Renaming Databases</h1>
+
+
+
+<p>There is no <code>RENAME DATABASE</code> statement. To rename a database, use one of the following procedures.</p>
+
+<h2>Using RENAME TABLE</h2>
+
+<p>Use this procedure only if your tables have neither triggers nor views or events.</p>
+
+<p>To move your tables from a database named db1 to one named db2, run these statements:</p>
+
+<pre data-language="sql">CREATE DATABASE db2;
+# Do this for every table in database db1
+RENAME TABLE db1.t TO db2.t;
+# When no table is left in database db1, optionally drop it
+DROP DATABASE db1;
+</pre>
+
+<p>Privileges are neither dropped for <code>db1</code>, nor are they "copied" to <code>db2</code>. Use <a href="../administrative-sql-statements/show/show-privileges.html">SHOW PRIVILEGES</a> to see which privileges are related to <code>db1</code>, then <a href="../account-management-sql-statements/grant.html">apply those privileges</a> to <code>db2</code>.</p>
+
+<h2>Renaming Databases Manually</h2>
+
+<p>To overcome the limitations of the previous procedure, you can do the following.</p>
+
+<p>In the following steps, the source database is named <code>PROD</code> , and the destination database <code>TEST</code>.</p>
+
+<ul>
+<li>
+<strong>Full Backup and Restore</strong>: If restoring to a different server, use <a href="https://mariadb.com/docs/server/server-usage/backup-and-restore/mariadb-backup">mariadb-backup</a> to create a full backup, then restore it to the intended server. (This step is optional. It is not necessary if your renamed database is to reside on the same computer.)</li>
+</ul>
+
+<p><strong>Dump Logical Objects.</strong></p>
+
+<p><code>RENAME TABLE</code> does not work for triggers, events, and routines. You need to dump these logical objects separately.</p>
+
+<pre data-language="bash">mariadb-dump PROD --no-data --no-create-info --routines --triggers --events \
+&gt; PROD_routines_triggers_events.sql
+</pre>
+
+<p>Do not omit <code>--no-create-info</code>. Without it, the dump contains <code>DROP TABLE IF EXISTS</code> and <code>CREATE TABLE</code> for every table. Restoring that file after the rename drops the moved tables and recreates them empty. <code>--no-data</code> does not prevent this.</p>
+
+<p><code>mariadb-dump</code> writes routine, trigger, and event bodies exactly as stored. A body that names <code>PROD.x</code> explicitly still points at <code>PROD</code> after the restore and fails at runtime. Search the dump for <code>PROD.</code> and edit it before restoring.</p>
+
+<p><strong>Dump Views.</strong></p>
+
+<p><code>--no-create-info</code> leaves views out of the previous dump, and <code>RENAME TABLE</code> cannot move a view into another database. Dump the views separately, before the rename. This step requires bash, because it reads the view names into an array.</p>
+
+<pre data-language="bash">mapfile -t views &lt; &lt;(mysql -ss -e"SELECT TABLE_NAME FROM INFORMATION_SCHEMA.VIEWS \
+WHERE TABLE_SCHEMA = 'PROD'")
+if [ ${#views[@]} -gt 0 ]; then
+  mariadb-dump PROD "${views[@]}" --no-data --skip-triggers &gt; PROD_views.sql
+fi
+</pre>
+
+<p>If <code>PROD</code> has no views, <code>PROD_views.sql</code> is not created. In that case, skip the views restore in the later restore step.</p>
+
+<p>A view that also references another database keeps the <code>PROD</code>. qualifier in the dump, so the restore fails with <code>Table 'PROD.t1' doesn't exist</code>. Before restoring, replace the qualifier:</p>
+
+<pre data-language="bash">sed -i 's/`PROD`\./`TEST`./g' PROD_views.sql
+</pre>
+
+<p><strong>Generate RENAME TABLE Commands.</strong></p>
+
+<p>Run the following query to generate a script with the necessary <code>RENAME TABLE</code> statements. This is much faster than a full logical dump. Views are excluded, because they cannot be renamed into another database.</p>
+
+<pre data-language="bash">mysql -ss -e"SELECT CONCAT('RENAME TABLE PROD.\`', TABLE_NAME, '\` TO TEST.\`', \
+TABLE_NAME, '\`;') FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = 'PROD' \
+AND TABLE_TYPE &lt;&gt; 'VIEW'" &gt; PROD_rename_table.sql
+</pre>
+
+<p><strong>List all Existing Objects.</strong></p>
+
+<pre data-language="sql">SELECT TABLE_SCHEMA, TABLE_NAME FROM INFORMATION_SCHEMA.TABLES 
+       WHERE TABLE_SCHEMA = 'PROD';
+SELECT EVENT_SCHEMA, EVENT_NAME FROM INFORMATION_SCHEMA.EVENTS 
+       WHERE EVENT_SCHEMA = 'PROD';
+SELECT ROUTINE_SCHEMA, ROUTINE_NAME FROM INFORMATION_SCHEMA.ROUTINES 
+       WHERE ROUTINE_SCHEMA = 'PROD';
+SELECT TRIGGER_SCHEMA, TRIGGER_NAME FROM INFORMATION_SCHEMA.TRIGGERS 
+ WHERE TRIGGER_SCHEMA = 'PROD';
+</pre>
+
+<p>Also record the number of rows in every base table. Take these counts now, before the rename, because afterwards the tables are no longer in <code>PROD</code>.</p>
+
+<pre data-language="bash">mysql -ss -e"SELECT CONCAT('SELECT ''', TABLE_NAME, ''', COUNT(*) FROM \`', \
+TABLE_NAME, '\`;') FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = 'PROD' \
+AND TABLE_TYPE IN ('BASE TABLE', 'SYSTEM VERSIONED')" &gt; count_rows.sql
+mysql -ss PROD &lt; count_rows.sql &gt; PROD_row_counts.txt
+</pre>
+
+<p><strong>Create the new Database.</strong></p>
+
+<pre data-language="sql">CREATE DATABASE TEST;
+</pre>
+
+<p><strong>Drop Triggers.</strong></p>
+
+<p>A table that has triggers cannot be renamed into another database. The rename fails with "Trigger in wrong schema". The dump from the first step already contains the triggers, so drop them in <code>PROD</code> and restore them afterwards.</p>
+
+<pre data-language="bash">mysql -ss -e"SELECT CONCAT('DROP TRIGGER \`', TRIGGER_NAME, '\`;') \
+FROM INFORMATION_SCHEMA.TRIGGERS WHERE TRIGGER_SCHEMA = 'PROD'" &gt; PROD_drop_triggers.sql
+mysql PROD &lt; PROD_drop_triggers.sql
+</pre>
+
+<p><strong>Run the rename_table Script.</strong></p>
+
+<p>If the script fails partway, the tables before it have already been moved to <code>TEST</code>. Run it only after dropping the triggers.</p>
+
+<pre data-language="bash">mysql TEST &lt; PROD_rename_table.sql
+</pre>
+
+<p><strong>Restore Logical Objects.</strong></p>
+
+<p>After the rename script completes, restore the triggers, routines, and events into the new database. Restore the views last.</p>
+
+<pre data-language="bash">mysql TEST &lt; PROD_routines_triggers_events.sql
+mysql TEST &lt; PROD_views.sql
+</pre>
+
+<p><strong>Verify all Objects are Restored.</strong></p>
+
+<p>Verify that all objects have been correctly moved to the new <code>TEST</code> database.</p>
+
+<pre data-language="sql">SELECT TABLE_SCHEMA, TABLE_NAME FROM INFORMATION_SCHEMA.TABLES 
+       WHERE TABLE_SCHEMA = 'TEST';
+SELECT EVENT_SCHEMA, EVENT_NAME FROM INFORMATION_SCHEMA.EVENTS 
+       WHERE EVENT_SCHEMA = 'TEST';
+SELECT ROUTINE_SCHEMA, ROUTINE_NAME FROM INFORMATION_SCHEMA.ROUTINES 
+       WHERE ROUTINE_SCHEMA = 'TEST';
+SELECT TRIGGER_SCHEMA, TRIGGER_NAME FROM INFORMATION_SCHEMA.TRIGGERS 
+       WHERE TRIGGER_SCHEMA = 'TEST';
+</pre>
+
+<p>Then compare the row counts with the counts you took before the rename. Any difference means that rows were lost, so do not drop <code>PROD</code>.</p>
+
+<pre data-language="bash">mysql -ss TEST &lt; count_rows.sql &gt; TEST_row_counts.txt
+diff PROD_row_counts.txt TEST_row_counts.txt &amp;&amp; echo "Row counts match"
+</pre>
+
+<p><strong>Cleanup.</strong></p>
+
+<p>Once you have confirmed everything looks good, you can drop the old <code>PROD</code> database. Dropping <code>PROD</code> also removes the views, routines, and events that remain in it.</p>
+
+<p>Privileges are neither dropped for <code>PROD</code>, nor are they "copied" to <code>TEST</code>. Use <a href="../administrative-sql-statements/show/show-privileges.html">SHOW PRIVILEGES</a> to see which privileges are related to <code>PROD</code>, then <a href="../account-management-sql-statements/grant.html">apply those privileges</a> to <code>TEST</code>.</p>
+
+<p><sub><em>This page is licensed: CC BY-SA / Gnu FDL</em></sub></p>

@@ -1,0 +1,835 @@
+<h1 id="how-to-log-in-users-with-openid-connect">How to Log in Users with OpenID Connect</h1>     <p><a href="https://openid.net/developers/how-connect-works/" rel="external noopener noreferrer" target="_blank">OpenID Connect</a> (OIDC) is an identity layer on top of OAuth 2.0. It is what powers the "Log in with ..." buttons that delegate authentication to an identity provider such as Keycloak, Authentik, Auth0, Okta or Microsoft Entra ID.</p> <p>The <code>oidc_login</code> authenticator implements the OIDC <a href="https://openid.net/specs/openid-connect-core-1_0.html#CodeFlowAuth" rel="external noopener noreferrer" target="_blank">Authorization Code Flow</a>, the interactive flow a web application needs:</p> <ol class="arabic"> <li>A user opens a protected page and Symfony redirects them to the identity provider;</li> <li>The user authenticates there, and the provider redirects them back to your application with an authorization code;</li> <li>The authenticator exchanges that code for tokens, validates the ID token, reads the user's claims and starts a session.</li> </ol> <div class="note"> <p>Note</p>
+<p>This authenticator is different from the <code>oidc</code> and <code>oidc_user_info</code> token handlers of the <a href="access_token.html">access token authenticator</a>. Those validate a token that the client already holds, which is useful for APIs; they don't redirect the browser and don't start a session.</p> </div> <div class="note"> <p>8.2</p>
+<p>The <code>oidc_login</code> authenticator was introduced in Symfony 8.2.</p> </div>  <h2 id="installation">Installation</h2> <p>The authenticator talks to the provider with the HttpClient component, and validates the ID token with the <a href="https://github.com/web-token/jwt-library" rel="external noopener noreferrer" target="_blank">web-token/jwt-library</a> package. Install both first:</p> <pre data-language="bash">$ composer require symfony/http-client web-token/jwt-library</pre>   <h2 id="1-configure-the-authenticator">1) Configure the Authenticator</h2> <p>Enable <code>oidc_login</code> in the firewall. Every client needs three options: the issuer URL of your provider, the client identifier that the provider issued to your application, and how your application authenticates at the token endpoint of the provider:</p>   <p><strong>YAML</strong></p> <pre data-language="yaml"># config/packages/security.yaml
+security:
+    providers:
+        oidc_provider_name:
+            oidc: ~
+
+    firewalls:
+        main:
+            provider: oidc_provider_name
+            oidc_login:
+                provider_uri: '%env(OIDC_PROVIDER_URI)%'
+                client_id: '%env(OIDC_CLIENT_ID)%'
+                client_authentication:
+                    client_secret_basic: '%env(OIDC_CLIENT_SECRET)%'
+                scope: ['openid', 'profile', 'email']</pre>  <p><strong>PHP</strong></p> <pre data-language="php">// config/packages/security.php
+namespace Symfony\Component\DependencyInjection\Loader\Configurator;
+
+return App::config([
+    'security' =&gt; [
+        'providers' =&gt; [
+            'oidc_provider_name' =&gt; [
+                'oidc' =&gt; null,
+            ],
+        ],
+
+        'firewalls' =&gt; [
+            'main' =&gt; [
+                'provider' =&gt; 'oidc_provider_name',
+                'oidc_login' =&gt; [
+                    'provider_uri' =&gt; '%env(OIDC_PROVIDER_URI)%',
+                    'client_id' =&gt; '%env(OIDC_CLIENT_ID)%',
+                    'client_authentication' =&gt; [
+                        'client_secret_basic' =&gt; '%env(OIDC_CLIENT_SECRET)%',
+                    ],
+                    'scope' =&gt; ['openid', 'profile', 'email'],
+                ],
+            ],
+        ],
+    ],
+]);</pre>   <p><code>provider_uri</code> is the issuer URL (e.g. <code>https://accounts.example.com</code>). The authenticator fetches <code>.well-known/openid-configuration</code> from it to discover the authorization, token and UserInfo endpoints, so you don't have to configure them. The discovery document is cached for one hour by default (change it with the <code>discovery_cache_ttl</code> option). To fetch the document from another URL, configure <a href="oidc_login.html#oidc-login-discovery-uri">discovery_uri</a>.</p> <p><code>client_id</code> identifies your application to the provider. The authenticator sends it in the authorization request and checks the <code>aud</code> claim of the ID token against it.</p> <p><code>client_authentication</code> defines how your application authenticates at the token endpoint when it exchanges the authorization code for tokens. <code>client_secret_basic</code> sends the client secret issued by the provider; the other methods are explained in <a href="oidc_login.html#oidc-login-token-endpoint">How to Log in Users with OpenID Connect</a>.</p> <p>The provider redirects users back to <code>check_path</code>, which is <code>/oidc/callback</code> by default. Register the full URL of this path as a redirect URI in the provider (e.g. <code>https://example.com/oidc/callback</code>).</p>   <h2 id="2-import-the-oidc-routes">2) Import the OIDC Routes</h2> <p>The callback path needs a route; otherwise, the router returns a 404 error before the firewall can handle the redirect of the provider. Symfony defines this route, and the route that starts the flow (explained in the next section), in the security route loader, which also defines the <a href="../security.html#security-logging-out">logout routes</a>. If your project uses <a href="../setup.html#symfony-flex">Symfony Flex</a>, the SecurityBundle recipe already imports it. Otherwise, import it yourself:</p>   <p><strong>YAML</strong></p> <pre data-language="yaml"># config/routes/security.yaml
+_security:
+    resource: security.route_loader
+    type: service</pre>  <p><strong>PHP</strong></p> <pre data-language="php">// config/routes/security.php
+namespace Symfony\Component\Routing\Loader\Configurator;
+
+return Routes::config([
+    '_security' =&gt; [
+        'resource' =&gt; 'security.route_loader',
+        'type' =&gt; 'service',
+    ],
+]);</pre>   <p>The loader names the routes after the firewall: <code>_oidc_login_callback_&lt;firewallname&gt;</code> and <code>_oidc_login_start_&lt;firewallname&gt;</code> (e.g. <code>_oidc_login_callback_main</code>). Use these names to generate their URLs.</p> <p>If <code>check_path</code> or <code>start_path</code> is a route name instead of a path, the loader doesn't define a route for it, so you must define it yourself. Two firewalls can share the same callback path, but not the same start path, because the start route is tied to the firewall whose flow it starts.</p>   <h2 id="3-start-the-flow">3) Start the Flow</h2> <p>When <code>oidc_login</code> is the only authenticator of the firewall that can start the authentication, it also becomes the <a href="access_denied_handler.html#security-entry-point">entry point</a> of the firewall: when an anonymous user requests a protected page, Symfony redirects them to the authorization endpoint of the provider. You don't need anything else to log in users.</p> <p>If the firewall uses other authenticators that can start the authentication (e.g. <code>form_login</code>), set the <code>entry_point</code> option of the firewall to the one you want to use; otherwise, Symfony throws an exception when compiling the container.</p> <p>To display a "Log in with ..." button (e.g. in a login page that lists several ways to log in), link to the <code>_oidc_login_start_&lt;firewallname&gt;</code> route imported in the previous section. This route redirects to the provider. Its path is <code>/oidc/start</code> by default, and you can change it with the <code>start_path</code> option:</p> <pre data-language="html">&lt;a href="{{ path('_oidc_login_start_main') }}.html"&gt;Log in with Example&lt;/a&gt;</pre> <p>Don't link to <code>check_path</code>, because it only handles the redirect coming back from the provider and rejects any request that doesn't include an authorization code.</p> <div class="note"> <p>Note</p>
+<p>The authenticator stores the <code>state</code>, the <code>nonce</code> and the PKCE verifier of the flow in the session, so it doesn't work in stateless firewalls or when the session is disabled.</p> </div>  <h3 id="when-the-login-fails">When the Login Fails</h3> <p>When the authenticator rejects the callback (e.g. because the <code>state</code> expired or doesn't match, the provider returned an <code>error</code> instead of a code, or the ID token isn't valid), Symfony redirects the user to <code>failure_path</code>. If this option is not set, it uses <code>login_path</code>, which is <code>/login</code> by default. Applications that only log in users with OIDC usually don't have that page, so set one of these options to a page of your application to avoid a 404 error on failed logins:</p>   <p><strong>YAML</strong></p> <pre data-language="yaml"># config/packages/security.yaml
+security:
+    firewalls:
+        main:
+            oidc_login:
+                # ...
+                failure_path: app_login_failed</pre>  <p><strong>PHP</strong></p> <pre data-language="php">// config/packages/security.php
+namespace Symfony\Component\DependencyInjection\Loader\Configurator;
+
+return App::config([
+    'security' =&gt; [
+        'firewalls' =&gt; [
+            'main' =&gt; [
+                'oidc_login' =&gt; [
+                    // ...
+                    'failure_path' =&gt; 'app_login_failed',
+                ],
+            ],
+        ],
+    ],
+]);</pre>   <p>Symfony stores the authentication exception in the session, so the controller of that page can get it with the <code>getLastAuthenticationError()</code> method of <a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/Security/Http/Authentication/AuthenticationUtils.php" title="Symfony\Component\Security\Http\Authentication\AuthenticationUtils" rel="external noopener noreferrer" target="_blank">AuthenticationUtils</a>, as <a href="../security.html#security-form-login">login form controllers</a> do.</p>    <h2 id="4-load-the-user">4) Load the User</h2> <p>After validating the ID token, the authenticator fetches the user claims from the UserInfo endpoint of the provider. Then, the user provider of the firewall loads the user using the <code>sub</code> claim as the identifier, and receives all the claims as attributes. You can change both the source of the claims and the identifier claim, as explained later in this section.</p> <p>The built-in <code>oidc</code> user provider shown above creates an <a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/Security/Core/User/OidcUser.php" title="Symfony\Component\Security\Core\User\OidcUser" rel="external noopener noreferrer" target="_blank">OidcUser</a> object from those claims. It's a convenient way to get started, but it has two limitations:</p> <ul> <li>Claims can't grant roles or define the identity of the user: all users get <code>ROLE_USER</code>, and the <code>roles</code> and <code>user_identifier</code> claims sent by the identity provider are ignored;</li> <li>It can't load users by their identifier alone, so it doesn't work with <a href="impersonating_user.html">user impersonation</a>.</li> </ul> <p>To map claims to your own roles or to load users from your own storage, create a custom user provider. If it implements <a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/Security/Core/User/AttributesBasedUserProviderInterface.php" title="Symfony\Component\Security\Core\User\AttributesBasedUserProviderInterface" rel="external noopener noreferrer" target="_blank">AttributesBasedUserProviderInterface</a>, it receives the claims as the second argument of <code>loadUserByIdentifier()</code>:</p> <pre data-language="php">// src/Security/OidcUserProvider.php
+namespace App\Security;
+
+use App\Entity\User;
+use Doctrine\ORM\EntityManagerInterface;
+use Symfony\Component\Security\Core\User\AttributesBasedUserProviderInterface;
+use Symfony\Component\Security\Core\User\UserInterface;
+
+/**
+ * @implements AttributesBasedUserProviderInterface&lt;User&gt;
+ */
+class OidcUserProvider implements AttributesBasedUserProviderInterface
+{
+    public function __construct(
+        private EntityManagerInterface $entityManager,
+    ) {
+    }
+
+    // $identifier is the "sub" claim by default; $attributes has all claims
+    public function loadUserByIdentifier(
+        string $identifier,
+        array $attributes = [],
+    ): UserInterface {
+        $user = $this-&gt;entityManager-&gt;getRepository(User::class)
+            -&gt;findOneBy(['oidcSubject' =&gt; $identifier]) ?? new User($identifier);
+
+        $isAdmin = \in_array('admins', $attributes['groups'] ?? [], true);
+        $user-&gt;setEmail($attributes['email'] ?? null);
+        $user-&gt;setRoles($isAdmin ? ['ROLE_ADMIN'] : []);
+
+        $this-&gt;entityManager-&gt;persist($user);
+        $this-&gt;entityManager-&gt;flush();
+
+        return $user;
+    }
+
+    // ...
+}</pre> <p>Use the <code>scope</code> option to request the claims you need. The authenticator always requests the <code>openid</code> scope, because OIDC requires it; add scopes like <code>profile</code> or <code>email</code> to get their related claims.</p> <p>The authenticator stores the tokens returned by the provider as attributes of the security token, so you can use them to call the APIs of the provider:</p> <pre data-language="php">$token = $security-&gt;getToken();
+
+// access and refresh tokens are defined by OAuth 2.0, so their attribute
+// names use the 'oauth2_' prefix; the ID token is defined by OIDC
+$accessToken = $token-&gt;getAttribute('oauth2_access_token');
+$idToken = $token-&gt;getAttribute('oidc_id_token');
+$refreshToken = $token-&gt;getAttribute('oauth2_refresh_token');
+$expiresAt = $token-&gt;getAttribute('oauth2_access_token_expires_at');</pre> <p>The last two attributes are <code>null</code> when the provider doesn't return them. Providers only issue a refresh token when you request it (on most providers, with the <code>offline_access</code> scope), and <code>expires_in</code> is optional in the token response. Read <a href="oidc_login.html#oidc-login-renewing-access-token">How to Log in Users with OpenID Connect</a> to learn how to renew the access token using the refresh token.</p>  <h3 id="reading-the-claims-from-the-id-token">Reading the Claims from the ID Token</h3> <p>By default, the claims are fetched from the UserInfo endpoint. However, some providers include all the requested claims in the ID token, and some don't provide a UserInfo endpoint at all. Set <code>user_data_source</code> to <code>id_token</code> to read the claims from the validated ID token instead. In this case, the provider doesn't need to announce a <code>userinfo_endpoint</code>:</p>   <p><strong>YAML</strong></p> <pre data-language="yaml"># config/packages/security.yaml
+security:
+    firewalls:
+        main:
+            oidc_login:
+                # ...
+                user_data_source: id_token</pre>  <p><strong>PHP</strong></p> <pre data-language="php">// config/packages/security.php
+namespace Symfony\Component\DependencyInjection\Loader\Configurator;
+
+return App::config([
+    'security' =&gt; [
+        'firewalls' =&gt; [
+            'main' =&gt; [
+                'oidc_login' =&gt; [
+                    // ...
+                    'user_data_source' =&gt; 'id_token',
+                ],
+            ],
+        ],
+    ],
+]);</pre>   <p>In both cases, the ID token must include a valid <code>sub</code> claim. When the claims come from the UserInfo endpoint, their <code>sub</code> claim must be the same as the one of the ID token (<a href="https://openid.net/specs/openid-connect-core-1_0.html#UserInfoResponse" rel="external noopener noreferrer" target="_blank">OIDC Core 1.0, Section 5.3.2</a>).</p>   <h3 id="identifying-users-by-another-claim">Identifying Users by Another Claim</h3> <p>By default, the user identifier is the <code>sub</code> claim, which is the only claim that OIDC guarantees to be stable and unique for each user. If your application identifies users with another claim (e.g. <code>email</code>), set it in the <code>user_identifier_claim</code> option. This claim is read from the same source as the other claims, and the authentication fails when it's missing, empty or not a string:</p>   <p><strong>YAML</strong></p> <pre data-language="yaml"># config/packages/security.yaml
+security:
+    firewalls:
+        main:
+            oidc_login:
+                # ...
+                user_identifier_claim: email</pre>  <p><strong>PHP</strong></p> <pre data-language="php">// config/packages/security.php
+namespace Symfony\Component\DependencyInjection\Loader\Configurator;
+
+return App::config([
+    'security' =&gt; [
+        'firewalls' =&gt; [
+            'main' =&gt; [
+                'oidc_login' =&gt; [
+                    // ...
+                    'user_identifier_claim' =&gt; 'email',
+                ],
+            ],
+        ],
+    ],
+]);</pre>   <div class="note note-warning"> <p>Warning</p>
+<p>Anyone who can change the value of that claim in the provider can log in as the matching user of your application. Only use claims that the provider guarantees to be unique, verified and stable. For example, don't use an email address that users can change themselves or that the provider doesn't verify.</p> </div> <p>The built-in <code>oidc</code> user provider uses that value as the user identifier, and custom user providers receive it as the first argument of <code>loadUserByIdentifier()</code>.</p>    <h2 id="customizing-the-authorization-request">Customizing the Authorization Request</h2> <p>The authenticator manages the parameters required by the flow: <code>response_type</code>, <code>client_id</code>, <code>redirect_uri</code>, <code>scope</code>, <code>state</code>, <code>nonce</code>, <code>max_age</code> and the PKCE parameters. Symfony throws an exception if you try to set any of them. Add any other parameter supported by your provider in the <code>authorization_params</code> option:</p>   <p><strong>YAML</strong></p> <pre data-language="yaml"># config/packages/security.yaml
+security:
+    firewalls:
+        main:
+            oidc_login:
+                # ...
+                authorization_params:
+                    prompt: 'consent'
+                    ui_locales: 'fr-FR'</pre>  <p><strong>PHP</strong></p> <pre data-language="php">// config/packages/security.php
+namespace Symfony\Component\DependencyInjection\Loader\Configurator;
+
+return App::config([
+    'security' =&gt; [
+        'firewalls' =&gt; [
+            'main' =&gt; [
+                'oidc_login' =&gt; [
+                    // ...
+                    'authorization_params' =&gt; [
+                        'prompt' =&gt; 'consent',
+                        'ui_locales' =&gt; 'fr-FR',
+                    ],
+                ],
+            ],
+        ],
+    ],
+]);</pre>   <p><a href="https://openid.net/specs/openid-connect-core-1_0.html#AuthRequest" rel="external noopener noreferrer" target="_blank">OIDC Core 1.0, Section 3.1.2.1</a> defines the <code>prompt</code>, <code>display</code>, <code>ui_locales</code>, <code>acr_values</code> and <code>login_hint</code> parameters for this request. Providers can also support other custom parameters.</p>  <h3 id="computing-the-parameters-per-request">Computing the Parameters per Request</h3> <p>The <code>authorization_params</code> option defines static values. If some parameter depends on the current request (e.g. a <code>ui_locales</code> value based on the current locale or a <code>login_hint</code> value stored in the session), listen to the <a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/Security/Http/Event/OidcAuthorizationRequestEvent.php" title="Symfony\Component\Security\Http\Event\OidcAuthorizationRequestEvent" rel="external noopener noreferrer" target="_blank">OidcAuthorizationRequestEvent</a>, which is dispatched right before redirecting the user to the provider:</p> <pre data-language="php">// src/Security/OidcAuthorizationRequestListener.php
+namespace App\Security;
+
+use Symfony\Component\EventDispatcher\Attribute\AsEventListener;
+use Symfony\Component\Security\Http\Event\OidcAuthorizationRequestEvent;
+
+#[AsEventListener]
+final class OidcAuthorizationRequestListener
+{
+    public function __invoke(OidcAuthorizationRequestEvent $event): void
+    {
+        $request = $event-&gt;getRequest();
+
+        $event-&gt;setParam('ui_locales', $request-&gt;getLocale());
+
+        if ($email = $request-&gt;getSession()-&gt;get('login_email')) {
+            $event-&gt;setParam('login_hint', $email);
+        } else {
+            $event-&gt;removeParam('login_hint');
+        }
+    }
+}</pre> <p>The event initially contains the parameters configured in <code>authorization_params</code>. The <code>setParam()</code> and <code>removeParam()</code> methods change a single parameter, so several listeners can change their own parameters without overwriting the changes made by others. The <code>setParams()</code> method replaces all parameters. If the same listener is used in several firewalls, call <code>getFirewallName()</code> to know which firewall is starting the flow.</p> <p>As with the <code>authorization_params</code> option, Symfony throws an exception if you try to set any of the parameters managed by the authenticator.</p> <div class="note"> <p>Tip</p>
+<p>Listeners registered with <code>#[AsEventListener]</code> listen to the global event dispatcher, so they are called for all firewalls. To listen to the events of a single firewall, register the listener in the event dispatcher of that firewall, as explained in <a href="../security.html#security-security-events">Security</a>.</p> </div>   <h3 id="receiving-the-response-in-a-post-request">Receiving the Response in a POST Request</h3> <p>By default, the provider redirects the user to <code>check_path</code> with the authorization response (the authorization code, the <code>state</code>, etc.) in the query string, so this response ends up in the browser history and in the access logs of web servers and proxies. Providers that support the <a href="https://openid.net/specs/oauth-v2-form-post-response-mode-1_0.html" rel="external noopener noreferrer" target="_blank">Form Post Response Mode</a> can instead return an HTML page that sends the same response to <code>check_path</code> in a POST request. Enable it with the <code>response_mode</code> parameter:</p>   <p><strong>YAML</strong></p> <pre data-language="yaml"># config/packages/security.yaml
+security:
+    firewalls:
+        main:
+            oidc_login:
+                # ...
+                authorization_params:
+                    response_mode: 'form_post'</pre>  <p><strong>PHP</strong></p> <pre data-language="php">// config/packages/security.php
+namespace Symfony\Component\DependencyInjection\Loader\Configurator;
+
+return App::config([
+    'security' =&gt; [
+        'firewalls' =&gt; [
+            'main' =&gt; [
+                'oidc_login' =&gt; [
+                    // ...
+                    'authorization_params' =&gt; [
+                        'response_mode' =&gt; 'form_post',
+                    ],
+                ],
+            ],
+        ],
+    ],
+]);</pre>   <p>When the callback is a POST request, the authenticator reads the response from the request body and ignores the query string; otherwise, it reads the response from the query string. The callback route defined by the imported route loader accepts any HTTP method, but if <code>check_path</code> is the name of a route of your own, make sure that route accepts POST requests.</p> <div class="note note-warning"> <p>Warning</p>
+<p>When the provider runs on another site, this POST request is cross-site. Browsers don't send the session cookie with it unless the cookie uses <code>SameSite=None</code>, so the authenticator can't find the <code>state</code> of the login attempt and the login fails. In that case, set the <code>framework.session.cookie_samesite</code> option to <code>none</code>. Browsers only accept this value in secure cookies, so your application must use HTTPS. This value also makes browsers send the session cookie in all other cross-site requests, so protect your forms against CSRF attacks.</p> </div>   <h3 id="requiring-a-recent-authentication">Requiring a Recent Authentication</h3> <p>The <code>max_age</code> option defines the maximum time, in seconds, since the user last authenticated in the provider. If more time has passed, the provider must ask the user to authenticate again. This is a separate option (instead of an item of <code>authorization_params</code>) because the authenticator also checks it: the ID token must include an <code>auth_time</code> claim, which is validated against this value, using <code>allowed_time_drift</code> as the only tolerance:</p>   <p><strong>YAML</strong></p> <pre data-language="yaml"># config/packages/security.yaml
+security:
+    firewalls:
+        main:
+            oidc_login:
+                # ...
+                max_age: 300</pre>  <p><strong>PHP</strong></p> <pre data-language="php">// config/packages/security.php
+namespace Symfony\Component\DependencyInjection\Loader\Configurator;
+
+return App::config([
+    'security' =&gt; [
+        'firewalls' =&gt; [
+            'main' =&gt; [
+                'oidc_login' =&gt; [
+                    // ...
+                    'max_age' =&gt; 300,
+                ],
+            ],
+        ],
+    ],
+]);</pre>   <p>The security token also stores the authentication details reported by the provider:</p> <ul> <li>The <code>auth_time</code> claim is used as the moment when the user authenticated (and it's never later than the moment when the security token is created). Without this claim, the moment of the login is used instead;</li> <li>The <code>amr</code> claim is used as the authentication methods used by the provider (e.g. <code>pwd</code>, <code>otp</code>, <code>mfa</code>, etc. as defined in <a href="https://datatracker.ietf.org/doc/html/rfc8176" rel="external noopener noreferrer" target="_blank">RFC 8176</a>). Without this claim, the authentication method is recorded as unspecified.</li> </ul> <p>This way, <code>max_age</code> and the <code>IS_AUTHENTICATED_RECENTLY</code> and <code>IS_AUTHENTICATED_VERY_RECENTLY</code> attributes use the same moment as the last time the user authenticated. The <code>recent_authentication_lifetime</code> and <code>very_recent_authentication_lifetime</code> options of the firewall define for how long those two attributes are granted.</p>   <h3 id="asking-the-provider-to-authenticate-the-user-again">Asking the Provider to Authenticate the User Again</h3> <p>When the voter that denies access asks for a new authentication (e.g. the built-in voter does it for the <code>IS_AUTHENTICATED_RECENTLY</code> and <code>IS_AUTHENTICATED_VERY_RECENTLY</code> attributes), the authenticator starts a new authorization request. If <code>oidc_login</code> is the entry point of the firewall, it's also its re-authentication entry point, so you don't need to configure anything. Otherwise, set the <code>re_authentication_entry_point</code> option of the firewall to the <code>security.authenticator.oidc_login.&lt;firewallname&gt;</code> service.</p> <p>This new request includes two parameters:</p> <ul> <li>
+<code>prompt=login</code>, which asks the provider to prompt the user for their credentials again instead of reusing its existing session (<a href="https://openid.net/specs/openid-connect-core-1_0.html#AuthRequest" rel="external noopener noreferrer" target="_blank">OIDC Core 1.0, Section 3.1.2.1</a>);</li> <li>
+<code>id_token_hint</code> with the previous ID token, so the provider knows which user is re-authenticating instead of displaying an account selector.</li> </ul> <p>Both parameters are applied after <code>authorization_params</code> and after the <code>OidcAuthorizationRequestEvent</code> listeners. This prevents a configured <code>prompt=none</code> value or a listener that removes the parameter from disabling the re-authentication.</p> <div class="note"> <p>Tip</p>
+<p>The specification only recommends providers to follow the <code>prompt</code> parameter (it's a "SHOULD", not a "MUST"). If you need to enforce the re-authentication, also configure the <code>max_age</code> option. Symfony verifies this value, so if the provider ignores it, the <code>auth_time</code> check fails instead of accepting the old authentication.</p> </div>   <h3 id="using-pkce">Using PKCE</h3> <p>The authenticator applies PKCE (<a href="https://datatracker.ietf.org/doc/html/rfc7636" rel="external noopener noreferrer" target="_blank">RFC 7636</a>) to all authorization requests, using the <code>S256</code> challenge method: it sends the hash of a random verifier stored in the session, and it only sends the verifier itself when exchanging the authorization code. This way, nobody else can exchange an intercepted code.</p> <p>All modern providers should support PKCE. Use the <code>pkce</code> option only for providers that reject the <code>code_challenge</code> parameter (set <code>enabled</code> to <code>false</code>) or that only support the <code>plain</code> method:</p>   <p><strong>YAML</strong></p> <pre data-language="yaml"># config/packages/security.yaml
+security:
+    firewalls:
+        main:
+            oidc_login:
+                # ...
+                pkce:
+                    enabled: true
+                    method: 'plain'</pre>  <p><strong>PHP</strong></p> <pre data-language="php">// config/packages/security.php
+namespace Symfony\Component\DependencyInjection\Loader\Configurator;
+
+return App::config([
+    'security' =&gt; [
+        'firewalls' =&gt; [
+            'main' =&gt; [
+                'oidc_login' =&gt; [
+                    // ...
+                    'pkce' =&gt; [
+                        'enabled' =&gt; true,
+                        'method' =&gt; 'plain',
+                    ],
+                ],
+            ],
+        ],
+    ],
+]);</pre>   <p>Public clients can't disable PKCE, because nothing else would tie the authorization code to them.</p>     <h2 id="authenticating-at-the-token-endpoint">Authenticating at the Token Endpoint</h2> <p>When exchanging the authorization code for tokens, your application authenticates at the token endpoint using the method configured in <code>client_authentication</code>. This option must define exactly one of the following keys:</p> <dl> <dt><code>client_secret_basic</code></dt> <dd> Sends the client secret as HTTP Basic credentials. This is the method recommended by <a href="https://datatracker.ietf.org/doc/html/rfc6749#section-2.3.1" rel="external noopener noreferrer" target="_blank">RFC 6749</a>, Section 2.3.1, so use it when the provider supports it. </dd> <dt><code>client_secret_post</code></dt> <dd> Sends the client secret in the body of the token request. Use it only for providers that don't support any other method. </dd> <dt>
+<code>client_secret_jwt</code> and <code>private_key_jwt</code>
+</dt> <dd> Sign a JWT assertion instead of sending the secret (see <a href="oidc_login.html#oidc-login-jwt-assertion">How to Log in Users with OpenID Connect</a>). </dd> <dt>
+<code>tls_client_auth</code> and <code>self_signed_tls_client_auth</code>
+</dt> <dd> Authenticate with the TLS certificate of the client (see <a href="oidc_login.html#oidc-login-tls-client-auth">How to Log in Users with OpenID Connect</a>). They don't take any parameter, so <code>client_authentication: tls_client_auth</code> is the short form. </dd> <dt><code>none</code></dt> <dd> Declares a public client: an application that can't keep a secret (e.g. a single-page, mobile or native application). It relies on PKCE to protect the code exchange, and it can't disable PKCE or the ID token signature verification. <code>client_authentication: none</code> is the short form. </dd> <dt><code>id</code></dt> <dd> The id of a service that implements a custom authentication method (see <a href="oidc_login.html#oidc-login-custom-client-authentication">How to Log in Users with OpenID Connect</a>). Any string other than <code>none</code>, <code>tls_client_auth</code> and <code>self_signed_tls_client_auth</code> is the short form (e.g. <code>client_authentication: App\Security\KmsJwtAuthentication</code>). </dd> </dl> <p>Use the method registered for your application in the provider. Providers list the methods they support in the <code>token_endpoint_auth_methods_supported</code> entry of their discovery document. For example, to send the secret in the body of the request:</p>   <p><strong>YAML</strong></p> <pre data-language="yaml"># config/packages/security.yaml
+security:
+    firewalls:
+        main:
+            oidc_login:
+                # ...
+                client_authentication:
+                    client_secret_post: '%env(OIDC_CLIENT_SECRET)%'</pre>  <p><strong>PHP</strong></p> <pre data-language="php">// config/packages/security.php
+namespace Symfony\Component\DependencyInjection\Loader\Configurator;
+
+return App::config([
+    'security' =&gt; [
+        'firewalls' =&gt; [
+            'main' =&gt; [
+                'oidc_login' =&gt; [
+                    // ...
+                    'client_authentication' =&gt; [
+                        'client_secret_post' =&gt; '%env(OIDC_CLIENT_SECRET)%',
+                    ],
+                ],
+            ],
+        ],
+    ],
+]);</pre>   <p>To declare a public client, set <code>client_authentication</code> to <code>none</code>:</p>   <p><strong>YAML</strong></p> <pre data-language="yaml"># config/packages/security.yaml
+security:
+    firewalls:
+        main:
+            oidc_login:
+                provider_uri: '%env(OIDC_PROVIDER_URI)%'
+                client_id: '%env(OIDC_CLIENT_ID)%'
+                client_authentication: none</pre>  <p><strong>PHP</strong></p> <pre data-language="php">// config/packages/security.php
+namespace Symfony\Component\DependencyInjection\Loader\Configurator;
+
+return App::config([
+    'security' =&gt; [
+        'firewalls' =&gt; [
+            'main' =&gt; [
+                'oidc_login' =&gt; [
+                    'provider_uri' =&gt; '%env(OIDC_PROVIDER_URI)%',
+                    'client_id' =&gt; '%env(OIDC_CLIENT_ID)%',
+                    'client_authentication' =&gt; 'none',
+                ],
+            ],
+        ],
+    ],
+]);</pre>     <h3 id="signing-a-jwt-assertion">Signing a JWT Assertion</h3> <p>Instead of sending the secret, the client can authenticate with a signed JWT assertion (<a href="https://datatracker.ietf.org/doc/html/rfc7523" rel="external noopener noreferrer" target="_blank">RFC 7523</a>), using the <code>private_key_jwt</code> or <code>client_secret_jwt</code> methods of <a href="https://openid.net/specs/openid-connect-core-1_0.html#ClientAuthentication" rel="external noopener noreferrer" target="_blank">OIDC Core 1.0, Section 9</a>.</p> <p><code>private_key_jwt</code> signs the assertion with a private key of the client. The provider only knows the public key (registered as the <code>jwks</code> of the client or published at its <code>jwks_uri</code>), so it can't use it to authenticate as the client:</p>   <p><strong>YAML</strong></p> <pre data-language="yaml"># config/packages/security.yaml
+security:
+    firewalls:
+        main:
+            oidc_login:
+                # ...
+                client_authentication:
+                    private_key_jwt:
+                        key: '%env(OIDC_CLIENT_SIGNING_KEY)%'
+                        algorithm: 'ES256'
+                        lifetime: 60</pre>  <p><strong>PHP</strong></p> <pre data-language="php">// config/packages/security.php
+namespace Symfony\Component\DependencyInjection\Loader\Configurator;
+
+return App::config([
+    'security' =&gt; [
+        'firewalls' =&gt; [
+            'main' =&gt; [
+                'oidc_login' =&gt; [
+                    // ...
+                    'client_authentication' =&gt; [
+                        'private_key_jwt' =&gt; [
+                            'key' =&gt; '%env(OIDC_CLIENT_SIGNING_KEY)%',
+                            'algorithm' =&gt; 'ES256',
+                            'lifetime' =&gt; 60,
+                        ],
+                    ],
+                ],
+            ],
+        ],
+    ],
+]);</pre>   <p><code>key</code> is the JSON-encoded JWK of the private key (you can also pass this value directly as a string to <code>private_key_jwt</code>). If the client publishes several keys, add a <code>kid</code> to the JWK so the provider knows which key verifies the signature. <code>algorithm</code> defaults to <code>RS256</code> and accepts the <code>RS*</code>, <code>PS*</code> and <code>ES*</code> algorithms (<a href="https://openid.net/specs/fapi-security-profile-2_0-final.html" rel="external noopener noreferrer" target="_blank">FAPI 2.0</a> requires <code>PS256</code> or <code>ES256</code>).</p> <p><code>client_secret_jwt</code> signs the assertion with an HMAC that uses the client secret as the key, so the secret is never sent:</p>   <p><strong>YAML</strong></p> <pre data-language="yaml"># config/packages/security.yaml
+security:
+    firewalls:
+        main:
+            oidc_login:
+                # ...
+                client_authentication:
+                    client_secret_jwt: '%env(OIDC_CLIENT_SECRET)%'</pre>  <p><strong>PHP</strong></p> <pre data-language="php">// config/packages/security.php
+namespace Symfony\Component\DependencyInjection\Loader\Configurator;
+
+return App::config([
+    'security' =&gt; [
+        'firewalls' =&gt; [
+            'main' =&gt; [
+                'oidc_login' =&gt; [
+                    // ...
+                    'client_authentication' =&gt; [
+                        'client_secret_jwt' =&gt; '%env(OIDC_CLIENT_SECRET)%',
+                    ],
+                ],
+            ],
+        ],
+    ],
+]);</pre>   <p>The string value sets only the secret. To also set other options, use the <code>secret</code>, <code>algorithm</code>, <code>lifetime</code> and <code>audience</code> keys. <code>algorithm</code> defaults to <code>HS256</code> and also accepts <code>HS384</code> and <code>HS512</code>. As required by <a href="https://datatracker.ietf.org/doc/html/rfc7518#section-3.2" rel="external noopener noreferrer" target="_blank">RFC 7518</a>, Section 3.2, the secret must be at least as long as the output of the algorithm: 32 bytes for <code>HS256</code>, 48 for <code>HS384</code> and 64 for <code>HS512</code>.</p> <div class="note"> <p>Tip</p>
+<p>Prefer <code>private_key_jwt</code> over <code>client_secret_jwt</code>. With <code>client_secret_jwt</code>, the provider also knows the secret, so it could sign assertions in the name of the client.</p> </div> <p>In both methods, <code>lifetime</code> defines for how many seconds the assertion is valid. It defaults to <code>60</code>. Keep it short: each assertion is created for a single request and sent immediately, and providers that don't track the <code>jti</code> claim would accept a stolen assertion during all that time. The <code>algorithm</code> must be one of those listed by your provider in the <code>token_endpoint_auth_signing_alg_values_supported</code> entry of its discovery document.</p> <p>By default, the assertion names the issuer of the provider as its audience (the <code>aud</code> claim) and is typed <code>client-authentication+jwt</code> (the <code>typ</code> header), as required by <a href="https://datatracker.ietf.org/doc/draft-ietf-oauth-rfc7523bis/" rel="external noopener noreferrer" target="_blank">draft-ietf-oauth-rfc7523bis</a> and <a href="https://openid.net/specs/fapi-security-profile-2_0-final.html" rel="external noopener noreferrer" target="_blank">FAPI 2.0</a>. Symfony takes the issuer from the discovery document, after checking it against <code>provider_uri</code>. Some providers (e.g. Ory Hydra, Curity and Okta) refuse this audience. For them, set the <code>audience</code> option to <code>token_endpoint</code>; the assertion then names the token endpoint and has no <code>typ</code> header:</p>   <p><strong>YAML</strong></p> <pre data-language="yaml"># config/packages/security.yaml
+security:
+    firewalls:
+        main:
+            oidc_login:
+                provider_uri: 'https://accounts.example.com'
+                client_id: '%env(OIDC_CLIENT_ID)%'
+                client_authentication:
+                    private_key_jwt:
+                        key: '%env(OIDC_CLIENT_SIGNING_KEY)%'
+                        audience: 'token_endpoint'</pre>  <p><strong>PHP</strong></p> <pre data-language="php">// config/packages/security.php
+namespace Symfony\Component\DependencyInjection\Loader\Configurator;
+
+return App::config([
+    'security' =&gt; [
+        'firewalls' =&gt; [
+            'main' =&gt; [
+                'oidc_login' =&gt; [
+                    'provider_uri' =&gt; 'https://accounts.example.com',
+                    'client_id' =&gt; '%env(OIDC_CLIENT_ID)%',
+                    'client_authentication' =&gt; [
+                        'private_key_jwt' =&gt; [
+                            'key' =&gt; '%env(OIDC_CLIENT_SIGNING_KEY)%',
+                            'audience' =&gt; 'token_endpoint',
+                        ],
+                    ],
+                ],
+            ],
+        ],
+    ],
+]);</pre>   <div class="note"> <p>Note</p>
+<p>If you create <code>ClientSecretJwt</code> or <code>PrivateKeyJwt</code> objects yourself, their assertions name the token endpoint and have no <code>typ</code> header unless you pass the <code>OidcDiscovery</code> object of the provider as the <code>$discovery</code> argument.</p> </div>    <h3 id="authenticating-with-a-tls-certificate">Authenticating with a TLS Certificate</h3> <p>With mutual TLS (<a href="https://datatracker.ietf.org/doc/html/rfc8705" rel="external noopener noreferrer" target="_blank">RFC 8705</a>), the client authenticates with the certificate it presents in the TLS connection instead of a secret or a signed assertion. Define the certificate in the <code>client_certificate</code> option and pick the method that tells the provider how to verify it:</p> <ul> <li>
+<code>tls_client_auth</code>: the certificate is issued by a certificate authority and the provider checks its subject against the one registered for the client;</li> <li>
+<code>self_signed_tls_client_auth</code>: the certificate is self-signed and the provider checks it against the certificates registered for the client (in its <code>jwks</code> or <code>jwks_uri</code>).</li> </ul>   <p><strong>YAML</strong></p> <pre data-language="yaml"># config/packages/security.yaml
+security:
+    firewalls:
+        main:
+            oidc_login:
+                # ...
+                client_certificate:
+                    # the paths of the PEM files of the certificate
+                    # and its private key
+                    certificate: '%env(OIDC_CLIENT_CERT_PATH)%'
+                    key: '%env(OIDC_CLIENT_KEY_PATH)%'
+                    # only needed if the private key is encrypted
+                    passphrase: '%env(OIDC_CLIENT_KEY_PASSPHRASE)%'
+                client_authentication: tls_client_auth</pre>  <p><strong>PHP</strong></p> <pre data-language="php">// config/packages/security.php
+namespace Symfony\Component\DependencyInjection\Loader\Configurator;
+
+return App::config([
+    'security' =&gt; [
+        'firewalls' =&gt; [
+            'main' =&gt; [
+                'oidc_login' =&gt; [
+                    // ...
+                    'client_certificate' =&gt; [
+                        // the paths of the PEM files of the certificate
+                        // and its private key
+                        'certificate' =&gt; '%env(OIDC_CLIENT_CERT_PATH)%',
+                        'key' =&gt; '%env(OIDC_CLIENT_KEY_PATH)%',
+                        // only needed if the private key is encrypted
+                        'passphrase' =&gt; '%env(OIDC_CLIENT_KEY_PASSPHRASE)%',
+                    ],
+                    'client_authentication' =&gt; 'tls_client_auth',
+                ],
+            ],
+        ],
+    ],
+]);</pre>   <p>If the same PEM file contains both the certificate and the private key, pass its path directly as the value of <code>client_certificate</code>.</p> <p>The <code>tls_client_auth</code> and <code>self_signed_tls_client_auth</code> methods require the <code>client_certificate</code> option, but this option works with any other method too. For example, combine it with <code>private_key_jwt</code> to get access tokens bound to the certificate (<a href="https://datatracker.ietf.org/doc/html/rfc8705" rel="external noopener noreferrer" target="_blank">RFC 8705</a>, Section 3).</p> <p>When a certificate is defined, the authenticator presents it in the token requests (including the ones that renew the access token) and in the UserInfo requests. If the provider lists other URLs for these endpoints in the <code>mtls_endpoint_aliases</code> entry of its discovery document, those requests are sent to them. Aliases that can't be used safely (e.g. <code>http://</code> URLs) are rejected. The alias of the authorization endpoint is ignored, because the browser of the user, not your application, sends that request. The discovery and JWKS requests never present the certificate.</p>    <h3 id="using-your-own-authentication-method">Using Your Own Authentication Method</h3> <p>To use a client authentication method not provided by Symfony, or to authenticate in a way that the built-in methods don't support (e.g. signing the assertion with a key that never leaves a key management service), create a service that implements <a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/Security/Http/OAuth2/ClientAuthentication/ClientAuthenticationInterface.php" title="Symfony\Component\Security\Http\OAuth2\ClientAuthentication\ClientAuthenticationInterface" rel="external noopener noreferrer" target="_blank">ClientAuthenticationInterface</a>. Its <code>authenticate()</code> method receives the HttpClient options of the token request and returns them with the client authentication added. Its <code>getMethod()</code> method returns the name of the method as defined in <a href="https://datatracker.ietf.org/doc/html/rfc7591#section-2" rel="external noopener noreferrer" target="_blank">RFC 7591</a>, Section 2:</p> <pre data-language="php">// src/Security/KmsJwtAuthentication.php
+namespace App\Security;
+
+use App\Kms\AssertionSigner;
+use Symfony\Component\Security\Http\OAuth2\ClientAuthentication\ClientAuthenticationInterface;
+
+final class KmsJwtAuthentication implements ClientAuthenticationInterface
+{
+    public function __construct(
+        private AssertionSigner $assertionSigner,
+    ) {
+    }
+
+    public function authenticate(
+        string $clientId,
+        string $tokenEndpoint,
+        array $options,
+    ): array {
+        // the private key never leaves the KMS, which signs the assertion
+        $options['body']['client_assertion_type'] =
+            'urn:ietf:params:oauth:client-assertion-type:jwt-bearer';
+        $options['body']['client_assertion'] =
+            $this-&gt;assertionSigner-&gt;sign($clientId, $tokenEndpoint);
+
+        return $options;
+    }
+
+    public function getMethod(): string
+    {
+        return 'private_key_jwt';
+    }
+}</pre>   <p><strong>YAML</strong></p> <pre data-language="yaml"># config/packages/security.yaml
+security:
+    firewalls:
+        main:
+            oidc_login:
+                # ...
+                client_authentication: App\Security\KmsJwtAuthentication</pre>  <p><strong>PHP</strong></p> <pre data-language="php">// config/packages/security.php
+namespace Symfony\Component\DependencyInjection\Loader\Configurator;
+
+use App\Security\KmsJwtAuthentication;
+
+return App::config([
+    'security' =&gt; [
+        'firewalls' =&gt; [
+            'main' =&gt; [
+                'oidc_login' =&gt; [
+                    // ...
+                    'client_authentication' =&gt; KmsJwtAuthentication::class,
+                ],
+            ],
+        ],
+    ],
+]);</pre>   <p>If <code>getMethod()</code> returns <code>none</code>, the rules of public clients also apply to this service.</p>     <h2 id="binding-tokens-to-a-key-dpop">Binding Tokens to a Key (DPoP)</h2> <p>By default, the tokens issued by the provider are bearer tokens: anyone who steals one can use it. With DPoP (Demonstrating Proof of Possession, defined in <a href="https://datatracker.ietf.org/doc/html/rfc9449" rel="external noopener noreferrer" target="_blank">RFC 9449</a>), the application signs a proof with its private key in each request to the provider, and the provider binds the tokens it issues to that key. A stolen token is useless without the key. <a href="https://openid.net/specs/fapi-security-profile-2_0-final.html" rel="external noopener noreferrer" target="_blank">FAPI 2.0</a> accepts DPoP as an alternative to mutual TLS to bind the tokens.</p> <p>Set the <code>dpop</code> option to enable it:</p>   <p><strong>YAML</strong></p> <pre data-language="yaml"># config/packages/security.yaml
+security:
+    firewalls:
+        main:
+            oidc_login:
+                # ...
+                dpop:
+                    key: '%env(OIDC_DPOP_KEY)%'
+                    algorithm: 'ES256'</pre>  <p><strong>PHP</strong></p> <pre data-language="php">// config/packages/security.php
+namespace Symfony\Component\DependencyInjection\Loader\Configurator;
+
+return App::config([
+    'security' =&gt; [
+        'firewalls' =&gt; [
+            'main' =&gt; [
+                'oidc_login' =&gt; [
+                    // ...
+                    'dpop' =&gt; [
+                        'key' =&gt; '%env(OIDC_DPOP_KEY)%',
+                        'algorithm' =&gt; 'ES256',
+                    ],
+                ],
+            ],
+        ],
+    ],
+]);</pre>   <p><code>key</code> is the JSON-encoded JWK of a private EC or RSA key (you can also pass this value directly as a string to <code>dpop</code>). The key must match the <code>algorithm</code>, which defaults to <code>ES256</code>: public keys and keys of another type or curve are rejected. Keep this key as secret as a client secret. You don't have to register it at the provider, because each proof includes the public key. The <code>algorithm</code> must be one of those listed by your provider in the <code>dpop_signing_alg_values_supported</code> entry of its discovery document.</p> <p>When DPoP is enabled, the requests to the token endpoint (including token refreshes) and to the UserInfo endpoint include a proof, and the access token is sent with the <code>DPoP</code> authorization scheme instead of <code>Bearer</code>. The authorization request also includes the <code>dpop_jkt</code> parameter with the thumbprint of the key, so an attacker who steals the authorization code can't exchange it for tokens. The authenticator manages this parameter, so you can't set it in <code>authorization_params</code>.</p> <div class="note note-warning"> <p>Warning</p>
+<p>Only enable <code>dpop</code> if your provider supports it. When it's enabled, the authenticator rejects any token response whose <code>token_type</code> is not <code>DPoP</code>, because that means that the provider didn't bind the token. When it's disabled, any <code>token_type</code> other than <code>Bearer</code> is rejected.</p> </div> <div class="note"> <p>Note</p>
+<p>If your application uses the access token to call an API, that API also expects a DPoP proof, which your application must create and sign itself.</p> </div>   <h2 id="verifying-the-id-token-signature">Verifying the ID Token Signature</h2> <p>The authenticator verifies the signature of the ID token by default. It gets the signing keys from the <code>jwks_uri</code> announced by the provider in its discovery document (this URL must use HTTPS, like all the other endpoints). The keys are cached for the lifetime advertised by the provider in that response (up to 30 days), or for <code>discovery_cache_ttl</code> seconds if the provider doesn't advertise any lifetime. If an ID token is signed with a key that isn't in the cache, the authenticator fetches the keys again, so you don't have to do anything when the provider rotates its keys.</p> <p>By default, only the <code>RS256</code> algorithm is accepted, because it's the only one that OIDC providers are required to support. If your provider uses other algorithms, list them in the <code>algorithms</code> option:</p>   <p><strong>YAML</strong></p> <pre data-language="yaml"># config/packages/security.yaml
+security:
+    firewalls:
+        main:
+            oidc_login:
+                # ...
+                id_token_signature:
+                    algorithms: ['ES256']</pre>  <p><strong>PHP</strong></p> <pre data-language="php">// config/packages/security.php
+namespace Symfony\Component\DependencyInjection\Loader\Configurator;
+
+return App::config([
+    'security' =&gt; [
+        'firewalls' =&gt; [
+            'main' =&gt; [
+                'oidc_login' =&gt; [
+                    // ...
+                    'id_token_signature' =&gt; [
+                        'algorithms' =&gt; ['ES256'],
+                    ],
+                ],
+            ],
+        ],
+    ],
+]);</pre>   <p>The accepted algorithms are <code>RS256</code>, <code>RS384</code>, <code>RS512</code>, <code>ES256</code>, <code>ES384</code>, <code>ES512</code>, <code>PS256</code>, <code>PS384</code> and <code>PS512</code>. Your provider lists the algorithms it uses in the <code>id_token_signing_alg_values_supported</code> entry of its discovery document. HMAC algorithms are not accepted, to prevent using a public key of the provider as a shared secret.</p> <p>By default, only the keys that the provider explicitly designates for signing are used. Set <code>id_token_signature.enforce_key_usage_verification</code> to <code>false</code> to also accept keys that don't define any usage. Keys that are restricted to encryption are always rejected. This option works the same as in the <a href="access_token.html">OIDC access token handler</a>.</p> <div class="note note-warning"> <p>Warning</p>
+<p>If you set <code>id_token_signature.required</code> to <code>false</code>, the ID token is decoded without verifying its signature. <a href="https://openid.net/specs/openid-connect-core-1_0.html#IDTokenValidation" rel="external noopener noreferrer" target="_blank">OIDC Core 1.0, Section 3.1.3.7</a> only allows this because the token comes directly from the token endpoint over TLS. This makes the ID token only as trustworthy as the TLS verification of the HTTP client used in that request. Never disable it when the HTTP client uses <code>verify_peer: false</code> or <code>verify_host: false</code>, or when the requests go through a proxy that terminates TLS. Public clients can't disable this verification.</p> </div>    <h2 id="customizing-the-discovery-url">Customizing the Discovery URL</h2> <p>By default, the authenticator fetches the discovery document from <code>.well-known/openid-configuration</code> under <code>provider_uri</code>. If your application must get this document from another URL (e.g. because it reaches the provider through an internal host while the issuer keeps its public URL), set the full URL of the document in the <code>discovery_uri</code> option:</p>   <p><strong>YAML</strong></p> <pre data-language="yaml"># config/packages/security.yaml
+security:
+    firewalls:
+        main:
+            oidc_login:
+                # ...
+                provider_uri: 'https://sso.example.com'
+                discovery_uri: 'https://sso.internal.example.com/.well-known/openid-configuration'</pre>  <p><strong>PHP</strong></p> <pre data-language="php">// config/packages/security.php
+namespace Symfony\Component\DependencyInjection\Loader\Configurator;
+
+return App::config([
+    'security' =&gt; [
+        'firewalls' =&gt; [
+            'main' =&gt; [
+                'oidc_login' =&gt; [
+                    // ...
+                    'provider_uri' =&gt; 'https://sso.example.com',
+                    'discovery_uri' =&gt; 'https://sso.internal.example.com/.well-known/openid-configuration',
+                ],
+            ],
+        ],
+    ],
+]);</pre>   <p>The <code>issuer</code> of the document must still match <code>provider_uri</code>, and the discovery URL must use HTTPS like all the other endpoints (see <a href="oidc_login.html#oidc-login-security-checks">How to Log in Users with OpenID Connect</a>). If you use a scoped HTTP client, its scope must also match the host of the discovery URL (see <a href="oidc_login.html#oidc-login-http-client">How to Log in Users with OpenID Connect</a>).</p> <div class="note"> <p>8.2</p>
+<p>The <code>discovery_uri</code> option was introduced in Symfony 8.2.</p> </div>    <h2 id="configuring-the-http-client">Configuring the HTTP Client</h2> <p>The authenticator makes all its requests to the provider (discovery document, JWKS, token endpoint and UserInfo endpoint) with the <code>http_client</code> service. Some providers require a <code>User-Agent</code> header that identifies your application (and use it for quotas and diagnostics), and you might also want to define your own timeout or retry strategy. Use the <code>http_client</code> option to set the id of the HTTP client used in all those requests:</p>   <p><strong>YAML</strong></p> <pre data-language="yaml"># config/packages/security.yaml
+security:
+    firewalls:
+        main:
+            oidc_login:
+                # ...
+                http_client: oidc.client</pre>  <p><strong>PHP</strong></p> <pre data-language="php">// config/packages/security.php
+namespace Symfony\Component\DependencyInjection\Loader\Configurator;
+
+return App::config([
+    'security' =&gt; [
+        'firewalls' =&gt; [
+            'main' =&gt; [
+                'oidc_login' =&gt; [
+                    // ...
+                    'http_client' =&gt; 'oidc.client',
+                ],
+            ],
+        ],
+    ],
+]);</pre>   <p><code>oidc.client</code> can be any service that implements <a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Contracts/HttpClient/HttpClientInterface.php" title="Symfony\Contracts\HttpClient\HttpClientInterface" rel="external noopener noreferrer" target="_blank">HttpClientInterface</a>. Usually, it's a scoped client (see <a href="../http_client.html">HTTP Client</a>):</p> <pre data-language="yaml"># config/packages/framework.yaml
+framework:
+    http_client:
+        scoped_clients:
+            oidc.client:
+                scope: 'https://accounts\.example\.com'
+                headers: { 'User-Agent': 'AcmeApp/1.0 (+https://example.com)' }
+                timeout: 5
+                retry_failed: { max_retries: 2 }</pre> <div class="note note-warning"> <p>Warning</p>
+<p>The <code>scope</code> of the scoped client must match the discovery URL and all the endpoints announced in the discovery document, not only the issuer. These endpoints are often on other hosts. For example, the issuer of Google is <code>accounts.google.com</code>, but it uses <code>oauth2.googleapis.com</code> for its token endpoint, <code>www.googleapis.com</code> for its JWKS and <code>openidconnect.googleapis.com</code> for its UserInfo endpoint. The options of a scoped client only apply to the URLs that match its scope, and Symfony doesn't warn you about it. If the scope only matches the issuer, the options apply only to the discovery request, and the other three requests use the default options.</p> </div> <p>If the provider uses several hosts for its endpoints, create the client with <a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Contracts/HttpClient/HttpClientInterface.php#:~:text=function%20withOptions" title="Symfony\Contracts\HttpClient\HttpClientInterface::withOptions()" rel="external noopener noreferrer" target="_blank">withOptions()</a> instead, so its options apply to all requests, whatever their host:</p> <pre data-language="yaml"># config/services.yaml
+services:
+    oidc.client:
+        class: Symfony\Contracts\HttpClient\HttpClientInterface
+        factory: ['@http_client', 'withOptions']
+        arguments:
+            - headers: { 'User-Agent': 'AcmeApp/1.0 (+https://example.com)' }
+              timeout: 5</pre> <div class="note note-warning"> <p>Warning</p>
+<p>Never add the client credentials to this HTTP client (with <code>auth_basic</code> or with a custom header). They would also be sent in the discovery, JWKS and UserInfo requests, which don't need them. In addition, <code>auth_basic</code> encodes the credentials in base64 as they are, whereas <code>client_secret_basic</code> first applies form URL encoding to them, as required by <a href="https://datatracker.ietf.org/doc/html/rfc6749#section-2.3.1" rel="external noopener noreferrer" target="_blank">RFC 6749</a>, Section 2.3.1. The <code>client_authentication</code> option only sends the credentials to the token endpoint, and in the format required by the specification.</p> </div> <p>For the same reason, define the TLS client certificate in the <code>client_certificate</code> option (see <a href="oidc_login.html#oidc-login-tls-client-auth">How to Log in Users with OpenID Connect</a>) instead of the <code>local_cert</code> and <code>local_pk</code> options of this HTTP client. The requests that present the <code>client_certificate</code> ignore the <code>local_cert</code>, <code>local_pk</code> and <code>passphrase</code> options of the HTTP client.</p> <div class="note"> <p>Note</p>
+<p>These four requests are always made with <code>max_redirects</code> set to <code>0</code>, whatever the configuration of the HTTP client. Otherwise, a redirect returned by the provider could send the client credentials, the authorization code or the access token to any other URL.</p> </div>    <h2 id="renewing-the-access-token">Renewing the Access Token</h2> <p>Access tokens are short-lived (they usually expire after a few minutes). To keep calling the APIs of the provider on behalf of the logged-in user, Symfony can renew the access token with the refresh token grant defined in <a href="https://datatracker.ietf.org/doc/html/rfc6749#section-6" rel="external noopener noreferrer" target="_blank">RFC 6749, Section 6</a>. Providers only issue a refresh token when you request it, so add the scope required by your provider (<code>offline_access</code> on most providers) to the <code>scope</code> option.</p>  <h3 id="renewing-the-token-on-demand">Renewing the Token on Demand</h3> <p>The <a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/Security/Http/Authenticator/Oidc/OidcTokenRefresher.php" title="Symfony\Component\Security\Http\Authenticator\Oidc\OidcTokenRefresher" rel="external noopener noreferrer" target="_blank">OidcTokenRefresher</a> class renews the tokens of logged-in users. Symfony registers it as the <code>security.authenticator.oidc_login.token_refresher.&lt;firewallname&gt;</code> service for each firewall that uses <code>oidc_login</code> (even if the automatic renewal explained later is disabled). This service doesn't have an autowiring alias, so inject it using its id:</p> <pre data-language="php">// src/Service/ProviderApiClient.php
+namespace App\Service;
+
+use Symfony\Bundle\SecurityBundle\Security;
+use Symfony\Component\DependencyInjection\Attribute\Autowire;
+use Symfony\Component\Security\Http\Authenticator\Oidc\OidcTokenRefresher;
+use Symfony\Contracts\HttpClient\HttpClientInterface;
+
+class ProviderApiClient
+{
+    public function __construct(
+        #[Autowire(
+            service: 'security.authenticator.oidc_login.token_refresher.main',
+        )]
+        private OidcTokenRefresher $refresher,
+        private Security $security,
+        private HttpClientInterface $client,
+    ) {
+    }
+
+    public function fetchProfile(): array
+    {
+        $token = $this-&gt;security-&gt;getToken();
+        if (null === $token) {
+            throw new \LogicException('The API requires a logged-in user.');
+        }
+
+        $this-&gt;refresher-&gt;refreshIfNeeded($token);
+
+        return $this-&gt;client-&gt;request('GET', 'https://api.example.com/me', [
+            'auth_bearer' =&gt; $token-&gt;getAttribute('oauth2_access_token'),
+        ])-&gt;toArray();
+    }
+}</pre> <p>The <code>refreshIfNeeded()</code> method renews the tokens only if the access token expires within the configured leeway, and returns <code>true</code> if it renewed them. It does nothing if the security token doesn't include a refresh token or if the expiration time of the access token is unknown. The <code>refresh()</code> method always renews the tokens, whatever their expiration time.</p> <p>Both methods replace the attributes of the security token with the new values. If the provider returns a new ID token, it's validated before storing anything: its signature (if the firewall verifies signatures), its <code>iss</code>, <code>aud</code>, <code>exp</code>, <code>iat</code> and <code>nbf</code> claims, and its <code>sub</code> claim, which must be the same as the one of the login. If the ID token is rejected, the security token doesn't change. If the provider returns a new refresh token, it replaces the previous one; otherwise, the previous refresh token is kept.</p> <p>When the provider returns the <code>invalid_grant</code> OAuth 2.0 error, both methods throw an <a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/Security/Http/Exception/OidcInvalidGrantException.php" title="Symfony\Component\Security\Http\Exception\OidcInvalidGrantException" rel="external noopener noreferrer" target="_blank">OidcInvalidGrantException</a>. This means that the refresh token can no longer be used, so catch this exception to make the user log in again. Any other error (the provider is not available, it returns a 5xx error, the request times out, etc.) throws an <a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/Security/Core/Exception/AuthenticationException.php" title="Symfony\Component\Security\Core\Exception\AuthenticationException" rel="external noopener noreferrer" target="_blank">AuthenticationException</a>, so you can try again later.</p>   <h3 id="renewing-the-token-automatically">Renewing the Token Automatically</h3> <p>Enable the <code>refresh_access_token</code> option to renew the access token automatically when it's about to expire. This option is disabled by default because it sends a request to the token endpoint while handling the request of the user, and because it can log out the user:</p>   <p><strong>YAML</strong></p> <pre data-language="yaml"># config/packages/security.yaml
+security:
+    firewalls:
+        main:
+            oidc_login:
+                # ...
+                scope: ['openid', 'profile', 'offline_access']
+                refresh_access_token:
+                    enabled: true
+                    leeway: 30</pre>  <p><strong>PHP</strong></p> <pre data-language="php">// config/packages/security.php
+namespace Symfony\Component\DependencyInjection\Loader\Configurator;
+
+return App::config([
+    'security' =&gt; [
+        'firewalls' =&gt; [
+            'main' =&gt; [
+                'oidc_login' =&gt; [
+                    // ...
+                    'scope' =&gt; ['openid', 'profile', 'offline_access'],
+                    'refresh_access_token' =&gt; [
+                        'enabled' =&gt; true,
+                        'leeway' =&gt; 30,
+                    ],
+                ],
+            ],
+        ],
+    ],
+]);</pre>   <p>When this option is enabled, a listener runs right after the firewall loads the security token from the session, so the current request and the rest of the session use the renewed tokens. If the provider returns an <code>invalid_grant</code> error, the security token is removed and the user is logged out. Any other error logs a warning and keeps the current tokens, so the renewal is tried again in the next request. This way, if the provider is temporarily unavailable, your users are not logged out.</p> <div class="note note-warning"> <p>Warning</p>
+<p>The automatic renewal requires the <code>expires_in</code> value in the token response. If the provider doesn't return it, the access token is never renewed automatically, because its expiration time is unknown.</p> </div> <div class="note note-warning"> <p>Warning</p>
+<p>Providers that rotate refresh tokens expect each refresh token to be used only once. If your session handler doesn't lock the session, two concurrent requests of the same user could use the same refresh token twice, and the provider would then revoke all the tokens of that user. The default session handler locks the session, so it doesn't have this problem.</p> </div>    <h2 id="injecting-the-client-of-a-firewall">Injecting the Client of a Firewall</h2> <p>Each firewall that uses <code>oidc_login</code> has its own <a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/Security/Http/Authenticator/Oidc/OidcClientInterface.php" title="Symfony\Component\Security\Http\Authenticator\Oidc\OidcClientInterface" rel="external noopener noreferrer" target="_blank">OidcClientInterface</a> service, which sends the requests of your application to the provider (e.g. to exchange the authorization code or to renew the tokens). Inject it when you need to call other endpoints of the provider, such as revoking a token.</p> <p>To autowire it, type-hint the interface and name the argument after the firewall in camelCase followed by <code>OidcClient</code> (e.g. <code>$mainOidcClient</code> for the <code>main</code> firewall or <code>$adminAreaOidcClient</code> for the <code>admin_area</code> firewall):</p> <pre data-language="php">// src/Security/TokenRevoker.php
+namespace App\Security;
+
+use Symfony\Component\Security\Http\Authenticator\Oidc\OidcClientInterface;
+
+class TokenRevoker
+{
+    public function __construct(
+        private OidcClientInterface $mainOidcClient,
+    ) {
+    }
+
+    public function revoke(string $refreshToken): void
+    {
+        // the first argument is the name of the endpoint in the discovery
+        // document of the provider; the second one is the form body; the
+        // optional third one is an array of HttpClient options (e.g. to
+        // add an 'Accept' header); the client authenticates the request
+        // and adds the 'client_id' parameter to the body
+        $response = $this-&gt;mainOidcClient-&gt;request('revocation_endpoint', [
+            'token' =&gt; $refreshToken,
+            'token_type_hint' =&gt; 'refresh_token',
+        ]);
+
+        // the response is lazy, so check its status code yourself
+        if (200 !== $response-&gt;getStatusCode()) {
+            throw new \RuntimeException('The token was not revoked.');
+        }
+    }
+}</pre> <p>Alternatively, use the <a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/DependencyInjection/Attribute/Target.php" title="Symfony\Component\DependencyInjection\Attribute\Target" rel="external noopener noreferrer" target="_blank">Target</a> attribute with the name of the firewall. In that case, the name of the argument doesn't matter:</p> <pre data-language="php">use Symfony\Component\DependencyInjection\Attribute\Target;
+use Symfony\Component\Security\Http\Authenticator\Oidc\OidcClientInterface;
+
+public function __construct(
+    #[Target('main')]
+    private OidcClientInterface $oidcClient,
+) {
+}</pre> <p>The interface can't be autowired without the name of the firewall, because an application can define several <code>oidc_login</code> firewalls. You can also inject the client using its service id, which is <code>security.authenticator.oidc_login.client.&lt;firewallname&gt;</code>.</p>   <h2 id="calling-other-endpoints-of-the-provider">Calling Other Endpoints of the Provider</h2> <p>Besides logging users in, your application may need to call other endpoints of the provider: to revoke a token (<a href="https://datatracker.ietf.org/doc/html/rfc7009" rel="external noopener noreferrer" target="_blank">RFC 7009</a>), to introspect it (<a href="https://datatracker.ietf.org/doc/html/rfc7662" rel="external noopener noreferrer" target="_blank">RFC 7662</a>), to push an authorization request (<a href="https://datatracker.ietf.org/doc/html/rfc9126" rel="external noopener noreferrer" target="_blank">RFC 9126</a>) or to run a grant that Symfony doesn't provide, such as the client credentials grant. Use the <a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/Security/Http/Authenticator/Oidc/OidcClientInterface.php#:~:text=function%20request" title="Symfony\Component\Security\Http\Authenticator\Oidc\OidcClientInterface::request()" rel="external noopener noreferrer" target="_blank">request()</a> method of the firewall client to make a client-authenticated <code>POST</code> request to any endpoint announced by the provider. This request uses the same client authentication, TLS client certificate and mTLS endpoint aliases (<a href="https://datatracker.ietf.org/doc/html/rfc8705" rel="external noopener noreferrer" target="_blank">RFC 8705</a>) as the other requests sent to the provider.</p> <p>The method returns the raw HttpClient response, because each endpoint answers differently: a JSON object, a signed JWT or an empty body. It throws an <a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/Security/Core/Exception/AuthenticationException.php" title="Symfony\Component\Security\Core\Exception\AuthenticationException" rel="external noopener noreferrer" target="_blank">AuthenticationException</a> if the provider doesn't announce the endpoint or if the endpoint URL doesn't use HTTPS.</p> <p>Keep these rules in mind:</p> <ul> <li>Symfony overrides the <code>body</code> and <code>max_redirects</code> HttpClient options that you pass.</li> <li>A client assertion (see <a href="oidc_login.html#oidc-login-jwt-assertion">How to Log in Users with OpenID Connect</a>) names the same audience as in the requests to the token endpoint (the issuer or the token endpoint, depending on the <code>audience</code> option), regardless of the endpoint that you call.</li> <li>When using DPoP (<a href="https://datatracker.ietf.org/doc/html/rfc9449" rel="external noopener noreferrer" target="_blank">RFC 9449</a>), Symfony only sends a proof to the token and pushed authorization request endpoints. A grant run through this method returns a DPoP-bound token whose <code>token_type</code> Symfony doesn't check, and your application must send its own proofs when using that token.</li> <li>Public clients (<code>client_authentication: none</code>) can use this method too (e.g. to revoke a token or to redeem a device code). The only request that Symfony refuses is redeeming an authorization code without a PKCE verifier.</li> </ul>   <h2 id="logging-out">Logging Out</h2> <p><a href="../security.html#security-logging-out">Logging out</a> works as usual. By default, it only ends the session in your application: the user is still logged in to the identity provider, so the next time they open a protected page, they are logged in again without being asked for their credentials.</p>  <h3 id="logging-out-of-the-provider">Logging Out of the Provider</h3> <p>To also log out the user from the provider, enable <a href="https://openid.net/specs/openid-connect-rpinitiated-1_0.html" rel="external noopener noreferrer" target="_blank">RP-Initiated Logout</a> with the <code>enable_end_session</code> option. The authenticator then redirects the user to the <code>end_session_endpoint</code> announced by the provider in its discovery document, sending the ID token as <code>id_token_hint</code>. After closing its own session, the provider redirects the user back to <code>post_logout_redirect_path</code>, which is a path or route name of your application:</p>   <p><strong>YAML</strong></p> <pre data-language="yaml"># config/packages/security.yaml
+security:
+    firewalls:
+        main:
+            oidc_login:
+                # ...
+                enable_end_session: true
+                post_logout_redirect_path: /</pre>  <p><strong>PHP</strong></p> <pre data-language="php">// config/packages/security.php
+namespace Symfony\Component\DependencyInjection\Loader\Configurator;
+
+return App::config([
+    'security' =&gt; [
+        'firewalls' =&gt; [
+            'main' =&gt; [
+                'oidc_login' =&gt; [
+                    // ...
+                    'enable_end_session' =&gt; true,
+                    'post_logout_redirect_path' =&gt; '/',
+                ],
+            ],
+        ],
+    ],
+]);</pre>   <p>Register the full URL of this post-logout path in the provider, as you did with the <code>check_path</code> URL. Set <code>post_logout_redirect_path</code> to <code>null</code> to not send any <code>post_logout_redirect_uri</code>; in this case, the provider decides where to redirect the user.</p> <p>If the provider can't be reached, or if it doesn't announce an <code>end_session_endpoint</code> that uses HTTPS, the user is only logged out from your application and a warning is logged.</p> <div class="note note-warning"> <p>Warning</p>
+<p>With this option, logging out becomes a chain of redirects: first to your application, which closes its session; then to the provider, which closes its own session; and finally back to your application. <a href="https://symfony.com/bundles/ux-turbo/current/index.html">Symfony UX Turbo</a> intercepts clicks on the logout link and follows the redirects itself, which doesn't work with this chain: your application closes its session, but the redirect to the provider never happens. The user is still logged in to the provider, so they are logged in again when opening the next protected page.</p> <p>Add the <code>data-turbo="false"</code> attribute to the logout link so Turbo doesn't handle it:</p> <pre data-language="html">&lt;a href="{{ path('_logout_main') }}.html" data-turbo="false"&gt;Log out&lt;/a&gt;</pre> <p>A logout form (see <a href="../security.html#security-logout-form">Security</a>) needs the same attribute on its <code>&lt;form&gt;</code> element.</p> </div>   <h3 id="logging-out-users-when-the-provider-ends-their-session">Logging Out Users When the Provider Ends Their Session</h3> <p>The provider can also end a session on its own (e.g. when the user logs out directly from the provider, or from another application that propagates the logout to it with <a href="https://openid.net/specs/openid-connect-rpinitiated-1_0.html" rel="external noopener noreferrer" target="_blank">RP-Initiated Logout</a>). With <a href="https://openid.net/specs/openid-connect-backchannel-1_0.html" rel="external noopener noreferrer" target="_blank">Back-Channel Logout</a>, the provider then sends a logout token to your application, which logs out the user on the next request made by their browser. Enable it with the <code>backchannel_logout</code> option:</p>   <p><strong>YAML</strong></p> <pre data-language="yaml"># config/packages/security.yaml
+security:
+    firewalls:
+        main:
+            oidc_login:
+                provider_uri: 'https://accounts.example.com'
+                client_id: '%env(OIDC_CLIENT_ID)%'
+                client_authentication:
+                    client_secret_basic: '%env(OIDC_CLIENT_SECRET)%'
+                # these are the default values; set this option to
+                # 'true' to enable the feature using them
+                backchannel_logout:
+                    path: /oidc/backchannel-logout
+                    cache: cache.security
+                    lifetime: 86400</pre>  <p><strong>PHP</strong></p> <pre data-language="php">// config/packages/security.php
+namespace Symfony\Component\DependencyInjection\Loader\Configurator;
+
+return App::config([
+    'security' =&gt; [
+        'firewalls' =&gt; [
+            'main' =&gt; [
+                'oidc_login' =&gt; [
+                    'provider_uri' =&gt; 'https://accounts.example.com',
+                    'client_id' =&gt; '%env(OIDC_CLIENT_ID)%',
+                    'client_authentication' =&gt; [
+                        'client_secret_basic' =&gt; '%env(OIDC_CLIENT_SECRET)%',
+                    ],
+                    // these are the default values; set this option to
+                    // 'true' to enable the feature using them
+                    'backchannel_logout' =&gt; [
+                        'path' =&gt; '/oidc/backchannel-logout',
+                        'cache' =&gt; 'cache.security',
+                        'lifetime' =&gt; 86400,
+                    ],
+                ],
+            ],
+        ],
+    ],
+]);</pre>   <p>The imported route loader also defines the route that receives the logout tokens, named <code>_oidc_login_backchannel_logout_&lt;firewallname&gt;</code>. In the provider, register the full URL of this <code>path</code> as the <code>backchannel_logout_uri</code> of your client and enable <code>backchannel_logout_session_required</code>. Logout tokens without a <code>sid</code> (session ID) claim are rejected with a <code>400</code> response.</p> <p>This route verifies the signature and the claims of the logout token and stores the <code>sid</code> of the ended session in a cache pool. The request comes from the provider, not from the browser of the user, so the session of the user can't be changed at that moment. Instead, on the next request of the user, the security token is removed if it belongs to an ended session. This also applies to other firewalls that share the <a href="../reference/configuration/security.html#reference-security-firewall-context">security context</a> of the <code>oidc_login</code> firewall.</p> <p>Keep these constraints in mind:</p> <ul> <li>The firewall must be stateful, and each firewall needs its own <code>path</code>;</li> <li>The <code>id_token_signature.required</code> option must stay <code>true</code>, because the signature is the only proof that the logout token comes from the provider;</li> <li>Don't protect <code>path</code> with an <code>access_control</code> rule: the provider sends requests to it without any session or cookie;</li> <li>The <code>cache</code> pool must be shared by all the servers of your application and must not remove items before they expire. For example, APCu (which is local to each server) or Redis with an LRU eviction policy could lose some logouts;</li> <li>
+<code>lifetime</code> is how many seconds an ended session is remembered. Set it to at least the maximum time that a session can stay idle; otherwise, a user who comes back after that time is still logged in;</li> <li>Users logged in with the <a href="remember_me.html">remember me</a> feature are not logged out, because their security token doesn't contain any <code>sid</code>.</li> </ul> <p>The security token is removed, but the session is not invalidated. To also invalidate the session, as the regular logout does, listen to the <a href="https://github.com/symfony/symfony/blob/8.2/src/Symfony/Component/Security/Http/Event/TokenDeauthenticatedEvent.php" title="Symfony\Component\Security\Http\Event\TokenDeauthenticatedEvent" rel="external noopener noreferrer" target="_blank">TokenDeauthenticatedEvent</a> and check the exception that caused it:</p> <pre data-language="php">// src/Security/OidcSessionEndedListener.php
+namespace App\Security;
+
+use Symfony\Component\EventDispatcher\Attribute\AsEventListener;
+use Symfony\Component\Security\Http\Event\TokenDeauthenticatedEvent;
+use Symfony\Component\Security\Http\Exception\OidcSessionEndedException;
+
+final class OidcSessionEndedListener
+{
+    #[AsEventListener]
+    public function onTokenDeauthenticated(TokenDeauthenticatedEvent $event): void
+    {
+        if ($event-&gt;getException() instanceof OidcSessionEndedException) {
+            $event-&gt;getRequest()-&gt;getSession()-&gt;invalidate();
+        }
+    }
+}</pre>     <h2 id="security-considerations">Security Considerations</h2> <p>The authenticator implements all the checks required by the specifications. You can only disable PKCE and the ID token signature verification, and public clients can't disable either of them. These are the main checks:</p> <ul> <li>
+<code>provider_uri</code>, <code>discovery_uri</code> and all the endpoints announced in the discovery document must use HTTPS. For local development, loopback hosts (<code>localhost</code>, <code>127.0.0.1</code>, <code>::1</code>) and <code>*.localhost</code> hosts are also accepted;</li> <li>The <code>issuer</code> of the discovery document must match <code>provider_uri</code>;</li> <li>All authorization requests include a <code>state</code> parameter, which is checked in the callback against the value stored in the session. This prevents login CSRF attacks;</li> <li>The <code>iss</code> authorization response parameter (<a href="https://datatracker.ietf.org/doc/html/rfc9207" rel="external noopener noreferrer" target="_blank">RFC 9207</a>) is checked against the issuer, and it's required when the provider announces <code>authorization_response_iss_parameter_supported</code>. This prevents mix-up attacks against clients registered with several providers;</li> <li>All authorization requests include a <code>nonce</code> parameter, which is checked against the <code>nonce</code> claim of the ID token. This ties the ID token to the authorization request;</li> <li>PKCE (<a href="https://datatracker.ietf.org/doc/html/rfc7636" rel="external noopener noreferrer" target="_blank">RFC 7636</a>) is applied with the <code>S256</code> challenge method (unless the <code>pkce</code> option changes it), so an intercepted authorization code can't be exchanged by anyone else;</li> <li>The ID token signature is verified with the keys published by the provider (unless <code>id_token_signature.required</code> is disabled);</li> <li>The parameters managed by the authenticator can't be overridden with <code>authorization_params</code> or with <code>OidcAuthorizationRequestEvent</code> listeners. The <code>prompt=login</code> and <code>id_token_hint</code> parameters of a re-authentication are applied after both of them, so neither can disable the re-authentication;</li> <li>The <code>iss</code>, <code>aud</code>, <code>exp</code>, <code>iat</code> and <code>sub</code> claims of the ID token are required and validated. The <code>azp</code> and <code>nbf</code> claims are also validated when the provider includes them. <code>allowed_time_drift</code> is the only tolerance applied to time claims;</li> <li>When the claims are fetched from the UserInfo endpoint, their <code>sub</code> claim must be the same as the one of the ID token;</li> <li>The user identifier is the <code>sub</code> claim. If <code>user_identifier_claim</code> sets another claim, that claim must be present and not empty;</li> <li>No redirects are followed in the discovery, JWKS, token and UserInfo requests;</li> <li>The built-in <code>oidc</code> user provider doesn't allow claims to grant roles.</li> </ul>   <h2 id="configuration-reference">Configuration Reference</h2> <dl> <dt>
+<code>provider_uri</code> (<strong>required</strong>)</dt> <dd> The issuer URL of the OIDC provider. Unless <code>discovery_uri</code> is set, it's also used for <code>.well-known/openid-configuration</code> discovery. Must use HTTPS. </dd> <dt>
+<code>discovery_uri</code> (default: <code>null</code>)</dt> <dd> The full URL of the discovery document, used instead of the one built from <code>provider_uri</code> (see <a href="oidc_login.html#oidc-login-discovery-uri">How to Log in Users with OpenID Connect</a>). Must use HTTPS. </dd> <dt>
+<code>client_id</code> (<strong>required</strong>)</dt> <dd> The client identifier issued by the provider. </dd> <dt>
+<code>client_authentication</code> (<strong>required</strong>)</dt> <dd> How the application authenticates at the token endpoint: <code>client_secret_basic</code> or <code>client_secret_post</code> (with the client secret), <code>client_secret_jwt</code> or <code>private_key_jwt</code> (with an assertion signed by the client), <code>tls_client_auth</code> or <code>self_signed_tls_client_auth</code> (with the <code>client_certificate</code> option), <code>none</code> (for public clients) or <code>id</code> (with the id of a service that implements <code>ClientAuthenticationInterface</code>). Any string value other than <code>none</code>, <code>tls_client_auth</code> and <code>self_signed_tls_client_auth</code> is considered a service id. </dd> <dt>
+<code>client_authentication.client_secret_jwt.secret</code> (<strong>required</strong>)</dt> <dd> The client secret used as the key of the HMAC that signs the assertion. Passing a string to <code>client_secret_jwt</code> sets this value. </dd> <dt>
+<code>client_authentication.client_secret_jwt.algorithm</code> (default: <code>HS256</code>)</dt> <dd> The MAC algorithm used to sign the assertion: <code>HS256</code>, <code>HS384</code> or <code>HS512</code>. </dd> <dt>
+<code>client_authentication.client_secret_jwt.lifetime</code> (default: <code>60</code>)</dt> <dd> For how many seconds the assertion is valid. </dd> <dt>
+<code>client_authentication.client_secret_jwt.audience</code> (default: <code>issuer</code>)</dt> <dd> What the assertion names as its audience: <code>issuer</code> (the issuer of the provider) or <code>token_endpoint</code> (for a provider that refuses the issuer). </dd> <dt>
+<code>client_authentication.private_key_jwt.key</code> (<strong>required</strong>)</dt> <dd> The JSON-encoded JWK of the private key used to sign the assertion. Passing a string to <code>private_key_jwt</code> sets this value. </dd> <dt>
+<code>client_authentication.private_key_jwt.algorithm</code> (default: <code>RS256</code>)</dt> <dd> The algorithm used to sign the assertion: <code>RS256</code>, <code>RS384</code>, <code>RS512</code>, <code>ES256</code>, <code>ES384</code>, <code>ES512</code>, <code>PS256</code>, <code>PS384</code> or <code>PS512</code>. </dd> <dt>
+<code>client_authentication.private_key_jwt.lifetime</code> (default: <code>60</code>)</dt> <dd> For how many seconds the assertion is valid. </dd> <dt>
+<code>client_authentication.private_key_jwt.audience</code> (default: <code>issuer</code>)</dt> <dd> What the assertion names as its audience: <code>issuer</code> (the issuer of the provider) or <code>token_endpoint</code> (for a provider that refuses the issuer). </dd> <dt><code>client_certificate</code></dt> <dd> The TLS client certificate presented in the token and UserInfo requests. Required by the <code>tls_client_auth</code> and <code>self_signed_tls_client_auth</code> methods. Passing a string sets <code>client_certificate.certificate</code>. </dd> <dt>
+<code>client_certificate.certificate</code> (<strong>required</strong>)</dt> <dd> The path of the PEM file of the certificate. </dd> <dt>
+<code>client_certificate.key</code> (default: <code>null</code>)</dt> <dd> The path of the PEM file of the private key, if the certificate file doesn't contain it. </dd> <dt>
+<code>client_certificate.passphrase</code> (default: <code>null</code>)</dt> <dd> The passphrase of the private key, if it's encrypted. </dd> <dt>
+<code>http_client</code> (default: <code>http_client</code>)</dt> <dd> The id of the HTTP client used in all requests made to the provider (discovery document, JWKS, token endpoint and UserInfo endpoint). </dd> <dt>
+<code>dpop.key</code> (<strong>required</strong> when <code>dpop</code> is set)</dt> <dd> The JSON-encoded JWK of the private key used to sign the DPoP proofs and to which the provider binds the tokens (see <a href="oidc_login.html#oidc-login-dpop">How to Log in Users with OpenID Connect</a>). Passing a string to <code>dpop</code> sets this value. </dd> <dt>
+<code>dpop.algorithm</code> (default: <code>ES256</code>)</dt> <dd> The algorithm used to sign the DPoP proofs: <code>ES256</code>, <code>ES384</code>, <code>ES512</code>, <code>PS256</code>, <code>PS384</code>, <code>PS512</code>, <code>RS256</code>, <code>RS384</code> or <code>RS512</code>. </dd> <dt>
+<code>scope</code> (default: <code>['openid']</code>)</dt> <dd> The scopes of the authorization request, as a list or as a space-separated string. </dd> <dt>
+<code>user_data_source</code> (default: <code>userinfo</code>)</dt> <dd> Where to read the user claims from: <code>userinfo</code> fetches them from the UserInfo endpoint and <code>id_token</code> reads them from the validated ID token. </dd> <dt>
+<code>user_identifier_claim</code> (default: <code>sub</code>)</dt> <dd> The claim that contains the user identifier. <code>sub</code> is the only claim that OIDC guarantees to be stable and unique for each user. </dd> <dt>
+<code>check_path</code> (default: <code>/oidc/callback</code>)</dt> <dd> The path where the provider redirects users after authenticating them. You can also use a route name; in that case, no route is defined for it. </dd> <dt>
+<code>start_path</code> (default: <code>/oidc/start</code>)</dt> <dd> The path of the route that starts the flow by redirecting to the provider. You can also use a route name; in that case, no route is defined for it. </dd> <dt>
+<code>enable_end_session</code> (default: <code>false</code>)</dt> <dd> Whether logging out also redirects the user to the <code>end_session_endpoint</code> of the provider (RP-Initiated Logout). </dd> <dt>
+<code>post_logout_redirect_path</code> (default: <code>/</code>)</dt> <dd> The path or route name of your application where the provider redirects users after RP-Initiated Logout. It's sent as <code>post_logout_redirect_uri</code>; set it to <code>null</code> to not send it. It's ignored unless <code>enable_end_session</code> is <code>true</code>. </dd> <dt>
+<code>backchannel_logout.path</code> (default: <code>/oidc/backchannel-logout</code>)</dt> <dd> The path of the route that receives the logout tokens sent by the provider (Back-Channel Logout). Setting <code>backchannel_logout</code> to <code>true</code> enables this feature with the default values. </dd> <dt>
+<code>backchannel_logout.cache</code> (default: <code>cache.security</code>)</dt> <dd> The id of the cache pool that stores the ended sessions. </dd> <dt>
+<code>backchannel_logout.lifetime</code> (default: <code>86400</code>)</dt> <dd> For how many seconds an ended session is remembered. </dd> <dt>
+<code>refresh_access_token.enabled</code> (default: <code>false</code>)</dt> <dd> Whether to renew the access token automatically, using the refresh token, before it expires. </dd> <dt>
+<code>refresh_access_token.leeway</code> (default: <code>30</code>)</dt> <dd> How many seconds before its expiration the access token is renewed. </dd> <dt>
+<code>id_token_signature.required</code> (default: <code>true</code>)</dt> <dd> Whether to verify the signature of the ID token using the keys published by the provider. </dd> <dt>
+<code>id_token_signature.algorithms</code> (default: <code>['RS256']</code>)</dt> <dd> The signature algorithms accepted for the ID token. </dd> <dt>
+<code>id_token_signature.enforce_key_usage_verification</code> (default: <code>true</code>)</dt> <dd> Whether to only use the keys that the provider designates for signing to verify the ID token. </dd> <dt>
+<code>pkce.enabled</code> (default: <code>true</code>)</dt> <dd> Whether to protect the authorization code with PKCE. </dd> <dt>
+<code>pkce.method</code> (default: <code>S256</code>)</dt> <dd> The PKCE code challenge method: <code>S256</code> or <code>plain</code>. </dd> <dt>
+<code>max_age</code> (no default value)</dt> <dd> The maximum time, in seconds, since the user last authenticated in the provider. When set, it's sent as the <code>max_age</code> authorization parameter and checked against the <code>auth_time</code> claim of the ID token. </dd> <dt>
+<code>authorization_params</code> (default: <code>[]</code>)</dt> <dd> Additional parameters of the authorization request, such as <code>prompt</code> or <code>login_hint</code>. </dd> <dt>
+<code>discovery_cache_ttl</code> (default: <code>3600</code>)</dt> <dd> For how many seconds the discovery document is cached. It's also used for the keys of the provider when it doesn't advertise their lifetime. </dd> <dt>
+<code>allowed_time_drift</code> (default: <code>0</code>)</dt> <dd> The clock skew, in seconds, allowed when validating the time claims of the ID token. </dd> </dl> <p>This authenticator also accepts the options shared by all firewall authenticators: <code>success_handler</code> and <code>failure_handler</code> (to replace the default handlers with your own services), and <code>login_path</code>, <code>default_target_path</code>, <code>always_use_default_target_path</code>, <code>target_path_parameter</code>, <code>use_referer</code>, <code>failure_path</code> and <code>failure_path_parameter</code> (to configure the default handlers), as explained in <a href="../reference/configuration/security.html#reference-security-firewall-form-login">Security Configuration Reference (SecurityBundle)</a>.</p>     <div> This work, including the code samples, is licensed under a <a rel="license" href="https://creativecommons.org/licenses/by-sa/3.0/">Creative Commons BY-SA 3.0</a> license. </div><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; 2004&ndash;2026 Fabien Potencier<br>Licensed under the Creative Commons Attribution-ShareAlike 3.0 Unported License.<br>
+    <a href="https://symfony.com/doc/current/security/oidc_login.html" class="_attribution-link">https://symfony.com/doc/current/security/oidc_login.html</a>
+  </p>
+</div>

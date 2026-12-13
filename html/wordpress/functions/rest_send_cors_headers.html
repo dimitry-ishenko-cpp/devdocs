@@ -1,10 +1,31 @@
-<h1 class="wp-block-wporg-code-reference-title">rest_send_cors_headers( <span class="arg-type">mixed</span> <span class="arg-name">$value</span> ): <span class="return-type">mixed</span>
+<h1 class="wp-block-wporg-code-reference-title">rest_send_cors_headers( <span class="arg-type">mixed</span> <span class="arg-name">$value</span>, <span class="arg-type">WP_HTTP_Response|null</span> <span class="arg-name">$result</span> = <code class="arg-default">null</code>, <span class="arg-type">WP_REST_Request|null</span> <span class="arg-name">$request</span> = <code class="arg-default">null</code>, <span class="arg-type">WP_REST_Server|null</span> <span class="arg-name">$server</span> = <code class="arg-default">null</code> ): <span class="return-type">mixed</span>
 </h1> <section><p>Sends Cross-Origin Resource Sharing headers with API requests.</p> </section> <section><h2 id="parameters">Parameters</h2> <dl>
 <dt>
-<code>$value</code><span class="type"><span class="mixed">mixed</span></span><span class="required">required</span>
+<code>$value</code><span class="type">mixed</span><span class="required">required</span>
 </dt>
 <dd><div class="desc"><span class="description">Response data.</span></div></dd>
-</dl></section> <section><h2 id="return">Return</h2> <span class="return-type">mixed</span> Response data.</section> <section><h2 id="source">Source</h2> <pre class="wp-block-code" data-start="788" aria-label="Function source code" data-language="php"><code id="wporg-source-code" lang="php" class="language-php line-numbers">function rest_send_cors_headers( $value ) {
+<dt>
+<code>$result</code><span class="type"><a href="../classes/wp_http_response.html" rel="class">WP_HTTP_Response</a>|null</span><span class="required">optional</span>
+</dt>
+<dd>
+<div class="desc"><span class="description">Result to send to the client. </span></div>
+<p class="default">Default:<code>null</code></p>
+</dd>
+<dt>
+<code>$request</code><span class="type"><a href="../classes/wp_rest_request.html" rel="class">WP_REST_Request</a>|null</span><span class="required">optional</span>
+</dt>
+<dd>
+<div class="desc"><span class="description">The request in context. </span></div>
+<p class="default">Default:<code>null</code></p>
+</dd>
+<dt>
+<code>$server</code><span class="type"><a href="../classes/wp_rest_server.html" rel="class">WP_REST_Server</a>|null</span><span class="required">optional</span>
+</dt>
+<dd>
+<div class="desc"><span class="description">The server instance. </span></div>
+<p class="default">Default:<code>null</code></p>
+</dd>
+</dl></section> <section><h2 id="return">Return</h2> <span class="return-type">mixed</span> Response data.</section> <section><h2 id="source">Source</h2> <pre class="wp-block-code" data-start="829" aria-label="Function source code" data-language="php"><code id="wporg-source-code" lang="php" class="language-php line-numbers">function rest_send_cors_headers( $value, $result = null, $request = null, $server = null ) {
 	$origin = get_http_origin();
 
 	if ( $origin ) {
@@ -12,10 +33,93 @@
 		if ( 'null' !== $origin ) {
 			$origin = sanitize_url( $origin );
 		}
-		header( 'Access-Control-Allow-Origin: ' . $origin );
-		header( 'Access-Control-Allow-Methods: OPTIONS, GET, POST, PUT, PATCH, DELETE' );
-		header( 'Access-Control-Allow-Credentials: true' );
-		header( 'Vary: Origin', false );
+
+		/*
+		 * Send through the server when serving a REST request. A direct call without one
+		 * sends the headers itself, so that it does not set up the REST server.
+		 */
+		if ( ! $server instanceof WP_REST_Server ) {
+			$server = null;
+		}
+		$send_header = static function ( string $key, string $header_value ) use ( $server ): void {
+			if ( $server ) {
+				$server-&gt;send_header( $key, $header_value );
+			} elseif ( ! headers_sent() ) {
+				header( "{$key}: {$header_value}" );
+			}
+		};
+
+		$send_header( 'Access-Control-Allow-Origin', $origin );
+
+		/*
+		 * The response's own headers have already been sent, and header() replaces them,
+		 * so seed the list from any value the response set rather than discarding it.
+		 */
+		$response_headers = ( $result instanceof WP_HTTP_Response ) ? $result-&gt;get_headers() : array();
+		$response_headers = array_change_key_case( $response_headers );
+
+		/**
+		 * Parses a list of methods, keeping only syntactically valid method tokens (RFC 9110, section 9.1).
+		 *
+		 * @phpstan-var Closure(mixed): list&lt;non-empty-string&gt; $parse_methods
+		 */
+		$parse_methods = static function ( $methods ): array {
+			if ( is_array( $methods ) ) {
+				// Join the entries so that each one is split like a string value, as in array( 'GET, POST' ).
+				$methods = implode( ',', array_filter( $methods, 'is_string' ) );
+			} elseif ( ! is_string( $methods ) ) {
+				return array();
+			}
+			$methods = preg_grep( '/^[!#$%&amp;\'*+.^_`|~0-9A-Za-z-]+$/D', array_unique( wp_parse_list( $methods ) ) );
+			return is_array( $methods ) ? array_values( $methods ) : array();
+		};
+
+		// Fall back to the default list when the response names no valid methods.
+		$allow_methods = $parse_methods( $response_headers['access-control-allow-methods'] ?? null );
+		if ( empty( $allow_methods ) ) {
+			$allow_methods = array( 'OPTIONS', 'GET', 'POST', 'PUT', 'PATCH', 'DELETE' );
+		}
+
+		/**
+		 * Filters the list of HTTP methods advertised to REST API CORS requests.
+		 *
+		 * The allowed methods are passed to the browser to specify which methods
+		 * may be used in a cross-origin request to the REST API. The list is a
+		 * fixed default and is not derived from the registered routes, so a site
+		 * serving routes that accept other methods can advertise them here.
+		 *
+		 * If the response already set its own `Access-Control-Allow-Methods` header
+		 * naming valid methods, `$allow_methods` is those methods instead of the default list.
+		 * Entries that are not valid method tokens are dropped, and an empty list
+		 * omits the header. A value that is neither an array nor a string is ignored.
+		 *
+		 * @since 7.2.0
+		 *
+		 * @param string[]             $allow_methods The list of HTTP methods to allow.
+		 * @param WP_REST_Request|null $request       The request in context, if available.
+		 */
+		$filtered_methods = apply_filters( 'rest_allowed_cors_methods', $allow_methods, $request instanceof WP_REST_Request ? $request : null );
+
+		// Keep the unfiltered list for a callback that does not return one, rather than omitting the header.
+		if ( is_array( $filtered_methods ) || is_string( $filtered_methods ) ) {
+			$allow_methods = $parse_methods( $filtered_methods );
+		}
+
+		if ( ! empty( $allow_methods ) ) {
+			$send_header( 'Access-Control-Allow-Methods', implode( ', ', $allow_methods ) );
+		} elseif ( $server ) {
+			// Remove a value the response already sent.
+			$server-&gt;remove_header( 'Access-Control-Allow-Methods' );
+		} elseif ( ! headers_sent() ) {
+			header_remove( 'Access-Control-Allow-Methods' );
+		}
+
+		$send_header( 'Access-Control-Allow-Credentials', 'true' );
+
+		// WP_REST_Server::send_header() replaces a header, and Vary must be appended to.
+		if ( ! headers_sent() ) {
+			header( 'Vary: Origin', false );
+		}
 	} elseif ( ! headers_sent() &amp;&amp; 'GET' === $_SERVER['REQUEST_METHOD'] &amp;&amp; ! is_user_logged_in() ) {
 		header( 'Vary: Origin', false );
 	}
@@ -23,15 +127,25 @@
 	return $value;
 }
 </code></pre>
-<p class="wporg-dot-link-list"><a href="https://developer.wordpress.org/reference/files/wp-includes/rest-api.php/">View all references</a> <a href="https://core.trac.wordpress.org/browser/tags/7.0/src/wp-includes/rest-api.php#L788">View on Trac</a> <a href="https://github.com/WordPress/wordpress-develop/blob/7.0/src/wp-includes/rest-api.php#L788-L805">View on GitHub</a></p></section>  <section><h2 id="changelog">Changelog</h2> <section style="margin-top:var(--wp--preset--spacing--20)"><figure class="wp-block-table "><table>
+<p class="wporg-dot-link-list"><a href="https://developer.wordpress.org/reference/file/wp-includes/rest-api.php/">View all references</a> <a href="https://core.trac.wordpress.org/browser/tags/7.2/src/wp-includes/rest-api.php#L829">View on Trac</a> <a href="https://github.com/WordPress/wordpress-develop/blob/7.2/src/wp-includes/rest-api.php#L829-L929">View on GitHub</a></p></section> <section><h2 id="hooks">Hooks</h2> <dl>
+<dt class="wp-block-wporg-code-reference-title has-normal-font-size"><a href="../hooks/rest_allowed_cors_methods.html"><span class="hook-func">apply_filters</span>( ‘rest_allowed_cors_methods’, <nobr><span class="arg-type">string[]</span> <span class="arg-name">$allow_methods</span></nobr>, <nobr><span class="arg-type">WP_REST_Request|null</span> <span class="arg-name">$request</span></nobr> )</a></dt>
+<dd>
+<p>Filters the list of HTTP methods advertised to REST API CORS requests.</p> </dd>
+</dl></section>  <section><h2 id="changelog">Changelog</h2> <section style="margin-top:var(--wp--preset--spacing--20)"><figure class="wp-block-table "><table>
 <thead><tr>
 <th scope="col">Version</th>
 <th scope="col">Description</th>
 </tr></thead>
-<tbody><tr class="">
+<tbody>
+<tr class="">
+<td><a href="https://developer.wordpress.org/reference/since/7.2.0/">7.2.0</a></td>
+<td><span class="since-description">Added the <code>$result</code>, <code>$request</code>, and <code>$server</code> parameters and the <code>rest_allowed_cors_methods</code> filter.</span></td>
+</tr>
+<tr class="">
 <td><a href="https://developer.wordpress.org/reference/since/4.4.0/">4.4.0</a></td>
 <td>Introduced.</td>
-</tr></tbody>
+</tr>
+</tbody>
 </table></figure></section> </section><div class="_attribution">
   <p class="_attribution-p">
     &copy; 2003&ndash;2026 WordPress Foundation<br>Licensed under the GNU GPLv2+ License.<br>

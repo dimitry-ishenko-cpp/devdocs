@@ -1,0 +1,105 @@
+<h1>Worker Row Models Guide (Experimental)</h1>
+<blockquote><p>⚠️ <strong>Experimental.</strong> The <code>experimental-worker-plugin</code> entry point is a proof of concept shipped for feedback. Its API may change or be removed in any release, and it is intentionally excluded from the stable API surface. It is probably only suitable for extreme use cases: as a rough starting point, do not reach for it unless you are processing <strong>100,000+ rows on the client</strong>. Most tables at that scale are better served by server-side processing (<code>manual*</code> options), pagination, and virtualization first.</p></blockquote>
+<h2 id="what-it-does">What It Does</h2>
+<p>The worker plugin moves the expensive row model stages (filtering, grouping with aggregation, and sorting) into a dedicated Web Worker, so heavy recomputation never blocks the main thread. Your table code stays almost identical to a normal table: no <code>manual*</code> flags and no <code>postMessage</code> calls. The worker runs a headless "shadow table" with the real row model pipeline, and posts back compact results (transferable index permutations, or serialized row trees when grouping is active). While a recomputation is in flight the table keeps rendering its previous rows, then updates when the result lands.</p>
+<h2 id="when-to-consider-it">When To Consider It</h2>
+<ul>
+<li>The full dataset lives on the client (local-first apps, offline caches, analytics grids) and cannot be processed on a server.</li>
+<li>Row count times comparator cost exceeds a frame budget: roughly 100k+ rows for basic sorts, or fewer with expensive custom filter/sort functions.</li>
+<li>The UI must stay interactive during recomputation (filter-as-you-type, virtualized scrolling, animations).</li>
+</ul>
+<p>If your data is server-paginated, or client-side processing finishes in a few milliseconds, this plugin only adds complexity.</p>
+<h2 id="quick-start">Quick Start</h2>
+<p>Three pieces are required. First, a shared module that both threads import. Everything in it must be thread-portable: <code>accessorKey</code> columns (or accessors defined in the module), functions from the <code>sortFns</code>/<code>filterFns</code>/<code>aggregationFns</code> registries, and no closures over app state.</p>
+<pre data-language="typescript">// tableConfig.ts (imported by BOTH the app and the worker)
+import {
+  columnFilteringFeature,
+  createColumnHelper,
+  createFilteredRowModel,
+  createPaginatedRowModel,
+  createSortedRowModel,
+  filterFns,
+  rowPaginationFeature,
+  rowSortingFeature,
+  sortFns,
+  tableFeatures,
+} from '@tanstack/react-table'
+import { workerRowModelsFeature } from '@tanstack/react-table/experimental-worker-plugin'
+
+export const sharedFeatures = tableFeatures({
+  rowSortingFeature,
+  columnFilteringFeature,
+  rowPaginationFeature,
+  workerRowModelsFeature,
+  // these sync row models run inside the worker's shadow table
+  filteredRowModel: createFilteredRowModel(),
+  sortedRowModel: createSortedRowModel(),
+  paginatedRowModel: createPaginatedRowModel(), // pagination stays on main
+  sortFns,
+  filterFns,
+})
+
+const columnHelper = createColumnHelper&lt;typeof sharedFeatures, Person&gt;()
+export const columns = columnHelper.columns([
+  /* accessorKey columns, named fns, custom fns declared in this module */
+])</pre>
+<p>Second, a worker entry file. This is the entire worker:</p>
+<pre data-language="typescript">// table.worker.ts
+import { initTableWorker } from '@tanstack/react-table/experimental-worker-plugin'
+import { columns, sharedFeatures } from './tableConfig'
+
+initTableWorker({ features: sharedFeatures, columns })</pre>
+<p>Third, swap the offloaded stages for worker-backed ones in your app. The <code>new Worker(new URL(...))</code> expression must live in your code so your bundler can discover and bundle the worker file:</p>
+<pre data-language="typescript">// App.tsx
+import {
+  createTableWorker,
+  createWorkerRowModel,
+} from '@tanstack/react-table/experimental-worker-plugin'
+import { columns, sharedFeatures } from './tableConfig'
+
+const tableWorker = createTableWorker({
+  createWorker: () =&gt;
+    new Worker(new URL('./table.worker.ts', import.meta.url), {
+      type: 'module',
+    }),
+})
+
+const features: typeof sharedFeatures = {
+  ...sharedFeatures,
+  filteredRowModel: createWorkerRowModel(tableWorker, 'filtered'),
+  sortedRowModel: createWorkerRowModel(tableWorker, 'sorted'),
+}
+
+// then a completely normal table:
+const table = useTable({ features, columns, data })</pre>
+<p>Read <code>table.state.workerRowModels.isPending</code> for a loading indicator; <code>lastComputeMs</code> and <code>lastRoundTripMs</code> on the same slice expose timings. When results arrive, re-renders flow through the standard table state mechanism.</p>
+<p>The plugin entry is available from every framework adapter (<code>@tanstack/react-table/experimental-worker-plugin</code>, <code>@tanstack/octane-table/experimental-worker-plugin</code>, <code>@tanstack/vue-table/experimental-worker-plugin</code>, and so on) as well as <code>@tanstack/table-core/experimental-worker-plugin</code>, and it is fully tree-shakable: apps that never import it ship none of it.</p>
+<h2 id="offloadable-stages-and-composition">Offloadable Stages and Composition</h2>
+<p><code>createWorkerRowModel(tableWorker, stage)</code> accepts <code>'filtered'</code>, <code>'grouped'</code>, <code>'sorted'</code>, or <code>'expanded'</code>. All stages on a table share one worker and one round trip per state change, and stages whose inputs did not change are skipped entirely.</p>
+<p>Offloaded stages must form a contiguous prefix of the pipeline (filtered, then grouped, then sorted, then expanded). Offloading <code>filtered</code> alone is fine because downstream sync stages consume it normally, but offloading <code>sorted</code> while filtering runs on the main thread would silently bypass the filter. A dev-mode warning fires on mismatches. In practice: never offload <code>expanded</code> (it changes on every toggle), and keep pagination on the main thread (it only slices the current page).</p>
+<h2 id="constraints-and-behavior">Constraints and Behavior</h2>
+<ul>
+<li>
+<strong>Flat source data only</strong> for now (no <code>getSubRows</code>).</li>
+<li>
+<strong>Table options that affect processing</strong> (a custom <code>globalFilterFn</code>, for example) must be passed to <code>initTableWorker</code> in the shared config, not just to your table hook.</li>
+<li>
+<strong>Grouping aggregates</strong> require both <code>rowAggregationFeature</code> and <code>columnGroupingFeature</code> in the shared feature set. They are computed eagerly in the worker, but only for columns with an explicit <code>aggregationFn</code> or <code>aggregatedCell</code>; group-row <code>getValue()</code> for other columns returns <code>undefined</code>.</li>
+<li>
+<strong>Multiple aggregation results</strong> are transferred as keyed objects. Custom aggregation results must be supported by the browser's structured-clone algorithm.</li>
+<li>
+<strong>Grand totals and caller-selected row totals</strong> from <code>column.getAggregationValue(options?)</code> run on the main thread. The worker currently offloads row-model stages, not arbitrary aggregation requests.</li>
+<li>
+<strong>SSR</strong> works out of the box: on the server (no <code>Worker</code> global) the table renders unprocessed rows, and the client takes over after hydration.</li>
+<li>
+<strong>If the worker fails</strong> to load or throws, the plugin logs an error, keeps the last results on screen, and stops updating; un-resulted stages fall back to their pre-stage models.</li>
+<li>
+<strong>Nothing terminates the worker automatically</strong> yet. <code>tableWorker.terminate()</code> exists as a manual escape hatch and self-heals on the next read.</li>
+<li>Row selection, expansion, and pagination are main-thread state and unaffected by the plugin. Selection over very large groups still scales with row count on the main thread.</li>
+</ul>
+<p>See the <a href="https://tanstack.com/table/latest/docs/framework/react/examples/web-worker-row-models">Web Worker Row Models example</a> for a complete SSR app with sorting, filtering, grouping with aggregates, and row selection.</p><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; 2021-present Tanner Linsley<br>Licensed under the MIT License.<br>
+    <a href="https://tanstack.com/table/latest/docs/guide/worker-row-models" class="_attribution-link">https://tanstack.com/table/latest/docs/guide/worker-row-models</a>
+  </p>
+</div>

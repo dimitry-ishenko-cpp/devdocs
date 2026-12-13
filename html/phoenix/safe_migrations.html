@@ -1,0 +1,651 @@
+<div id="top-content"> <div class="heading-with-actions top-heading"> <h1>Safe Ecto Migrations</h1>  <a href="https://github.com/elixir-ecto/ecto_sql/blob/v3.15.0/guides/safe_migrations.md#L1" title="View Source" class="source" rel="help nofollow">Source</a> </div> <p>A guide on common migration recipes and how to avoid trouble.</p>
+<h2 id="quick-reference" class="section-heading">
+<span class="text">Quick Reference</span>
+</h2>
+<table>
+<thead><tr>
+<th style="text-align: left;">Operation</th>
+<th style="text-align: left;">Risk</th>
+<th style="text-align: left;">Safe Approach</th>
+</tr></thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><a href="#adding-an-index">Adding an index</a></td>
+<td style="text-align: left;">Blocks writes</td>
+<td style="text-align: left;">Use <code class="inline">concurrently: true</code> and disable transactions</td>
+</tr>
+<tr>
+<td style="text-align: left;"><a href="#dropping-an-index">Dropping an index</a></td>
+<td style="text-align: left;">Postgres blocks reads and writes</td>
+<td style="text-align: left;">Use <code class="inline">concurrently: true</code> in Postgres; recent MySQL keeps the table available</td>
+</tr>
+<tr>
+<td style="text-align: left;"><a href="#adding-a-reference-or-foreign-key">Adding a reference or foreign key</a></td>
+<td style="text-align: left;">Blocks writes on both tables</td>
+<td style="text-align: left;">Use <code class="inline">validate: false</code>, then validate separately</td>
+</tr>
+<tr>
+<td style="text-align: left;"><a href="#adding-a-column-with-a-default-value">Adding a column with a default value</a></td>
+<td style="text-align: left;">Volatile or expression defaults may rewrite the table</td>
+<td style="text-align: left;">Constant defaults are fast on recent Postgres/MySQL; otherwise add the column first, then set the default</td>
+</tr>
+<tr>
+<td style="text-align: left;"><a href="#changing-a-columns-default-value">Changing a column's default value</a></td>
+<td style="text-align: left;">Using <code class="inline">modify/3</code> can force an unnecessary type change</td>
+<td style="text-align: left;">Use raw SQL to change only the default</td>
+</tr>
+<tr>
+<td style="text-align: left;"><a href="#changing-the-type-of-a-column">Changing the type of a column</a></td>
+<td style="text-align: left;">Table rewrite</td>
+<td style="text-align: left;">Create a new column, migrate data, swap reads, drop the old column</td>
+</tr>
+<tr>
+<td style="text-align: left;"><a href="#removing-a-column">Removing a column</a></td>
+<td style="text-align: left;">Query failures</td>
+<td style="text-align: left;">Remove it from the schema first, then drop it</td>
+</tr>
+<tr>
+<td style="text-align: left;"><a href="#renaming-a-column">Renaming a column</a></td>
+<td style="text-align: left;">Query failures</td>
+<td style="text-align: left;">Prefer renaming the schema field and using <code class="inline">source:</code>
+</td>
+</tr>
+<tr>
+<td style="text-align: left;"><a href="#renaming-a-table">Renaming a table</a></td>
+<td style="text-align: left;">Query failures</td>
+<td style="text-align: left;">Prefer renaming the schema module instead</td>
+</tr>
+<tr>
+<td style="text-align: left;"><a href="#adding-a-check-constraint">Adding a check constraint</a></td>
+<td style="text-align: left;">Full table scan</td>
+<td style="text-align: left;">Create with <code class="inline">validate: false</code>, then validate separately</td>
+</tr>
+<tr>
+<td style="text-align: left;"><a href="#setting-not-null-on-an-existing-column">Setting NOT NULL on an existing column</a></td>
+<td style="text-align: left;">Postgres requires a full table scan</td>
+<td style="text-align: left;">Use a check constraint, validate it, then add <code class="inline">NOT NULL</code>
+</td>
+</tr>
+<tr>
+<td style="text-align: left;"><a href="#adding-a-json-column">Adding a JSON column</a></td>
+<td style="text-align: left;">
+<code class="inline">SELECT DISTINCT</code> errors in Postgres</td>
+<td style="text-align: left;">Use <code class="inline">:jsonb</code> instead of <code class="inline">:json</code>
+</td>
+</tr>
+<tr>
+<td style="text-align: left;"><a href="#removing-or-replacing-a-postgresql-enum-value">Removing or replacing a PostgreSQL enum value</a></td>
+<td style="text-align: left;">Removing a value requires replacing the type</td>
+<td style="text-align: left;">Rename directly with <code class="inline">RENAME VALUE</code> when renaming; otherwise phase app changes, backfill, then replace the type</td>
+</tr>
+<tr>
+<td style="text-align: left;"><a href="#adding-a-postgresql-extension">Adding a PostgreSQL extension</a></td>
+<td style="text-align: left;">Privilege or extension-specific install requirements</td>
+<td style="text-align: left;">Use <code class="inline">IF NOT EXISTS</code>; disable transactions only if the extension requires it</td>
+</tr>
+</tbody>
+</table>
+<h2 id="all-scenarios" class="section-heading">
+<span class="text">All Scenarios</span>
+</h2>
+<p>The biggest factor in all the scenarios below is <strong>scale</strong>. For 1 million records in tables, you may lock writes to the table when creating the column for milliseconds which could be acceptable for you. However, once your table has 100+ million records, the difference becomes seconds which is more likely to be felt and cause timeouts. Therefore, err on the side of safety, but <strong>always benchmark for your own database</strong>. Also consider the hardware the database is running: for example, a Raspberry Pi 2B on a microSD will run much slower.</p>
+<h2 id="adding-an-index" class="section-heading">
+<span class="text">Adding an index</span>
+</h2>
+<p>Creating an index will <a rel="nofollow" href="https://www.postgresql.org/docs/current/sql-createindex.html">block writes</a> to the table in Postgres unless you use <code class="inline">CONCURRENTLY</code>.</p>
+<p>In recent MySQL/InnoDB versions, adding a secondary index is an <a rel="nofollow" href="https://dev.mysql.com/doc/refman/8.4/en/innodb-online-ddl-operations.html">online DDL operation</a> that permits concurrent DML. <code class="inline">FULLTEXT</code> and <code class="inline">SPATIAL</code> indexes have additional caveats.</p>
+<h3 id="bad" class="section-heading">
+<span class="text">Bad</span>
+</h3>
+<pre data-language="elixir">def change do
+  create index("posts", [:slug])
+
+  # This obtains a ShareLock on "posts" which will block writes to the table
+end</pre>
+<h3 id="good" class="section-heading">
+<span class="text">Good</span>
+</h3>
+<p>With Postgres, instead create the index concurrently which does not block writes. There are two options:</p>
+<p><strong>Option 1</strong></p>
+<p><a href="ecto.adapters.postgres.html#module-migration-options">Configure the Repo to use advisory locks</a> for locking migrations while running. Advisory locks are application-controlled database-level locks, and EctoSQL since v3.9.0 provides an option to use this type of lock. This is the safest option as it avoids the trade-off in Option 2.</p>
+<p>Disable the DDL transaction in the migration to avoid a database transaction which is not compatible with <code class="inline">CONCURRENTLY</code> database operations.</p>
+<pre data-language="elixir"># in config/config.exs
+config :my_app, MyApp.Repo, migration_lock: :pg_advisory_lock
+
+# in the migration
+@disable_ddl_transaction true
+
+def change do
+  create index("posts", [:slug], concurrently: true)
+end</pre>
+<p>If you're using Phoenix, you will likely need to disable the migration lock in the CheckRepoStatus plug during dev to avoid hitting and waiting on the advisory lock with concurrent web processes. You can do this by adding <code class="inline">migration_lock: false</code> to the CheckRepoStatus plug in your <code class="inline">MyAppWeb.Endpoint</code>.</p>
+<p><strong>Option 2</strong></p>
+<p>Disable the DDL transaction and the migration lock for the migration. By default, EctoSQL with Postgres will run migrations with a DDL transaction and a migration lock which also (by default) uses another transaction. You must disable both of these database transactions to use <code class="inline">CONCURRENTLY</code>. However, disabling the migration lock will allow competing nodes to try to run the same migration at the same time (eg, in a multi-node Kubernetes environment that runs migrations before startup). Therefore, some nodes may fail startup for a variety of reasons.</p>
+<pre data-language="elixir">@disable_ddl_transaction true
+@disable_migration_lock true
+
+def change do
+  create index("posts", [:slug], concurrently: true)
+end</pre>
+<p>For either option chosen, the migration may still take a while to run, but reads and updates to rows will continue to work. For example, for 100,000,000 rows it took 165 seconds to add run the migration, but SELECTS and UPDATES could occur while it was running.</p>
+<p><strong>Do not have other changes in the same migration</strong>; only create the index concurrently and separate other changes to later migrations.</p>
+<h2 id="dropping-an-index" class="section-heading">
+<span class="text">Dropping an index</span>
+</h2>
+<p>In Postgres, dropping an index blocks reads and writes while acquiring an <code class="inline">ACCESS EXCLUSIVE</code> lock.</p>
+<p>In recent MySQL/InnoDB versions, dropping a secondary index is an online operation that keeps the table available for reads and writes.</p>
+<h3 id="bad-1" class="section-heading">
+<span class="text">Bad</span>
+</h3>
+<pre data-language="elixir">def change do
+  drop index("posts", [:slug])
+  # Acquires ACCESS EXCLUSIVE lock, blocking all reads and writes
+end</pre>
+<h3 id="good-1" class="section-heading">
+<span class="text">Good</span>
+</h3>
+<p>Drop the index concurrently to avoid blocking reads and writes:</p>
+<pre data-language="elixir">@disable_ddl_transaction true
+@disable_migration_lock true
+
+def change do
+  drop index("posts", [:slug], concurrently: true)
+end</pre>
+<p>Or with advisory locks (preferred):</p>
+<pre data-language="elixir"># in config/config.exs
+config MyApp.Repo, migration_lock: :pg_advisory_lock
+
+# in the migration
+@disable_ddl_transaction true
+
+def change do
+  drop index("posts", [:slug], concurrently: true)
+end</pre>
+<section role="note" class="admonition info"><h4 class="admonition-title info">Note</h4>
+<p>Like creating indexes concurrently, dropping concurrently cannot be done inside a transaction. The same caveats about multi-node deployments apply.</p></section><h2 id="adding-a-reference-or-foreign-key" class="section-heading">
+<span class="text">Adding a reference or foreign key</span>
+</h2>
+<p>Adding a foreign key blocks writes on both tables.</p>
+<h3 id="bad-2" class="section-heading">
+<span class="text">Bad</span>
+</h3>
+<pre data-language="elixir">def change do
+  alter table("posts") do
+    add :group_id, references("groups")
+    # Obtains a ShareRowExclusiveLock which blocks writes on both tables
+  end
+end</pre>
+<h3 id="good-2" class="section-heading">
+<span class="text">Good</span>
+</h3>
+<p>In the first migration</p>
+<pre data-language="elixir">def change do
+  alter table("posts") do
+    add :group_id, references("groups", validate: false)
+    # Obtains a ShareRowExclusiveLock which blocks writes on both tables.
+  end
+end</pre>
+<p>In the second migration</p>
+<pre data-language="elixir">def change do
+  execute "ALTER TABLE posts VALIDATE CONSTRAINT group_id_fkey", ""
+  # Obtains a ShareUpdateExclusiveLock which doesn't block reads or writes
+end</pre>
+<section role="note" class="admonition info"><h4 class="admonition-title info">Note</h4>
+<p>The down migration is an empty string because PostgreSQL does not have an "unvalidate" operation for constraints. This is safe because validation only confirms existing data meets the constraint—it doesn't modify data. If you need to rollback, the constraint will remain validated, which has no negative impact.</p></section><p>These migrations can be in the same deployment, but make sure they are separate migrations.</p>
+<p><strong>Note on empty tables</strong>: when the table creating the referenced column is empty, you may be able to create the column and validate at the same time since the time difference would be milliseconds which may not be noticeable, no matter if you have 1 million or 100 million records in the referenced table.</p>
+<p><strong>Note on populated tables</strong>: the biggest difference depends on your scale. For 1 million records in both tables, you may lock writes to both tables when creating the column for milliseconds (you should benchmark for yourself) which could be acceptable for you. However, once your table has 100+ million records, the difference becomes seconds which is more likely to be felt and cause timeouts. The differentiating metric is the time that both tables are locked from writes. Therefore, err on the side of safety and separate constraint validation from referenced column creation when there is any data in the table.</p>
+<h2 id="adding-a-column-with-a-default-value" class="section-heading">
+<span class="text">Adding a column with a default value</span>
+</h2>
+<p>On PostgreSQL 11+ and recent MySQL/InnoDB versions, adding a column with a constant or literal default is usually a fast metadata change. The main remaining hazards are volatile or expression defaults in Postgres, and MySQL cases where the table cannot use its online DDL fast path.</p>
+<h3 id="caveats" class="section-heading">
+<span class="text">Caveats</span>
+</h3>
+<p>Note: A constant default is generally safe in:</p>
+<ul>
+<li>
+<a rel="nofollow" href="https://www.postgresql.org/docs/release/11.0/">Postgres 11+</a>. Default applies to INSERT since 7.x, and UPDATE since 9.3.</li>
+<li>MySQL 8.0.12+</li>
+<li>MariaDB 10.3.2+</li>
+</ul>
+<p>The volatile-expression example below remains unsafe in Postgres.</p>
+<pre data-language="elixir">def change do
+  alter table("comments") do
+    add :approved, :boolean, default: false
+    # Safe on recent PostgreSQL/MySQL when the database can use its fast path,
+    # but older PostgreSQL versions and some table layouts may still rewrite.
+  end
+end</pre>
+<pre data-language="elixir">def change do
+  alter table("comments") do
+    add :some_timestamp, :utc_datetime, default: fragment("now()")
+    # A volatile value
+  end
+end</pre>
+<h3 id="good-3" class="section-heading">
+<span class="text">Good</span>
+</h3>
+<p>If you need a conservative approach that also works for older PostgreSQL versions, or you are using a volatile default, add the column first and then alter it to include the default.</p>
+<p>First migration:</p>
+<pre data-language="elixir">def change do
+  alter table("comments") do
+    add :approved, :boolean
+    # This took 0.27 milliseconds for 100 million rows with no fkeys,
+  end
+end</pre>
+<p>Second migration:</p>
+<pre data-language="elixir">def change do
+  execute "ALTER TABLE comments ALTER COLUMN approved SET DEFAULT false",
+          "ALTER TABLE comments ALTER COLUMN approved DROP DEFAULT"
+  # This took 0.28 milliseconds for 100 million rows with no fkeys,
+end</pre>
+<p>Note: we cannot use <a href="ecto.migration.html#modify/3"><code class="inline">Ecto.Migration.modify/3</code></a> here as it will include updating the column type as well unnecessarily, causing Postgres to rewrite the table.</p>
+<p>Schema change to read the new column:</p>
+<pre data-language="elixir">schema "comments" do
++ field :approved, :boolean, default: false
+end</pre>
+<section role="note" class="admonition info"><h4 class="admonition-title info">Note</h4>
+<p>The safe method will not materialize the default value on the column for existing rows because the default was not set when adding the column (avoiding a potential table lock so it can re-write it to <em>write</em> the default). This may affect your queries where you'd expect the value to now be set to your default but is actually <code class="inline">null</code>. However, the next <code class="inline">UPDATE</code> operation on the row will materialize the default, additionally Ecto will apply the default on the application side when reading the record. If you want to materialize the value, then you will need to consider <a href="backfilling_data.html">backfilling</a>.</p></section><h2 id="changing-a-column-s-default-value" class="section-heading">
+<span class="text">Changing a column's default value</span>
+</h2>
+<p>Changing only a column's default is typically a metadata change in PostgreSQL and MySQL. The real risk in Ecto is using <a href="ecto.migration.html#modify/3"><code class="inline">Ecto.Migration.modify/3</code></a>, which also restates the type.</p>
+<h3 id="bad-3" class="section-heading">
+<span class="text">Bad</span>
+</h3>
+<pre data-language="elixir">def change do
+  alter table("comments") do
+    # Previously, the default was `true`
+    modify :approved, :boolean, default: false
+    # This also restates the type, which can trigger unnecessary work.
+  end
+end</pre>
+<p>The issue is that we cannot use <a href="ecto.migration.html#modify/3"><code class="inline">Ecto.Migration.modify/3</code></a> as it will include updating the column type as well unnecessarily, causing Postgres to rewrite the table.</p>
+<h3 id="good-4" class="section-heading">
+<span class="text">Good</span>
+</h3>
+<p>Execute raw sql instead to alter the default:</p>
+<pre data-language="elixir">def change do
+  execute "ALTER TABLE comments ALTER COLUMN approved SET DEFAULT false",
+          "ALTER TABLE comments ALTER COLUMN approved SET DEFAULT true"
+  # This took 0.28 milliseconds for 100 million rows with no fkeys,
+end</pre>
+<section role="note" class="admonition info"><h4 class="admonition-title info">Note</h4>
+<p>This will not update the values of rows previously-set by the old default. This value has been materialized at the time of insert/update and therefore has no distinction between whether it was set by the column <code class="inline">DEFAULT</code> or set by the original operation.</p>
+<p>If you want to update the default of already-written rows, you must distinguish them somehow and modify them with a <a href="backfilling_data.html">backfill</a></p></section><h2 id="changing-the-type-of-a-column" class="section-heading">
+<span class="text">Changing the type of a column</span>
+</h2>
+<p>Changing the type of a column may cause the table to be rewritten. During this time, reads and writes are blocked in Postgres, and writes are blocked in MySQL and MariaDB.</p>
+<h3 id="bad-4" class="section-heading">
+<span class="text">Bad</span>
+</h3>
+<p>Safe in Postgres:</p>
+<ul>
+<li>increasing length on varchar or removing the limit</li>
+<li>changing varchar to text</li>
+<li>changing text to varchar with no length limit</li>
+<li>Postgres 9.2+ - increasing precision (NOTE: not scale) of decimal or numeric columns. eg, increasing 8,2 to 10,2 is safe. Increasing 8,2 to 8,4 is not safe.</li>
+<li>Postgres 9.2+ - changing decimal or numeric to be unconstrained</li>
+<li>Postgres 12+ - changing timestamp to timestamptz when session TZ is UTC</li>
+</ul>
+<p>Safe in MySQL/MariaDB:</p>
+<ul>
+<li>increasing length of varchar from &lt; 255 up to 255.</li>
+<li>increasing length of varchar from &gt; 255 up to max.</li>
+</ul>
+<pre data-language="elixir">def change do
+  alter table("posts") do
+    modify :my_column, :boolean, from: :text
+  end
+end</pre>
+<h3 id="good-5" class="section-heading">
+<span class="text">Good</span>
+</h3>
+<p>Take a phased approach:</p>
+<ol>
+<li>Create a new column</li>
+<li>In application code, write to both columns</li>
+<li>Backfill data from old column to new column</li>
+<li>In application code, move reads from old column to the new column</li>
+<li>In application code, remove old column from Ecto schemas.</li>
+<li>Drop the old column.</li>
+</ol>
+<h2 id="removing-a-column" class="section-heading">
+<span class="text">Removing a column</span>
+</h2>
+<p>If Ecto is still configured to read a column in any running instances of the application, then queries will fail when loading data into your structs. This can happen in multi-node deployments or if you start the application before running migrations.</p>
+<h3 id="bad-5" class="section-heading">
+<span class="text">Bad</span>
+</h3>
+<pre data-language="elixir"># Without a code change to the Ecto Schema
+
+def change do
+  alter table("posts") do
+    remove :no_longer_needed_column
+  end
+end</pre>
+<h3 id="good-6" class="section-heading">
+<span class="text">Good</span>
+</h3>
+<p>Safety can be assured if the application code is first updated to remove references to the column so it's no longer loaded or queried. Then, the column can safely be removed from the table.</p>
+<ol>
+<li>Deploy code change to remove references to the field.</li>
+<li>Deploy migration change to remove the column.</li>
+</ol>
+<p>First deployment:</p>
+<pre data-language="elixir"># First deploy, in the Ecto schema
+
+defmodule MyApp.Post do
+  schema "posts" do
+-   column :no_longer_needed_column, :text
+  end
+end</pre>
+<p>Second deployment:</p>
+<pre data-language="elixir">def change do
+  alter table("posts") do
+    remove :no_longer_needed_column
+  end
+end</pre>
+<h2 id="renaming-a-column" class="section-heading">
+<span class="text">Renaming a column</span>
+</h2>
+<p>Ask yourself: "Do I <em>really</em> need to rename a column?". Probably not, but if you must, read on and be aware it requires time and effort.</p>
+<p>If Ecto is configured to read a column in any running instances of the application, then queries will fail when loading data into your structs. This can happen in multi-node deployments or if you start the application before running migrations.</p>
+<p>There is a shortcut: Don't rename the database column, and instead rename the schema's field name and configure it to point to the database column.</p>
+<h3 id="bad-6" class="section-heading">
+<span class="text">Bad</span>
+</h3>
+<pre data-language="elixir"># In your schema
+schema "posts" do
+  field :summary, :text
+end
+
+
+# In your migration
+def change do
+  rename table("posts"), :title, to: :summary
+end</pre>
+<p>The time between your migration running and your application getting the new code may encounter trouble.</p>
+<h3 id="good-7" class="section-heading">
+<span class="text">Good</span>
+</h3>
+<p><strong>Strategy 1</strong></p>
+<p>Rename the field in the schema only, and configure it to point to the database column and keep the database column the same. Ensure all calling code relying on the old field name is also updated to reference the new field name.</p>
+<pre data-language="elixir">defmodule MyApp.MySchema do
+  use Ecto.Schema
+
+  schema "weather" do
+    field :temp_lo, :integer
+    field :temp_hi, :integer
+    field :precipitation, :float, source: :prcp
+    field :city, :string
+
+    timestamps(type: :naive_datetime_usec)
+  end
+end</pre>
+<pre data-language="elixir">## Update references in other parts of the codebase:
+   my_schema = Repo.get(MySchema, "my_id")
+-  my_schema.prcp
++  my_schema.precipitation</pre>
+<p><strong>Strategy 2</strong></p>
+<p>Take a phased approach and use a database view:</p>
+<ol>
+<li>In the same transaction: (1) Rename the table to a temporary name, (2) Create an updatable database view with the table's original name, selecting all of the table's columns as well as the renaming column selected again as the new name.</li>
+<li>In application code, change the field source to the new name</li>
+<li>In the same transaction: (1) Drop the database view, (2) Rename the database table back to the real name, (3) Rename the column to the new name</li>
+</ol>
+<p><strong>Strategy 3</strong></p>
+<p>Take a phased approach and physically rewrite the column:</p>
+<ol>
+<li>Create a new column</li>
+<li>In application code, write to both columns</li>
+<li>Backfill data from old column to new column</li>
+<li>In application code, move reads from old column to the new column</li>
+<li>In application code, remove old column from Ecto schemas.</li>
+<li>Drop the old column.</li>
+</ol>
+<h2 id="renaming-a-table" class="section-heading">
+<span class="text">Renaming a table</span>
+</h2>
+<p>Ask yourself: "Do I <em>really</em> need to rename a table?". Probably not, but if you must, read on and be aware it requires time and effort.</p>
+<p>If Ecto is still configured to read a table in any running instances of the application, then queries will fail when loading data into your structs. This can happen in multi-node deployments or if you start the application before running migrations.</p>
+<p>There is a shortcut: rename the schema only, and do not change the underlying database table name.</p>
+<h3 id="bad-7" class="section-heading">
+<span class="text">Bad</span>
+</h3>
+<pre data-language="elixir">def change do
+  rename table("posts"), to: table("articles")
+end</pre>
+<h3 id="good-8" class="section-heading">
+<span class="text">Good</span>
+</h3>
+<p><strong>Strategy 1</strong></p>
+<p>Rename the schema only and all calling code, and don't rename the table:</p>
+<pre data-language="elixir">- defmodule MyApp.Weather do
++ defmodule MyApp.Forecast do
+  use Ecto.Schema
+
+  schema "weather" do
+    field :temp_lo, :integer
+    field :temp_hi, :integer
+    field :precipitation, :float, source: :prcp
+    field :city, :string
+
+    timestamps(type: :naive_datetime_usec)
+  end
+end
+
+# and in calling code:
+- weather = MyApp.Repo.get(MyApp.Weather, "my_id")
++ forecast = MyApp.Repo.get(MyApp.Forecast, "my_id")</pre>
+<p><strong>Strategy 2</strong></p>
+<p>Take a phased approach and use a database view:</p>
+<p>For example, rename "weather" to "forecasts"</p>
+<ol>
+<li>Create an updatable database view of the table with the new name "forecasts"</li>
+<li>In application code, change the schema source to the updatable view "forecasts"</li>
+<li>In the same transaction: (1) drop the database view, (2) rename the database table to the intended name, eg "forecasts"</li>
+</ol>
+<p><strong>Strategy 3</strong></p>
+<p>Take a phased approach and physically rewrite the table:</p>
+<ol>
+<li>Create the new table. This should include creating new constraints (checks and foreign keys) that mimic behavior of the old table.</li>
+<li>In application code, write to both tables, continuing to read from the old table.</li>
+<li>Backfill data from old table to new table</li>
+<li>In application code, move reads from old table to the new table</li>
+<li>In application code, remove the old table from Ecto schemas.</li>
+<li>Drop the old table.</li>
+</ol>
+<h2 id="adding-a-check-constraint" class="section-heading">
+<span class="text">Adding a check constraint</span>
+</h2>
+<p>Adding a check constraint blocks reads and writes to the table in Postgres, and blocks writes in MySQL/MariaDB while every row is checked.</p>
+<h3 id="bad-8" class="section-heading">
+<span class="text">Bad</span>
+</h3>
+<pre data-language="elixir">def change do
+  create constraint("products", :price_must_be_positive, check: "price &gt; 0")
+  # Creating the constraint with validate: true (the default when unspecified)
+  # will perform a full table scan and acquires a lock preventing updates
+end</pre>
+<h3 id="good-9" class="section-heading">
+<span class="text">Good</span>
+</h3>
+<p>There are two operations occurring:</p>
+<ol>
+<li>Creating a new constraint for new or updating records</li>
+<li>Validating the new constraint for existing records</li>
+</ol>
+<p>If these commands are happening at the same time, it obtains a lock on the table as it validates the entire table and fully scans the table. To avoid this full table scan, we can separate the operations.</p>
+<p>In one migration:</p>
+<pre data-language="elixir">def change do
+  create constraint("products", :price_must_be_positive, check: "price &gt; 0", validate: false)
+  # Setting validate: false will prevent a full table scan, and therefore
+  # commits immediately.
+end</pre>
+<p>In the next migration:</p>
+<pre data-language="elixir">def change do
+  execute "ALTER TABLE products VALIDATE CONSTRAINT price_must_be_positive", ""
+  # Acquires SHARE UPDATE EXCLUSIVE lock, which allows updates to continue
+end</pre>
+<p>These can be in the same deployment, but ensure there are 2 separate migrations.</p>
+<h2 id="setting-not-null-on-an-existing-column" class="section-heading">
+<span class="text">Setting NOT NULL on an existing column</span>
+</h2>
+<p>In Postgres, setting NOT NULL on an existing column requires scanning the table and can block concurrent updates while every row is checked. Recent MySQL/InnoDB versions permit concurrent DML for many NOT NULL changes, though the operation may still rebuild the table.</p>
+<p>Just like the Adding a check constraint scenario, there are two operations occurring:</p>
+<ol>
+<li>Creating a new constraint for new or updating records</li>
+<li>Validating the new constraint for existing records</li>
+</ol>
+<p>To avoid the full table scan, we can separate these two operations.</p>
+<h3 id="bad-9" class="section-heading">
+<span class="text">Bad</span>
+</h3>
+<pre data-language="elixir">def change do
+  alter table("products") do
+    modify :active, :boolean, null: false
+  end
+end</pre>
+<h3 id="good-10" class="section-heading">
+<span class="text">Good</span>
+</h3>
+<p>Add a check constraint without validating it, backfill data to satiate the constraint and then validate it. This will be functionally equivalent.</p>
+<p>In the first migration:</p>
+<pre data-language="elixir"># Deployment 1
+def change do
+  create constraint("products", :active_not_null, check: "active IS NOT NULL", validate: false)
+end</pre>
+<p>This will enforce the constraint in all new rows, but not care about existing rows until that row is updated.</p>
+<p>You'll likely need a data migration at this point to ensure that the constraint is satisfied.</p>
+<p>Then, in the next deployment's migration, we'll enforce the constraint on all rows:</p>
+<pre data-language="elixir"># Deployment 2
+def change do
+  execute "ALTER TABLE products VALIDATE CONSTRAINT active_not_null", ""
+end</pre>
+<p>You can then add the NOT NULL to the column after validating the constraint. From the Postgres docs:</p>
+<blockquote><p>SET NOT NULL may only be applied to a column provided none of the records in the table contain a NULL value for the column. Ordinarily this is checked during the ALTER TABLE by scanning the entire table; however, if a valid CHECK constraint is found which proves no NULL can exist, then the table scan is skipped.</p></blockquote>
+<p><strong>However</strong> we cannot use <a href="ecto.migration.html#modify/3"><code class="inline">Ecto.Migration.modify/3</code></a> as it will include updating the column type as well unnecessarily, causing Postgres to rewrite the table.</p>
+<pre data-language="elixir">def change do
+  execute "ALTER TABLE products VALIDATE CONSTRAINT active_not_null",
+          ""
+
+  execute "ALTER TABLE products ALTER COLUMN active SET NOT NULL",
+          "ALTER TABLE products ALTER COLUMN active DROP NOT NULL"
+
+  drop constraint("products", :active_not_null)
+end</pre>
+<p>If your constraint fails, then you should consider backfilling data first to cover the gaps in your desired data integrity, then revisit validating the constraint.</p>
+<h2 id="adding-a-json-column" class="section-heading">
+<span class="text">Adding a JSON column</span>
+</h2>
+<p>In Postgres, there is no equality operator for the json column type, which can cause errors for existing SELECT DISTINCT queries in your application.</p>
+<h3 id="bad-10" class="section-heading">
+<span class="text">Bad</span>
+</h3>
+<pre data-language="elixir">def change do
+  alter table("posts") do
+    add :extra_data, :json
+  end
+end</pre>
+<h3 id="good-11" class="section-heading">
+<span class="text">Good</span>
+</h3>
+<p>Use jsonb instead. Some say it's like "json" but "better."</p>
+<pre data-language="elixir">def change do
+  alter table("posts") do
+    add :extra_data, :jsonb
+  end
+end</pre>
+<h2 id="removing-or-replacing-a-postgresql-enum-value" class="section-heading">
+<span class="text">Removing or replacing a PostgreSQL enum value</span>
+</h2>
+<p>PostgreSQL does not support removing enum values or changing their sort order directly. However, it does support renaming an enum value with <code class="inline">ALTER TYPE ... RENAME VALUE</code>.</p>
+<p>If you only need to rename a value, you can do that directly:</p>
+<pre data-language="elixir">def up do
+  execute "ALTER TYPE status RENAME VALUE 'obsolete' TO 'draft'"
+end</pre>
+<p>For multi-node deployments, still coordinate that rename with application code changes just like any other application-visible rename.</p>
+<p>If you need to remove a value, or otherwise replace the enum definition, coordinate application code changes with database changes.</p>
+<h3 id="bad-11" class="section-heading">
+<span class="text">Bad</span>
+</h3>
+<pre data-language="elixir">def change do
+  # These operations do not exist in PostgreSQL
+  execute "ALTER TYPE status DROP VALUE 'obsolete'"
+end</pre>
+<h3 id="good-12" class="section-heading">
+<span class="text">Good</span>
+</h3>
+<p>Take a phased approach:</p>
+<ol>
+<li>
+<strong>Deploy application code</strong> that handles both old and new enum values (stops writing the value to be removed, reads both old and new values)</li>
+<li>
+<strong>Backfill data</strong> to migrate rows from old value to new value (see <a href="backfilling_data.html">backfilling guide</a>)</li>
+<li>
+<strong>Deploy migration</strong> to replace the enum type</li>
+<li>
+<strong>Deploy application code</strong> to remove handling of old value</li>
+</ol>
+<p>First deployment (application code):</p>
+<pre data-language="elixir"># Stop writing the old value, handle both when reading
+defmodule MyApp.Post do
+  def changeset(post, attrs) do
+    post
+    |&gt; cast(attrs, [:status])
+-   |&gt; validate_inclusion(:status, ~w(draft obsolete published archived))
++   |&gt; validate_inclusion(:status, ~w(draft published archived))
+  end
+
+  # Handle old value when reading
+  def display_status(%{status: "obsolete"}), do: "draft"
+  def display_status(%{status: status}), do: status
+end</pre>
+<p>Second deployment (backfill existing rows):</p>
+<pre data-language="elixir">def up do
+  execute "UPDATE posts SET status = 'draft' WHERE status = 'obsolete'"
+end</pre>
+<p>For large tables, batch this operation. See <a href="backfilling_data.html">backfilling data</a> for safe approaches.</p>
+<p>Third deployment (replace the enum type):</p>
+<pre data-language="elixir">def up do
+  execute "CREATE TYPE status_new AS ENUM ('draft', 'published', 'archived')"
+  execute "ALTER TABLE posts ALTER COLUMN status TYPE status_new USING status::text::status_new"
+  execute "DROP TYPE status"
+  execute "ALTER TYPE status_new RENAME TO status"
+end</pre>
+<section role="note" class="admonition warning"><h4 class="admonition-title warning">Warning</h4>
+<p>The <code class="inline">ALTER COLUMN ... TYPE</code> operation rewrites the table and blocks reads and writes. For large tables, consider a phased migration using a new column instead.</p></section><h2 id="adding-a-postgresql-extension" class="section-heading">
+<span class="text">Adding a PostgreSQL extension</span>
+</h2>
+<p><code class="inline">CREATE EXTENSION</code> can usually run inside a transaction. The main concerns are privileges, extension availability, and whether the extension's installation script depends on commands that cannot run inside a transaction block.</p>
+<h3 id="example" class="section-heading">
+<span class="text">Example</span>
+</h3>
+<pre data-language="elixir">def change do
+  execute "CREATE EXTENSION \"uuid-ossp\""
+end</pre>
+<h3 id="good-13" class="section-heading">
+<span class="text">Good</span>
+</h3>
+<pre data-language="elixir">def change do
+  execute "CREATE EXTENSION IF NOT EXISTS \"uuid-ossp\"",
+          "DROP EXTENSION IF EXISTS \"uuid-ossp\""
+end</pre>
+<section role="note" class="admonition info"><h4 class="admonition-title info">Note</h4>
+<p>Creating extensions typically requires superuser privileges. In managed database services (AWS RDS, Heroku), some extensions may not be available.</p>
+<p>If an extension complains that it cannot run inside a transaction block, then disable the DDL transaction for that specific migration.</p></section><h2 id="credits" class="section-heading">
+<span class="text">Credits</span>
+</h2>
+<p>Created and written by David Bernheisel with recipes heavily inspired from Andrew Kane and his library <a rel="nofollow" href="https://github.com/ankane/strong_migrations">strong_migrations</a>.</p>
+<ul>
+<li><a rel="nofollow" href="https://medium.com/braintree-product-technology/postgresql-at-scale-database-schema-changes-without-downtime-20d3749ed680">PostgreSQL at Scale by James Coleman</a></li>
+<li><a rel="nofollow" href="https://github.com/ankane/strong_migrations">Strong Migrations by Andrew Kane</a></li>
+<li><a rel="nofollow" href="https://medium.com/doctolib/adding-a-not-null-constraint-on-pg-faster-with-minimal-locking-38b2c00c4d1c">Adding a NOT NULL CONSTRAINT on PG Faster with Minimal Locking by Christophe Escobar</a></li>
+<li><a rel="nofollow" href="https://www.postgresql.org/docs/current/runtime-config-client.html">Postgres Runtime Configuration</a></li>
+</ul>
+<p>Special thanks for sponsorship: Fly.io</p> </div> <div class="bottom-actions" id="bottom-actions"> <div class="bottom-actions-item"> <a href="migration_anatomy.html" class="bottom-actions-button" rel="prev"> <span class="subheader"> ← Previous Page </span> <span class="title"> Anatomy of a Migration </span> </a> </div> <div class="bottom-actions-item"> <a href="squashing_migrations.html" class="bottom-actions-button" rel="next"> <span class="subheader"> Next Page → </span> <span class="title"> Squashing Migrations </span> </a> </div> </div> <footer class="footer"> <p> <span class="line"> <a href="https://hex.pm/packages/ecto_sql/3.15.0">Hex Package</a> <a href="https://preview.hex.pm/preview/ecto_sql/3.15.0">Hex Preview</a> (<a href="https://preview.hex.pm/preview/ecto_sql/3.15.0/show/guides/safe_migrations.md">current file</a>) </span> <span class="line"> <button class="a-main footer-button display-quick-switch" title="Go to package docs"> Go to package docs </button> <a href="llms.txt.html" target="_blank"> View llms.txt </a> <a href="ecto%20sql.epub.html"> Download ePub version </a> </span> </p> <p class="built-using"> Built using <a href="https://github.com/elixir-lang/ex_doc" title="ExDoc" target="_blank" rel="help noopener nofollow" translate="no">ExDoc</a> (v0.40.5) for the <a href="https://elixir-lang.org" title="Elixir" target="_blank" translate="no">Elixir programming language</a> </p> </footer><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; 2012 Plataformatec<br>&copy; 2020 Dashbit<br>Licensed under the Apache License, Version 2.0.<br>
+    <a href="https://ecto-sql.hexdocs.pm/safe_migrations.html" class="_attribution-link">https://ecto-sql.hexdocs.pm/safe_migrations.html</a>
+  </p>
+</div>

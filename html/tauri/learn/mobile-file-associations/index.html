@@ -1,0 +1,85 @@
+<h1>File Associations on Mobile</h1>
+<p>Tauri supports file associations on Android and iOS, allowing your app to be registered as a handler for specific file types. When a user opens a file that matches your declared associations, the operating system launches your app and delivers the file URL.</p> <p>On <strong>Android</strong>, file associations are implemented using <a href="https://developer.android.com/training/app-links/deep-linking">intent filters</a> that the Tauri build system generates automatically from your configuration.</p> <p>On <strong>iOS</strong>, file associations use <a href="https://developer.apple.com/documentation/bundleresources/information-property-list/cfbundledocumenttypes">CFBundleDocumentTypes</a> and optionally <a href="https://developer.apple.com/documentation/bundleresources/information-property-list/utexportedtypedeclarations">UTExportedTypeDeclarations</a> for custom file types.</p> <h2 id="configuration">Configuration</h2> <p>File associations are declared in <code>tauri.conf.json</code> under <code>bundle.fileAssociations</code>. The Tauri CLI uses this configuration to generate the appropriate platform-specific metadata (Android intent filters in <code>AndroidManifest.xml</code>, iOS document types in <code>Info.plist</code>).</p> <p>Each entry in the array represents a file type your app can handle:</p> <pre data-language="javascript">{
+  "bundle": {
+    "fileAssociations": [
+      {
+        "ext": ["png"],
+        "mimeType": "image/png"
+      },
+      {
+        "ext": ["jpg", "jpeg"],
+        "mimeType": "image/jpeg"
+      }
+    ]
+  }
+}</pre> <h3 id="configuration-options">Configuration Options</h3> <ul> <li>
+<code>ext</code> — list of file extensions to associate (without leading dot).</li> <li>
+<code>mimeType</code> — the MIME type for the file (e.g. <code>image/png</code>). Required on Android for intent filter matching. Tauri infers common MIME types from extensions when not specified.</li> <li>
+<code>role</code> — the app’s role with respect to the file type. Maps to <code>CFBundleTypeRole</code> on Apple platforms. Values: <code>Editor</code> (default), <code>Viewer</code>, <code>Shell</code>, <code>QLGenerator</code>, <code>None</code>.</li> <li>
+<code>rank</code> — the ranking among apps that handle this file type. Maps to <code>LSHandlerRank</code> on Apple platforms. Values: <code>Default</code> (default), <code>Owner</code>, <code>Alternate</code>, <code>None</code>.</li> <li>
+<code>name</code> — display name for the file type. Defaults to the first extension.</li> <li>
+<code>exportedType</code> — defines a custom file type owned by your app. Required on Apple platforms when associating with non-standard file extensions.</li> <li>
+<code>androidIntentActionFilters</code> — which Android intent actions to register. Values: <code>Send</code>, <code>SendMultiple</code>, <code>View</code>. All three are used by default.</li> </ul> <h3 id="custom-file-types">Custom File Types</h3> <p>For non-standard file extensions, you should define an <code>exportedType</code> so Apple platforms can identify the file type. The <code>identifier</code> should be a reverse-DNS string unique to your app, and <code>conformsTo</code> lists the parent types:</p> <pre data-language="javascript">{
+  "bundle": {
+    "fileAssociations": [
+      {
+        "ext": ["mydata"],
+        "mimeType": "application/octet-stream",
+        "exportedType": {
+          "identifier": "com.example.myapp.mydata",
+          "conformsTo": ["public.data"]
+        }
+      }
+    ]
+  }
+}</pre> <p>Common <code>conformsTo</code> values include <code>public.data</code>, <code>public.image</code>, <code>public.json</code>, and <code>public.plain-text</code>.</p> <h2 id="handling-opened-files">Handling Opened Files</h2> <p>When a file is opened with your app, Tauri emits a <code>RunEvent::Opened</code> event containing the file URLs. This event is available on macOS, iOS, and Android.</p> <p>You need to handle two cases:</p> <ol> <li>
+<strong>App is already running</strong> — the event is delivered at runtime.</li> <li>
+<strong>App is launched by the file open</strong> — the event fires during startup, so you should store the URLs and make them available to your frontend.</li> </ol> <h3 id="rust">Rust</h3> <p>Store incoming URLs in managed state, expose them with a command the frontend can call on startup, and emit a Tauri event whenever <code>RunEvent::Opened</code> fires so the frontend can react while the app is already running:</p> <pre data-language="rust">use std::sync::Mutex;
+use tauri::Manager;
+
+struct OpenedUrls(Mutex&lt;Vec&lt;tauri::Url&gt;&gt;);
+
+#[tauri::command]
+fn opened_urls(app: tauri::AppHandle) -&gt; Vec&lt;tauri::Url&gt; {
+    app.state::&lt;OpenedUrls&gt;().0.lock().unwrap().clone()
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .manage(OpenedUrls(Mutex::new(vec![])))
+        .invoke_handler(tauri::generate_handler![opened_urls])
+        .build(tauri::generate_context!())
+        .expect("error while running tauri application")
+        .run(|app, event| {
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
+            if let tauri::RunEvent::Opened { urls } = event {
+                use tauri::Emitter;
+                app.state::&lt;OpenedUrls&gt;()
+                    .0
+                    .lock()
+                    .unwrap()
+                    .extend(urls.clone());
+                app.emit("opened", urls).unwrap();
+            }
+        });
+}</pre> <h3 id="javascript">JavaScript</h3> <p>The frontend below is wired to that Rust code in two places:</p> <ul> <li>
+<strong><code>invoke('opened_urls')</code></strong> calls the <code>opened_urls</code> command, so the webview can read URLs that were stored before the UI finished loading (cold start from a file open).</li> <li>
+<strong><code>listen('opened', …)</code></strong> subscribes to the same event name passed to <strong><code>app.emit("opened", urls)</code></strong> in Rust, so file open events that are triggered while the app is already running are delivered immediately.</li> </ul> <pre data-language="javascript">import { listen } from '@tauri-apps/api/event';
+import { invoke } from '@tauri-apps/api/core';
+
+// Cold start: URLs may already be in Rust state before the frontend loads
+const initialUrls = await invoke('opened_urls');
+if (initialUrls.length &gt; 0) {
+  handleFiles(initialUrls);
+}
+
+// Warm: Rust emits the "opened" event when RunEvent::Opened fires
+await listen('opened', (event) =&gt; {
+  handleFiles(event.payload);
+});</pre><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; 2026 Tauri Programme within The Commons Conservancy<br>Licensed under the MIT License.<br>
+    <a href="https://v2.tauri.app/learn/mobile-file-associations/" class="_attribution-link">https://v2.tauri.app/learn/mobile-file-associations/</a>
+  </p>
+</div>

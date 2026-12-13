@@ -1,0 +1,510 @@
+<h1 id="how-to-dynamically-modify-forms-using-form-events">How to Dynamically Modify Forms Using Form Events</h1>     <p>This article shows practical examples of using <a href="events.html">form events</a> to create dynamic forms. Each example includes the complete code you need.</p> <p>If you're new to form events, read the <a href="events.html">form events documentation</a> first to understand when to use each event and how they work.</p>   <h2 id="showing-fields-only-for-new-entities">Showing Fields Only for New Entities</h2> <p>A common pattern is showing certain fields only when creating a new entity, but hiding them when editing. For example, you might allow setting a username during user registration or setting a SKU during product creation but prevent changes afterward.</p> <p>Use <code>PRE_SET_DATA</code> to check if the entity has an ID (is persisted) or not (is new):</p> <pre data-language="php">// src/Form/ProductType.php
+namespace App\Form;
+
+use App\Entity\Product;
+use Symfony\Component\Form\AbstractType;
+use Symfony\Component\Form\Event\PreSetDataEvent;
+use Symfony\Component\Form\Extension\Core\Type\TextType;
+use Symfony\Component\Form\FormBuilderInterface;
+use Symfony\Component\Form\FormEvents;
+use Symfony\Component\OptionsResolver\OptionsResolver;
+
+class ProductType extends AbstractType
+{
+    public function buildForm(FormBuilderInterface $builder, array $options): void
+    {
+        $builder
+            -&gt;add('description')
+            -&gt;add('price')
+        ;
+
+        $builder-&gt;addEventListener(
+            FormEvents::PRE_SET_DATA,
+            function (PreSetDataEvent $event): void {
+                $product = $event-&gt;getData();
+                $form = $event-&gt;getForm();
+
+                // product is new if there's no data or no ID
+                $isNew = !$product || null === $product-&gt;getId();
+
+                if ($isNew) {
+                    // SKU can only be set when creating, not editing
+                    $form-&gt;add('sku', TextType::class, [
+                        'help' =&gt; 'Cannot be changed after creation',
+                    ]);
+                }
+            }
+        );
+    }
+
+    public function configureOptions(OptionsResolver $resolver): void
+    {
+        $resolver-&gt;setDefaults([
+            'data_class' =&gt; Product::class,
+        ]);
+    }
+}</pre> <div class="note"> <p>Tip</p>
+<p>For simple cases like this, consider using form options instead:</p> <pre data-language="php">$form = $this-&gt;createForm(ProductType::class, $product, [
+    'is_new' =&gt; null === $product-&gt;getId(),
+]);
+
+// then in buildForm(), check $options['is_new']</pre> <p>Form options are simpler but less flexible than events.</p> </div>    <h2 id="dependent-selects-country-state-pattern">Dependent Selects (Country/State Pattern)</h2> <p>The most common use case for form events is dependent selects, where one field's choices depend on another field's value. The classic example is Country and State/Province fields.</p> <p>This requires handling two scenarios:</p> <ol class="arabic"> <li>
+<strong>Initial render</strong>: Populate the State field based on the entity's current Country value</li> <li>
+<strong>Form submission</strong>: Update the State field based on the submitted Country value</li> </ol> <p>Here's the complete implementation:</p> <pre data-language="php">// src/Form/AddressType.php
+namespace App\Form;
+
+use App\Entity\Address;
+use App\Entity\Country;
+use App\Entity\State;
+use App\Repository\StateRepository;
+use Symfony\Bridge\Doctrine\Form\Type\EntityType;
+use Symfony\Component\Form\AbstractType;
+use Symfony\Component\Form\Event\PostSetDataEvent;
+use Symfony\Component\Form\Event\PostSubmitEvent;
+use Symfony\Component\Form\FormBuilderInterface;
+use Symfony\Component\Form\FormEvents;
+use Symfony\Component\Form\FormInterface;
+use Symfony\Component\OptionsResolver\OptionsResolver;
+
+class AddressType extends AbstractType
+{
+    public function __construct(
+        private StateRepository $stateRepository,
+    ) {
+    }
+
+    public function buildForm(FormBuilderInterface $builder, array $options): void
+    {
+        $builder
+            -&gt;add('street')
+            -&gt;add('city')
+            -&gt;add('country', EntityType::class, [
+                'class' =&gt; Country::class,
+                'choice_label' =&gt; 'name',
+                'placeholder' =&gt; 'Select a country',
+            ])
+        ;
+
+        // this closure adds the State field with appropriate choices
+        $addStateField = function (FormInterface $form, ?Country $country): void {
+            $states = null === $country
+                ? []
+                : $this-&gt;stateRepository-&gt;findByCountry($country);
+
+            $form-&gt;add('state', EntityType::class, [
+                'class' =&gt; State::class,
+                'choices' =&gt; $states,
+                'choice_label' =&gt; 'name',
+                'placeholder' =&gt; null === $country
+                    ? 'Select country first'
+                    : ([] === $states ? 'No states available' : 'Select a state'),
+            ]);
+        };
+
+        // 1) handle initial render: add State based on entity's Country
+        $builder-&gt;addEventListener(
+            FormEvents::POST_SET_DATA,
+            function (PostSetDataEvent $event) use ($addStateField): void {
+                $address = $event-&gt;getData();
+                $country = $address?-&gt;getCountry();
+
+                $addStateField($event-&gt;getForm(), $country);
+            }
+        );
+
+        // 2) handle submission: update State when Country changes:
+        // listen to Country field's POST_SUBMIT (after Country is processed)
+        $builder-&gt;get('country')-&gt;addEventListener(
+            FormEvents::POST_SUBMIT,
+            function (PostSubmitEvent $event) use ($addStateField): void {
+                // get the selected Country entity (not the raw ID)
+                $country = $event-&gt;getForm()-&gt;getData();
+
+                // add State field to the PARENT form
+                $addStateField($event-&gt;getForm()-&gt;getParent(), $country);
+            }
+        );
+    }
+
+    public function configureOptions(OptionsResolver $resolver): void
+    {
+        $resolver-&gt;setDefaults([
+            'data_class' =&gt; Address::class,
+        ]);
+    }
+}</pre> <div class="note"> <p>Note</p>
+<p>The key is to listen to <code>POST_SUBMIT</code> on the Country field (child), then modify the State field on the parent form. You cannot modify the form that fired the event, but you can modify its parent.</p> </div>  <h3 id="adding-javascript-for-dynamic-updates">Adding JavaScript for Dynamic Updates</h3> <p>The PHP code above handles form submission correctly. For a better user experience, add JavaScript to update the State field immediately when the user changes the Country:</p> <pre data-language="html">{# templates/address/form.html.twig #}
+{{ form_start(form, {attr: {id: 'address-form'}}) }}
+    {{ form_row(form.street) }}
+    {{ form_row(form.city) }}
+    {{ form_row(form.country) }}
+    {{ form_row(form.state) }}
+{{ form_end(form) }}
+
+&lt;script&gt;
+const form = document.getElementById('address-form');
+const countrySelect = document.getElementById('address_country');
+const stateSelect = document.getElementById('address_state');
+
+countrySelect.addEventListener('change', async function() {
+    // submit only the country field to get updated state options
+    const formData = new FormData();
+    formData.append(this.name, this.value);
+
+    const response = await fetch(form.action, {
+        method: form.method,
+        body: new URLSearchParams(formData),
+    });
+
+    // parse the response HTML and extract the new state options
+    const html = await response.text();
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(html, 'text/html');
+    const newStateSelect = doc.getElementById('address_state');
+
+    stateSelect.innerHTML = newStateSelect.innerHTML;
+});
+&lt;/script&gt;</pre> <p>This reuses your existing form processing logic on the server. No additional endpoints are needed.</p> <div class="note"> <p>Tip</p>
+<p>For a more polished solution, consider using <a href="https://ux.symfony.com/live-component">Symfony UX Live Component</a> which handles dependent fields automatically without custom JavaScript.</p> </div>     <h2 id="conditional-fields-based-on-checkboxes">Conditional Fields Based on Checkboxes</h2> <p>Show additional fields when a checkbox is checked. This requires handling both the initial render and submission:</p> <pre data-language="php">// src/Form/OrderType.php
+namespace App\Form;
+
+use App\Entity\Order;
+use Symfony\Component\Form\AbstractType;
+use Symfony\Component\Form\Event\PostSetDataEvent;
+use Symfony\Component\Form\Event\PreSubmitEvent;
+use Symfony\Component\Form\Extension\Core\Type\CheckboxType;
+use Symfony\Component\Form\Extension\Core\Type\TextareaType;
+use Symfony\Component\Form\Extension\Core\Type\TextType;
+use Symfony\Component\Form\FormBuilderInterface;
+use Symfony\Component\Form\FormEvents;
+use Symfony\Component\Form\FormInterface;
+use Symfony\Component\OptionsResolver\OptionsResolver;
+use Symfony\Component\Validator\Constraints\NotBlank;
+
+class OrderType extends AbstractType
+{
+    public function buildForm(FormBuilderInterface $builder, array $options): void
+    {
+        $builder
+            -&gt;add('product')
+            -&gt;add('isGift', CheckboxType::class, [
+                'required' =&gt; false,
+                'label' =&gt; 'This is a gift',
+            ])
+        ;
+
+        $addGiftFields = function (FormInterface $form, bool $isGift): void {
+            if ($isGift) {
+                $form-&gt;add('giftRecipient', TextType::class, [
+                    'label' =&gt; 'Recipient name',
+                    'constraints' =&gt; [new NotBlank()],
+                ]);
+                $form-&gt;add('giftMessage', TextareaType::class, [
+                    'required' =&gt; false,
+                    'label' =&gt; 'Gift message',
+                ]);
+            }
+        };
+
+        // 1) handle initial render
+        $builder-&gt;addEventListener(
+            FormEvents::POST_SET_DATA,
+            function (PostSetDataEvent $event) use ($addGiftFields): void {
+                $order = $event-&gt;getData();
+                $isGift = $order?-&gt;isGift() ?? false;
+
+                $addGiftFields($event-&gt;getForm(), $isGift);
+            }
+        );
+
+        // 2) handle submission
+        $builder-&gt;addEventListener(
+            FormEvents::PRE_SUBMIT,
+            function (PreSubmitEvent $event) use ($addGiftFields): void {
+                // raw submitted data (array of strings)
+                $data = $event-&gt;getData();
+                $isGift = isset($data['isGift']) &amp;&amp; $data['isGift'];
+
+                $addGiftFields($event-&gt;getForm(), $isGift);
+            }
+        );
+    }
+
+    public function configureOptions(OptionsResolver $resolver): void
+    {
+        $resolver-&gt;setDefaults([
+            'data_class' =&gt; Order::class,
+        ]);
+    }
+}</pre> <div class="note"> <p>Note</p>
+<p>Notice that <code>PRE_SUBMIT</code> uses raw request data (array), while <code>POST_SET_DATA</code> uses the entity. The checkbox value in raw data is a string <code>"1"</code> or not present, not a boolean. Use <code>POST_SET_DATA</code> (not <code>PRE_SET_DATA</code>) when modifying the form structure based on data; <code>PRE_SET_DATA</code> is meant for modifying the data itself via <code>$event-&gt;setData()</code>.</p> </div>    <h2 id="adding-different-fields-based-on-a-selection">Adding Different Fields Based on a Selection</h2> <p>Sometimes the fields to display depend on the value of another field (e.g. different payment methods require different details). Use <code>PRE_SUBMIT</code> to add the right fields based on the submitted value:</p> <pre data-language="php">// src/Form/PaymentType.php
+namespace App\Form;
+
+use App\Entity\Payment;
+use Symfony\Component\Form\AbstractType;
+use Symfony\Component\Form\Event\PreSubmitEvent;
+use Symfony\Component\Form\Extension\Core\Type\ChoiceType;
+use Symfony\Component\Form\Extension\Core\Type\TextType;
+use Symfony\Component\Form\FormBuilderInterface;
+use Symfony\Component\Form\FormEvents;
+use Symfony\Component\OptionsResolver\OptionsResolver;
+use Symfony\Component\Validator\Constraints as Assert;
+
+class PaymentType extends AbstractType
+{
+    public function buildForm(FormBuilderInterface $builder, array $options): void
+    {
+        $builder-&gt;add('method', ChoiceType::class, [
+            'choices' =&gt; [
+                'Credit Card' =&gt; 'card',
+                'Bank Transfer' =&gt; 'bank',
+                'PayPal' =&gt; 'paypal',
+            ],
+            'placeholder' =&gt; 'Choose payment method',
+        ]);
+
+        $builder-&gt;addEventListener(
+            FormEvents::PRE_SUBMIT,
+            function (PreSubmitEvent $event): void {
+                $data = $event-&gt;getData();
+                $form = $event-&gt;getForm();
+                $method = $data['method'] ?? null;
+
+                match ($method) {
+                    'card' =&gt; $form
+                        -&gt;add('cardNumber', TextType::class, [
+                            'constraints' =&gt; [
+                                new Assert\NotBlank(),
+                                new Assert\Luhn(), // checks the credit card number
+                            ],
+                        ])
+                        -&gt;add('cardExpiry', TextType::class, [
+                            'constraints' =&gt; [new Assert\NotBlank()],
+                        ]),
+                    'bank' =&gt; $form-&gt;add('iban', TextType::class, [
+                        'constraints' =&gt; [
+                            new Assert\NotBlank(),
+                            new Assert\Iban(),
+                        ],
+                    ]),
+                    'paypal' =&gt; $form-&gt;add('paypalEmail', TextType::class, [
+                        'constraints' =&gt; [new Assert\NotBlank()],
+                    ]),
+                    default =&gt; null,
+                };
+            }
+        );
+    }
+
+    public function configureOptions(OptionsResolver $resolver): void
+    {
+        $resolver-&gt;setDefaults([
+            'data_class' =&gt; Payment::class,
+        ]);
+    }
+}</pre> <div class="note"> <p>Tip</p>
+<p>If you only need different <em>validation rules</em> (not different fields) based on a value, use the <a href="../reference/constraints/when.html">When constraint</a> instead.</p> </div>    <h2 id="preprocessing-submitted-data">Preprocessing Submitted Data</h2> <p>Use <code>PRE_SUBMIT</code> to normalize or sanitize user input before the form processes it:</p> <pre data-language="php">// src/Form/ContactType.php
+namespace App\Form;
+
+use Symfony\Component\Form\AbstractType;
+use Symfony\Component\Form\Event\PreSubmitEvent;
+use Symfony\Component\Form\Extension\Core\Type\EmailType;
+use Symfony\Component\Form\Extension\Core\Type\TelType;
+use Symfony\Component\Form\Extension\Core\Type\TextareaType;
+use Symfony\Component\Form\Extension\Core\Type\TextType;
+use Symfony\Component\Form\FormBuilderInterface;
+use Symfony\Component\Form\FormEvents;
+
+class ContactType extends AbstractType
+{
+    public function buildForm(FormBuilderInterface $builder, array $options): void
+    {
+        $builder
+            -&gt;add('name', TextType::class)
+            -&gt;add('email', EmailType::class)
+            -&gt;add('phone', TelType::class, ['required' =&gt; false])
+            -&gt;add('message', TextareaType::class)
+        ;
+
+        $builder-&gt;addEventListener(
+            FormEvents::PRE_SUBMIT,
+            function (PreSubmitEvent $event): void {
+                $data = $event-&gt;getData();
+
+                // normalize phone: keep only digits
+                if (!empty($data['phone'])) {
+                    $data['phone'] = preg_replace('/\D/', '', $data['phone']);
+                }
+
+                // normalize email: lowercase
+                if (!empty($data['email'])) {
+                    $data['email'] = strtolower(trim($data['email']));
+                }
+
+                // clean message: normalize whitespace
+                if (!empty($data['message'])) {
+                    $data['message'] = preg_replace('/\s+/', ' ', trim($data['message']));
+                }
+
+                $event-&gt;setData($data);
+            }
+        );
+    }
+}</pre>    <h2 id="populating-fields-from-external-services">Populating Fields from External Services</h2> <p>Fetch data from APIs or services to populate form fields. Use <code>PRE_SET_DATA</code> to load data when the form is built:</p> <pre data-language="php">// src/Form/ProfileType.php
+namespace App\Form;
+
+use App\Entity\Profile;
+use App\Service\GeocodingService;
+use Symfony\Component\Form\AbstractType;
+use Symfony\Component\Form\Event\PreSetDataEvent;
+use Symfony\Component\Form\Extension\Core\Type\ChoiceType;
+use Symfony\Component\Form\Extension\Core\Type\TextType;
+use Symfony\Component\Form\FormBuilderInterface;
+use Symfony\Component\Form\FormEvents;
+use Symfony\Component\OptionsResolver\OptionsResolver;
+
+class ProfileType extends AbstractType
+{
+    public function __construct(
+        private GeocodingService $geocoding,
+    ) {
+    }
+
+    public function buildForm(FormBuilderInterface $builder, array $options): void
+    {
+        $builder
+            -&gt;add('name', TextType::class)
+            -&gt;add('postalCode', TextType::class)
+        ;
+
+        $builder-&gt;addEventListener(
+            FormEvents::PRE_SET_DATA,
+            function (PreSetDataEvent $event): void {
+                $profile = $event-&gt;getData();
+                $form = $event-&gt;getForm();
+
+                // fetch cities based on current postal code
+                $postalCode = $profile?-&gt;getPostalCode();
+                $cities = $postalCode
+                    ? $this-&gt;geocoding-&gt;getCitiesForPostalCode($postalCode)
+                    : [];
+
+                $form-&gt;add('city', ChoiceType::class, [
+                    'choices' =&gt; array_combine($cities, $cities),
+                    'placeholder' =&gt; $cities ? 'Select a city' : 'Enter postal code first',
+                ]);
+            }
+        );
+    }
+
+    public function configureOptions(OptionsResolver $resolver): void
+    {
+        $resolver-&gt;setDefaults([
+            'data_class' =&gt; Profile::class,
+        ]);
+    }
+}</pre> <div class="note note-warning"> <p>Warning</p>
+<p>Be careful with external service calls in form events. They run on every form render and submission, which can cause performance issues.</p> </div>    <h2 id="creating-reusable-event-subscribers">Creating Reusable Event Subscribers</h2> <p>If you use the same event logic across multiple forms, create an event subscriber class:</p> <pre data-language="php">// src/Form/EventSubscriber/TimestampFieldsSubscriber.php
+namespace App\Form\EventSubscriber;
+
+use Symfony\Component\DependencyInjection\Attribute\Exclude;
+use Symfony\Component\EventDispatcher\EventSubscriberInterface;
+use Symfony\Component\Form\Event\PreSetDataEvent;
+use Symfony\Component\Form\Extension\Core\Type\DateTimeType;
+use Symfony\Component\Form\FormEvents;
+
+/**
+ * Adds read-only createdAt/updatedAt fields for entities with timestamps.
+ *
+ * The #[Exclude] attribute prevents this class from being registered as a
+ * service in the container. Form event subscribers should only be attached
+ * to forms (via addEventSubscriber()), not the kernel event dispatcher.
+ */
+#[Exclude]
+class TimestampFieldsSubscriber implements EventSubscriberInterface
+{
+    public static function getSubscribedEvents(): array
+    {
+        return [
+            FormEvents::PRE_SET_DATA =&gt; 'addTimestampFields',
+        ];
+    }
+
+    public function addTimestampFields(PreSetDataEvent $event): void
+    {
+        $entity = $event-&gt;getData();
+        $form = $event-&gt;getForm();
+
+        // skip for new entities
+        if (!$entity || !method_exists($entity, 'getCreatedAt')) {
+            return;
+        }
+
+        if (null !== $entity-&gt;getCreatedAt()) {
+            $form-&gt;add('createdAt', DateTimeType::class, [
+                'disabled' =&gt; true,
+                'label' =&gt; 'Created',
+            ]);
+        }
+
+        if (method_exists($entity, 'getUpdatedAt') &amp;&amp; null !== $entity-&gt;getUpdatedAt()) {
+            $form-&gt;add('updatedAt', DateTimeType::class, [
+                'disabled' =&gt; true,
+                'label' =&gt; 'Last modified',
+            ]);
+        }
+    }
+}</pre> <p>Use it in any form type:</p> <pre data-language="php">use App\Form\EventSubscriber\TimestampFieldsSubscriber;
+
+public function buildForm(FormBuilderInterface $builder, array $options): void
+{
+    $builder
+        -&gt;add('title')
+        -&gt;add('content')
+        // ...
+        -&gt;addEventSubscriber(new TimestampFieldsSubscriber())
+    ;
+}</pre> <p>If your subscriber needs dependencies, inject them into the form type and pass them to the subscriber. This keeps the subscriber excluded from the container (avoiding unwanted auto-configuration as a kernel event subscriber):</p> <pre data-language="php">// src/Form/EventSubscriber/AuditFieldsSubscriber.php
+namespace App\Form\EventSubscriber;
+
+use App\Repository\UserRepository;
+use Symfony\Component\DependencyInjection\Attribute\Exclude;
+use Symfony\Component\EventDispatcher\EventSubscriberInterface;
+use Symfony\Component\Form\Event\PreSetDataEvent;
+use Symfony\Component\Form\FormEvents;
+
+#[Exclude]
+class AuditFieldsSubscriber implements EventSubscriberInterface
+{
+    public function __construct(
+        private UserRepository $userRepository,
+    ) {
+    }
+
+    public static function getSubscribedEvents(): array
+    {
+        return [FormEvents::PRE_SET_DATA =&gt; 'addAuditFields'];
+    }
+
+    public function addAuditFields(PreSetDataEvent $event): void
+    {
+        // use $this-&gt;userRepository to fetch user names for audit display
+        // ...
+    }
+}</pre> <p>Then inject the dependencies into your form type and instantiate the subscriber:</p> <pre data-language="php">public function __construct(
+    private UserRepository $userRepository,
+) {
+}
+
+public function buildForm(FormBuilderInterface $builder, array $options): void
+{
+    $builder
+        // ...
+        -&gt;addEventSubscriber(new AuditFieldsSubscriber($this-&gt;userRepository))
+    ;
+}</pre>     <div> This work, including the code samples, is licensed under a <a rel="license" href="https://creativecommons.org/licenses/by-sa/3.0/">Creative Commons BY-SA 3.0</a> license. </div><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; 2004&ndash;2026 Fabien Potencier<br>Licensed under the Creative Commons Attribution-ShareAlike 3.0 Unported License.<br>
+    <a href="https://symfony.com/doc/current/form/dynamic_form_modification.html" class="_attribution-link">https://symfony.com/doc/current/form/dynamic_form_modification.html</a>
+  </p>
+</div>

@@ -1,0 +1,1303 @@
+<h1>PowerSync SQLite Collection</h1>
+<p>PowerSync collections provide seamless integration between TanStack DB and <a href="https://powersync.com" target="_blank" rel="noopener">PowerSync</a>, enabling automatic synchronization between your in-memory TanStack DB collections and PowerSync's SQLite database. This gives you offline-ready persistence, real-time sync capabilities, and powerful conflict resolution.</p>
+<div class="_note">
+<strong>Tip</strong><p>This documents <code>@tanstack/powersync-db-collection</code>, which is based on a full PowerSync SDK with SQLite. If offline-ready persistence isn't necessary, the <a href="powersync-direct-collection.html">PowerSync in-memory collection</a> is more lightweight.</p>
+</div>
+<h2 id="overview">Overview</h2>
+<p>The <code>@tanstack/powersync-db-collection</code> package allows you to create collections that:</p>
+<ul>
+<li>Automatically mirror the state of an underlying PowerSync SQLite database</li>
+<li>Reactively update when PowerSync records change</li>
+<li>Support query-driven sync, loading only the data relevant to active live queries</li>
+<li>Support optimistic mutations with rollback on error</li>
+<li>Provide persistence handlers to keep PowerSync in sync with TanStack DB transactions</li>
+<li>Use PowerSync's efficient SQLite-based storage engine</li>
+<li>Work with PowerSync's real-time sync features for offline-first scenarios</li>
+<li>Leverage PowerSync's built-in conflict resolution and data consistency guarantees</li>
+<li>Enable real-time synchronization with PostgreSQL, MongoDB, MySQL or SQL Server backends</li>
+</ul>
+<h2 id="1-installation">1. Installation</h2>
+<p>Install the PowerSync collection package along with your preferred framework integration. The collection works with any <a href="https://docs.powersync.com/client-sdks/overview" target="_blank" rel="noopener">PowerSync JavaScript SDK</a>, including Web, React Native, Node.js, Capacitor and Tauri. The examples below use the Web SDK. See the PowerSync quickstart <a href="https://docs.powersync.com/installation/quickstart-guide" target="_blank" rel="noopener">docs</a> for more details.</p>
+<pre data-language="bash">npm install @tanstack/powersync-db-collection @powersync/web @journeyapps/wa-sqlite</pre>
+<h3 id="2-create-a-powersync-database-and-schema">2. Create a PowerSync Database and Schema</h3>
+<pre data-language="typescript">import { Schema, Table, column } from "@powersync/web"
+
+// Define your schema
+const APP_SCHEMA = new Schema({
+  documents: new Table({
+    name: column.text,
+    author: column.text,
+    created_at: column.text,
+    archived: column.integer,
+  }),
+})
+
+// Initialize PowerSync database
+const db = new PowerSyncDatabase({
+  database: {
+    dbFilename: "app.sqlite",
+  },
+  schema: APP_SCHEMA,
+})</pre>
+<h3 id="3-optional-configure-sync-with-a-backend">3. (optional) Configure Sync with a Backend</h3>
+<pre data-language="typescript">import type {
+  CommonPowerSyncDatabase,
+  PowerSyncBackendConnector,
+  PowerSyncCredentials,
+} from "@powersync/web"
+
+// TODO implement your logic here
+class Connector implements PowerSyncBackendConnector {
+  fetchCredentials: () =&gt; Promise&lt;PowerSyncCredentials | null&gt;
+
+  /** Upload local changes to the app backend.
+   *
+   * Use {@link CommonPowerSyncDatabase.getCrudBatch} to get a batch of changes to upload.
+   *
+   * Any thrown errors will result in a retry after the configured wait period (default: 5 seconds).
+   */
+  uploadData: (database: CommonPowerSyncDatabase) =&gt; Promise&lt;void&gt;
+}
+
+// Configure the client to connect to a PowerSync service and your backend
+db.connect(new Connector())</pre>
+<h3 id="4-create-a-tanstack-db-collection">4. Create a TanStack DB Collection</h3>
+<p>There are two main ways to create a collection: using type inference or using schema validation. Type inference will infer collection types from the underlying PowerSync SQLite tables. Schema validation can be used for additional input/output validations and type transforms.</p>
+<h4 id="option-1-using-table-type-inference">Option 1: Using Table Type Inference</h4>
+<p>The collection types are automatically inferred from the PowerSync schema table definition. The table is used to construct a default standard schema validator which is used internally to validate collection operations.</p>
+<p>Collection mutations accept SQLite types and queries report data with SQLite types.</p>
+<pre data-language="typescript">import { createCollection } from "@tanstack/react-db"
+import { powerSyncCollectionOptions } from "@tanstack/powersync-db-collection"
+
+const documentsCollection = createCollection(
+  powerSyncCollectionOptions({
+    database: db,
+    table: APP_SCHEMA.props.documents,
+  })
+)
+
+/** Note: The types for input and output are defined as this */
+// Used for mutations like `insert` or `update`
+type DocumentCollectionInput = {
+  id: string
+  name: string | null
+  author: string | null
+  created_at: string | null // SQLite TEXT
+  archived: number | null // SQLite integer
+}
+// The type of query/data results
+type DocumentCollectionOutput = DocumentCollectionInput</pre>
+<p>The standard PowerSync SQLite types map to these TypeScript types:</p>
+<table>
+<thead><tr>
+<th>PowerSync Column Type</th>
+<th>TypeScript Type</th>
+<th>Description</th>
+</tr></thead>
+<tbody>
+<tr>
+<td><code>column.text</code></td>
+<td><code>string | null</code></td>
+<td>Text values, commonly used for strings, JSON, dates (as ISO strings)</td>
+</tr>
+<tr>
+<td><code>column.integer</code></td>
+<td><code>number | null</code></td>
+<td>Integer values, also used for booleans (0/1)</td>
+</tr>
+<tr>
+<td><code>column.real</code></td>
+<td><code>number | null</code></td>
+<td>Floating point numbers</td>
+</tr>
+</tbody>
+</table>
+<p>Note: All PowerSync column types are nullable by default.</p>
+<h4 id="option-2-sqlite-types-with-schema-validation">Option 2: SQLite Types with Schema Validation</h4>
+<p>Additional validations for collection mutations can be performed with a custom schema. The Schema below asserts that the <code>name</code>, <code>author</code> and <code>created_at</code> fields are required as input. <code>name</code> also has an additional string length check.</p>
+<p>Note: The input and output types specified in this example still satisfy the underlying SQLite types. An additional <code>deserializationSchema</code> is required if the typing differs. See the examples below for more details.</p>
+<p>The application logic (including the backend) should enforce that all incoming synced data passes validation with the <code>schema</code>. Failing to validate data will result in inconsistency of the collection data. This is a fatal error! An <code>onDeserializationError</code> handler must be provided to react to this case.</p>
+<pre data-language="typescript">import { createCollection } from "@tanstack/react-db"
+import { powerSyncCollectionOptions } from "@tanstack/powersync-db-collection"
+import { z } from "zod"
+
+// Schema validates SQLite types but adds constraints
+const schema = z.object({
+  id: z.string(),
+  name: z.string().min(3, { message: "Should be at least 3 characters" }),
+  author: z.string(),
+  created_at: z.string(), // SQLite TEXT for dates
+  archived: z.number(),
+})
+
+const documentsCollection = createCollection(
+  powerSyncCollectionOptions({
+    database: db,
+    table: APP_SCHEMA.props.documents,
+    schema,
+    onDeserializationError: (error) =&gt; {
+      // Present fatal error
+    },
+  })
+)
+
+/** Note: The types for input and output are defined as this */
+// Used for mutations like `insert` or `update`
+type DocumentCollectionInput = {
+  id: string
+  name: string
+  author: string
+  created_at: string // SQLite TEXT
+  archived: number // SQLite integer
+}
+// The type of query/data results
+type DocumentCollectionOutput = DocumentCollectionInput</pre>
+<h4 id="option-3-transform-sqlite-input-types-to-rich-output-types">Option 3: Transform SQLite Input Types to Rich Output Types</h4>
+<p>You can transform SQLite types to richer types (like Date objects) while keeping SQLite-compatible input types:</p>
+<p>Note: The Transformed types are provided by TanStack DB to the PowerSync SQLite persister. These types need to be serialized in order to be persisted to SQLite. Most types are converted by default. For custom types, override the serialization by providing a <code>serializer</code> param.</p>
+<p>The example below uses <code>nullable</code> columns, this is not a requirement.</p>
+<p>The application logic (including the backend) should enforce that all incoming synced data passes validation with the <code>schema</code>. Failing to validate data will result in inconsistency of the collection data. This is a fatal error! An <code>onDeserializationError</code> handler must be provided to react to this case.</p>
+<pre data-language="typescript">const schema = z.object({
+  id: z.string(),
+  name: z.string().nullable(),
+  created_at: z
+    .string()
+    .nullable()
+    .transform((val) =&gt; (val ? new Date(val) : null)), // Transform SQLite TEXT to Date
+  archived: z
+    .number()
+    .nullable()
+    .transform((val) =&gt; (val != null ? val &gt; 0 : null)), // Transform SQLite INTEGER to boolean
+})
+
+const documentsCollection = createCollection(
+  powerSyncCollectionOptions({
+    database: db,
+    table: APP_SCHEMA.props.documents,
+    schema,
+    onDeserializationError: (error) =&gt; {
+      // Present fatal error
+    },
+    // Optional: custom column serialization
+    serializer: {
+      // Dates are serialized by default, this is just an example
+      created_at: (value) =&gt; (value ? value.toISOString() : null),
+    },
+  })
+)
+
+/** Note: The types for input and output are defined as this */
+// Used for mutations like `insert` or `update`
+type DocumentCollectionInput = {
+  id: string
+  name: string | null
+  author: string | null
+  created_at: string | null // SQLite TEXT
+  archived: number | null
+}
+// The type of query/data results
+type DocumentCollectionOutput = {
+  id: string
+  name: string | null
+  author: string | null
+  created_at: Date | null // JS Date instance
+  archived: boolean | null // JS boolean
+}</pre>
+<h4 id="option-4-custom-input-output-types-with-deserialization">Option 4: Custom Input/Output Types with Deserialization</h4>
+<p>The input and output types can be completely decoupled from the internal SQLite types. This can be used to accept rich values for input mutations. We require an additional <code>deserializationSchema</code> in order to validate and transform incoming synced (SQLite) updates. This schema should convert the incoming SQLite update to the output type.</p>
+<p>The application logic (including the backend) should enforce that all incoming synced data passes validation with the <code>deserializationSchema</code>. Failing to validate data will result in inconsistency of the collection data. This is a fatal error! An <code>onDeserializationError</code> handler must be provided to react to this case.</p>
+<pre data-language="typescript">// Our input/output types use Date and boolean
+const schema = z.object({
+  id: z.string(),
+  name: z.string(),
+  author: z.string(),
+  created_at: z.date(), // Accept Date objects as input
+  archived: z.boolean(), // Accept Booleans as input
+})
+
+// Schema to transform from SQLite types to our output types
+const deserializationSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  author: z.string(),
+  created_at: z
+    .string()
+    .transform((val) =&gt; (new Date(val))), // SQLite TEXT to Date
+  archived: z
+    .number()
+    .transform((val) =&gt; (val &gt; 0), // SQLite INTEGER to Boolean
+})
+
+const documentsCollection = createCollection(
+  powerSyncCollectionOptions({
+    database: db,
+    table: APP_SCHEMA.props.documents,
+    schema,
+    deserializationSchema,
+    onDeserializationError: (error) =&gt; {
+      // Present fatal error
+    },
+  })
+)
+
+/** Note: The types for input and output are defined as this */
+// Used for mutations like `insert` or `update`
+type DocumentCollectionInput = {
+  id: string
+  name: string
+  author: string
+  created_at: Date
+  archived: boolean
+}
+// The type of query/data results
+type DocumentCollectionOutput = DocumentCollectionInput</pre>
+<h2 id="features">Features</h2>
+<h3 id="offline-first">Offline-First</h3>
+<p>PowerSync collections are offline-first by default. All data is stored locally in a SQLite database, allowing your app to work without an internet connection. Changes are automatically synced when connectivity is restored.</p>
+<h3 id="real-time-sync">Real-Time Sync</h3>
+<p>When connected to a PowerSync backend, changes are automatically synchronized in real-time across all connected clients. The sync process handles:</p>
+<ul>
+<li>Bi-directional sync with the server</li>
+<li>Conflict resolution</li>
+<li>Queue management for offline changes</li>
+<li>Automatic retries on connection loss</li>
+</ul>
+<h3 id="query-driven-sync">Query-Driven Sync</h3>
+<p>Collections support an optional <code>on-demand</code> sync mode that loads only the rows your active live queries need, rather than syncing the full table into memory upfront. Useful for large datasets where most rows won't be accessed at a given time.</p>
+<h3 id="working-with-rich-javascript-types">Working with Rich JavaScript Types</h3>
+<p>PowerSync collections support rich JavaScript types like <code>Date</code>, <code>Boolean</code>, and custom objects while maintaining SQLite compatibility. The collection handles serialization and deserialization automatically:</p>
+<pre data-language="typescript">import { z } from "zod"
+import { Schema, Table, column } from "@powersync/web"
+import { createCollection } from "@tanstack/react-db"
+import { powerSyncCollectionOptions } from "@tanstack/powersync-db-collection"
+
+// Define PowerSync SQLite schema
+const APP_SCHEMA = new Schema({
+  tasks: new Table({
+    title: column.text,
+    due_date: column.text, // Stored as ISO string in SQLite
+    completed: column.integer, // Stored as 0/1 in SQLite
+    metadata: column.text, // Stored as JSON string in SQLite
+  }),
+})
+
+// Define rich types schema
+const taskSchema = z.object({
+  id: z.string(),
+  title: z.string().nullable(),
+  due_date: z
+    .string()
+    .nullable()
+    .transform((val) =&gt; (val ? new Date(val) : null)), // Convert to Date
+  completed: z
+    .number()
+    .nullable()
+    .transform((val) =&gt; (val != null ? val &gt; 0 : null)), // Convert to boolean
+  metadata: z
+    .string()
+    .nullable()
+    .transform((val) =&gt; (val ? JSON.parse(val) : null)), // Parse JSON
+})
+
+// Create collection with rich types
+const tasksCollection = createCollection(
+  powerSyncCollectionOptions({
+    database: db,
+    table: APP_SCHEMA.props.tasks,
+    schema: taskSchema,
+  })
+)
+
+// Work with rich types in your code
+await tasksCollection.insert({
+  id: crypto.randomUUID(),
+  title: "Review PR",
+  due_date: "2025-10-30T10:00:00Z", // String input is automatically converted to Date
+  completed: 0, // Number input is automatically converted to boolean
+  metadata: JSON.stringify({ priority: "high" }),
+})
+
+// Query returns rich types
+const task = tasksCollection.get("task-1")
+console.log(task.due_date instanceof Date) // true
+console.log(typeof task.completed) // "boolean"
+console.log(task.metadata.priority) // "high"</pre>
+<h3 id="type-safety-with-rich-types">Type Safety with Rich Types</h3>
+<p>The collection maintains type safety throughout:</p>
+<pre data-language="typescript">type TaskInput = {
+  id: string
+  title: string | null
+  due_date: string | null // Accept ISO string for mutations
+  completed: number | null // Accept 0/1 for mutations
+  metadata: string | null // Accept JSON string for mutations
+}
+
+type TaskOutput = {
+  id: string
+  title: string | null
+  due_date: Date | null // Get Date object in queries
+  completed: boolean | null // Get boolean in queries
+  metadata: {
+    priority: string
+    [key: string]: any
+  } | null
+}
+
+// TypeScript enforces correct types:
+tasksCollection.insert({
+  due_date: new Date(), // Error: Type 'Date' is not assignable to type 'string'
+})
+
+const task = tasksCollection.get("task-1")
+task.due_date.getTime() // OK - TypeScript knows this is a Date</pre>
+<h3 id="optimistic-updates">Optimistic Updates</h3>
+<p>Updates first apply optimistically. The built-in handlers write to PowerSync's local SQLite database and wait for the Collection to observe the changes. If a handler rejects, its optimistic state rolls back.</p>
+<p>If decoding fails and stops the Collection's sync run, its unconfirmed built-in mutations reject. Cleanup also rejects outstanding confirmations owned by the retired run. Their optimistic state rolls back. Writes that SQLite already committed remain committed.</p>
+<p>After restart, the new sync run must observe a mutation before its handler fulfills. A peer watching the same table cannot fulfill that obligation.</p>
+<h3 id="metadata-tracking">Metadata Tracking</h3>
+<p>Metadata tracking allows attaching custom metadata to collection operations (insert, update, delete). This metadata is persisted alongside the operation and available in PowerSync <code>CrudEntry</code> records during upload processing. This is useful for passing additional context about mutations to the backend, such as audit information, operation sources, or custom processing hints.</p>
+<h4 id="enabling-metadata-tracking">Enabling Metadata Tracking</h4>
+<p>Metadata tracking must be enabled on the PowerSync table:</p>
+<pre data-language="typescript">const APP_SCHEMA = new Schema({
+  documents: new Table(
+    {
+      name: column.text,
+      author: column.text,
+    },
+    {
+      // Enable metadata tracking on this table
+      trackMetadata: true,
+    }
+  ),
+})</pre>
+<h4 id="using-metadata-in-operations">Using Metadata in Operations</h4>
+<p>Once enabled, metadata can be passed to any collection operation:</p>
+<pre data-language="typescript">const documents = createCollection(
+  powerSyncCollectionOptions({
+    database: db,
+    table: APP_SCHEMA.props.documents,
+  })
+)
+
+// Insert with metadata
+await documents.insert(
+  {
+    id: crypto.randomUUID(),
+    name: "Report Q4",
+    author: "Jane Smith",
+  },
+  {
+    metadata: {
+      source: "web-app",
+      userId: "user-123",
+      timestamp: Date.now(),
+    },
+  }
+).when('settled')
+
+// Update with metadata
+await documents.update(
+  String(docId),
+  { metadata: { reason: "typo-fix", editor: "user-456" } },
+  (doc) =&gt; {
+    doc.name = "Report Q4 (Updated)"
+  }
+).when('settled')
+
+// Delete with metadata
+await documents.delete(docId, {
+  metadata: { deletedBy: "user-789", reason: "duplicate" },
+}).when('settled')</pre>
+<h4 id="accessing-metadata-during-upload">Accessing Metadata During Upload</h4>
+<p>The metadata is available in PowerSync <code>CrudEntry</code> records when processing uploads in the connector:</p>
+<pre data-language="typescript">import type { CommonPowerSyncDatabase } from "@powersync/web"
+
+class Connector implements PowerSyncBackendConnector {
+  // ...
+
+  async uploadData(database: CommonPowerSyncDatabase) {
+    const batch = await database.getCrudBatch()
+    if (!batch) return
+
+    for (const entry of batch.crud) {
+      console.log("Operation:", entry.op) // PUT, PATCH, DELETE
+      console.log("Table:", entry.table)
+      console.log("Data:", entry.opData)
+      console.log("Metadata:", entry.metadata) // Custom metadata (stringified)
+
+      // Parse metadata if needed
+      if (entry.metadata) {
+        const meta = JSON.parse(entry.metadata)
+        console.log("Source:", meta.source)
+        console.log("User ID:", meta.userId)
+      }
+
+      // Process the operation with the backend...
+    }
+
+    await batch.complete()
+  }
+}</pre>
+<p><strong>Note</strong>: If metadata is provided to an operation but the table doesn't have <code>trackMetadata: true</code>, a warning will be logged and the metadata will be ignored.</p>
+<h2 id="configuration-options">Configuration Options</h2>
+<p>The <code>powerSyncCollectionOptions</code> function accepts the following options:</p>
+<pre data-language="typescript">interface PowerSyncCollectionConfig&lt;TTable extends Table, TSchema&gt; {
+  // Required options
+  database: PowerSyncDatabase
+  table: Table
+
+  // Schema validation and type transformation
+  schema?: StandardSchemaV1
+  deserializationSchema?: StandardSchemaV1 // Required for custom input types
+  onDeserializationError?: (error: StandardSchemaV1.FailureResult) =&gt; void // Required for custom input types
+
+  // Optional Custom serialization
+  serializer?: {
+    [Key in keyof TOutput]?: (value: TOutput[Key]) =&gt; SQLiteCompatibleType
+  }
+
+  // Performance tuning
+  syncBatchSize?: number // Control batch size for initial sync, defaults to 1000
+}</pre>
+<h2 id="advanced-transactions">Advanced Transactions</h2>
+<p>When you need more control over transaction handling, such as batching multiple operations or handling complex transaction scenarios, you can use PowerSync's transaction system directly with TanStack DB transactions.</p>
+<pre data-language="typescript">import { createTransaction } from "@tanstack/react-db"
+import { PowerSyncTransactor } from "@tanstack/powersync-db-collection"
+
+// Create a transaction that won't auto-commit
+const batchTx = createTransaction({
+  autoCommit: false,
+  mutationFn: async ({ transaction }) =&gt; {
+    // Use PowerSyncTransactor to apply the transaction to PowerSync
+    await new PowerSyncTransactor({ database: db }).applyTransaction(
+      transaction
+    )
+  },
+})
+
+// Perform multiple operations in the transaction
+batchTx.mutate(() =&gt; {
+  // Add multiple documents in a single transaction
+  for (let i = 0; i &lt; 5; i++) {
+    documentsCollection.insert({
+      id: crypto.randomUUID(),
+      name: `Document ${i}`,
+      content: `Content ${i}`,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    })
+  }
+})
+
+// Commit the transaction
+await batchTx.commit()
+
+// Wait for the changes to be persisted
+await batchTx.when('settled')</pre>
+<p>This approach allows you to:</p>
+<ul>
+<li>Batch multiple operations into a single transaction</li>
+<li>Control when the transaction is committed</li>
+<li>Ensure all operations are atomic</li>
+<li>Wait for persistence confirmation</li>
+<li>Handle complex transaction scenarios</li>
+</ul>
+<h2 id="on-demand-sync-mode-query-driven-sync">On-demand Sync Mode (Query-Driven Sync)</h2>
+<p>By default the PowerSync collection uses the <code>eager</code> sync mode, but you can opt to use <code>on-demand</code> sync mode instead. In on-demand mode, the collection is query-driven - it only loads data from SQLite that satisfies the predicates of your active live queries, rather than syncing everything and filtering afterwards.</p>
+<p>To understand how data flows under the hood, it helps to know that there are two independent dimensions at play:</p>
+<ul>
+<li>
+<strong>Sync mode</strong> (<code>eager</code> vs <code>on-demand</code>) - controls how data moves from SQLite into the TanStack DB collection</li>
+<li>
+<strong>Sync Streams</strong> (optional) - controls how data moves from the PowerSync Service into SQLite, using the <code>onLoad</code> or <code>onLoadSubset</code> hooks</li>
+</ul>
+<p>These dimensions compose independently, giving you six combinations covered below:</p>
+<table>
+<thead><tr>
+<th>Example</th>
+<th>Sync mode</th>
+<th>Sync Streams</th>
+<th>Parameters</th>
+</tr></thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>Eager</td>
+<td>No</td>
+<td>-</td>
+</tr>
+<tr>
+<td>2</td>
+<td>On-demand</td>
+<td>No</td>
+<td>-</td>
+</tr>
+<tr>
+<td>3</td>
+<td>Eager</td>
+<td>Yes</td>
+<td>Hardcoded</td>
+</tr>
+<tr>
+<td>4</td>
+<td>On-demand</td>
+<td>Yes</td>
+<td>Hardcoded</td>
+</tr>
+<tr>
+<td>5</td>
+<td>On-demand</td>
+<td>Yes</td>
+<td>Dynamic - <code>extractSimpleComparisons</code>
+</td>
+</tr>
+<tr>
+<td>6</td>
+<td>On-demand</td>
+<td>Yes</td>
+<td>Dynamic - <code>parseWhereExpression</code>
+</td>
+</tr>
+</tbody>
+</table>
+<p>Examples 1 and 2 assume SQLite is already fully populated by PowerSync's sync mechanism. Examples 3–6 add Sync Streams, which let you control which data from the PowerSync Service reaches SQLite in the first place - useful when you only want a subset of data on-device.</p>
+<p>In examples 3 and 4, Sync Stream subscription parameters are hardcoded. Examples 5 and 6 show how to derive those parameters dynamically from the live query's predicates, so the subscription automatically adjusts as the query changes.</p>
+<h3 id="1-eager-mode">1. Eager Mode</h3>
+<p>In <code>eager</code> mode, all data from the SQLite database is synced into the TanStack DB collection. The live query then filters this full dataset to produce the final result. This means the collection holds all rows regardless of whether they match any active query.</p>
+<p><strong>SQLite</strong></p>
+<table>
+<thead><tr>
+<th style="text-align:center;">id</th>
+<th style="text-align:center;">list_id</th>
+<th style="text-align:center;">completed</th>
+</tr></thead>
+<tbody>
+<tr>
+<td style="text-align:center;">1</td>
+<td style="text-align:center;">list_1</td>
+<td style="text-align:center;">0</td>
+</tr>
+<tr>
+<td style="text-align:center;">2</td>
+<td style="text-align:center;">list_1</td>
+<td style="text-align:center;">1</td>
+</tr>
+<tr>
+<td style="text-align:center;">3</td>
+<td style="text-align:center;">list_2</td>
+<td style="text-align:center;">0</td>
+</tr>
+<tr>
+<td style="text-align:center;">4</td>
+<td style="text-align:center;">list_2</td>
+<td style="text-align:center;">1</td>
+</tr>
+</tbody>
+</table>
+<p><em>Eager mode syncs all SQLite data to TanStack DB Collection</em></p>
+<p><strong>Collection</strong></p>
+<table>
+<thead><tr>
+<th style="text-align:center;">id</th>
+<th style="text-align:center;">list_id</th>
+<th style="text-align:center;">completed</th>
+</tr></thead>
+<tbody>
+<tr>
+<td style="text-align:center;">1</td>
+<td style="text-align:center;">list_1</td>
+<td style="text-align:center;">0</td>
+</tr>
+<tr>
+<td style="text-align:center;">2</td>
+<td style="text-align:center;">list_1</td>
+<td style="text-align:center;">1</td>
+</tr>
+<tr>
+<td style="text-align:center;">3</td>
+<td style="text-align:center;">list_2</td>
+<td style="text-align:center;">0</td>
+</tr>
+<tr>
+<td style="text-align:center;">4</td>
+<td style="text-align:center;">list_2</td>
+<td style="text-align:center;">1</td>
+</tr>
+</tbody>
+</table>
+<p><em>TanStack DB Query filters for list_id = 'list_1'</em></p>
+<p><strong>Result</strong></p>
+<table>
+<thead><tr>
+<th style="text-align:center;">id</th>
+<th style="text-align:center;">list_id</th>
+<th style="text-align:center;">completed</th>
+</tr></thead>
+<tbody>
+<tr>
+<td style="text-align:center;">1</td>
+<td style="text-align:center;">list_1</td>
+<td style="text-align:center;">0</td>
+</tr>
+<tr>
+<td style="text-align:center;">2</td>
+<td style="text-align:center;">list_1</td>
+<td style="text-align:center;">1</td>
+</tr>
+</tbody>
+</table>
+<pre data-language="typescript">const collection = createCollection(
+  powerSyncCollectionOptions({
+    database: db,
+    table: AppSchema.props.todos,
+    syncMode: 'eager'
+  }),
+)
+
+const liveQuery = createLiveQueryCollection({
+  query: (q) =&gt;
+    q
+      .from({ todo: collection })
+      .where(
+        ({ todo }) =&gt; eq(todo.list_id, 'list_id'),
+      )
+      .select(({ todo }) =&gt; ({
+        id: todo.id,
+        completed: todo.completed,
+      })),
+})</pre>
+<h3 id="2-on-demand-mode">2. On-Demand Mode</h3>
+<p>In <code>on-demand</code> mode, only data from the SQLite database that satisfies the predicates of active TanStack DB live queries is synced into the TanStack DB collection. This reduces the amount of data held in memory, since the collection only contains rows that are relevant to the queries currently registered against it.</p>
+<p><strong>SQLite</strong></p>
+<table>
+<thead><tr>
+<th style="text-align:center;">id</th>
+<th style="text-align:center;">list_id</th>
+<th style="text-align:center;">completed</th>
+</tr></thead>
+<tbody>
+<tr>
+<td style="text-align:center;">1</td>
+<td style="text-align:center;">list_1</td>
+<td style="text-align:center;">0</td>
+</tr>
+<tr>
+<td style="text-align:center;">2</td>
+<td style="text-align:center;">list_1</td>
+<td style="text-align:center;">1</td>
+</tr>
+<tr>
+<td style="text-align:center;">3</td>
+<td style="text-align:center;">list_2</td>
+<td style="text-align:center;">0</td>
+</tr>
+<tr>
+<td style="text-align:center;">4</td>
+<td style="text-align:center;">list_2</td>
+<td style="text-align:center;">1</td>
+</tr>
+</tbody>
+</table>
+<p><em>On-demand mode only syncs data from SQLite to the TanStack DB collection if they satisfy any of the live queries: list_id = 'list_1'</em></p>
+<p><strong>Collection</strong></p>
+<table>
+<thead><tr>
+<th style="text-align:center;">id</th>
+<th style="text-align:center;">list_id</th>
+<th style="text-align:center;">completed</th>
+</tr></thead>
+<tbody>
+<tr>
+<td style="text-align:center;">1</td>
+<td style="text-align:center;">list_1</td>
+<td style="text-align:center;">0</td>
+</tr>
+<tr>
+<td style="text-align:center;">2</td>
+<td style="text-align:center;">list_1</td>
+<td style="text-align:center;">1</td>
+</tr>
+</tbody>
+</table>
+<p><em>TanStack DB Query filters for list_id = 'list_1'</em></p>
+<p><strong>Result</strong></p>
+<table>
+<thead><tr>
+<th style="text-align:center;">id</th>
+<th style="text-align:center;">list_id</th>
+<th style="text-align:center;">completed</th>
+</tr></thead>
+<tbody>
+<tr>
+<td style="text-align:center;">1</td>
+<td style="text-align:center;">list_1</td>
+<td style="text-align:center;">0</td>
+</tr>
+<tr>
+<td style="text-align:center;">2</td>
+<td style="text-align:center;">list_1</td>
+<td style="text-align:center;">1</td>
+</tr>
+</tbody>
+</table>
+<pre data-language="typescript">const collection = createCollection(
+  powerSyncCollectionOptions({
+    database: db,
+    table: AppSchema.props.todos,
+    syncMode: 'on-demand'
+  }),
+)
+
+// live query that tells the collection what the data domain is
+const liveQuery = createLiveQueryCollection({
+  query: (q) =&gt;
+    q
+      .from({ todo: collection })
+      .where(
+        ({ todo }) =&gt; eq(todo.list_id, 'list_id'),
+      )
+      .select(({ todo }) =&gt; ({
+        id: todo.id,
+        completed: todo.completed,
+      })),
+})</pre>
+<h2 id="incorporating-sync-streams-with-onload-onloadsubset-hooks">Incorporating Sync Streams With OnLoad/OnLoadSubset Hooks</h2>
+<p>Sync Streams can be used through the data loading hooks for both <code>eager</code> and <code>on-demand</code> sync modes that allow a user to call Sync Streams when a collection is defined (eager mode) or when a collection's data boundary changes based on the live queries predicates (on-demand).</p>
+<p>These examples assume the following Sync Stream definition exists:</p>
+<pre data-language="plaintext">config:
+  edition: 3
+
+streams:
+  lists:
+    query: SELECT * FROM lists WHERE owner_id = auth.user_id()
+    auto_subscribe: true
+  todos:
+    query: SELECT * FROM todos WHERE list_id = subscription.parameter('list') AND list_id IN (SELECT id FROM lists WHERE owner_id = auth.user_id())</pre>
+<h3 id="3-eager-mode-with-sync-streams">3. Eager Mode with Sync Streams</h3>
+<p>Use the <code>onLoad</code> hook to subscribe to a Sync Stream when the collection first loads, so SQLite is populated before the collection starts serving queries. In <code>eager</code> mode, all rows in SQLite are synced into the TanStack DB collection; live query filtering then runs against that full dataset. The hook can optionally return a cleanup function where you can unsubscribe from the Sync Stream.</p>
+<p>This example starts with 4 todos in the PowerSync Service, only 2 of which get synced via the Sync Stream to the SQLite database. Because it's eager mode, both get synced from the SQLite database to the collection. Finally the TanStack DB query only returns the single todo that matches the live query predicate.</p>
+<p><strong>PS Service</strong></p>
+<table>
+<thead><tr>
+<th style="text-align:center;">id</th>
+<th style="text-align:center;">list_id</th>
+<th style="text-align:center;">completed</th>
+</tr></thead>
+<tbody>
+<tr>
+<td style="text-align:center;">1</td>
+<td style="text-align:center;">list_1</td>
+<td style="text-align:center;">0</td>
+</tr>
+<tr>
+<td style="text-align:center;">2</td>
+<td style="text-align:center;">list_1</td>
+<td style="text-align:center;">1</td>
+</tr>
+<tr>
+<td style="text-align:center;">3</td>
+<td style="text-align:center;">list_2</td>
+<td style="text-align:center;">0</td>
+</tr>
+<tr>
+<td style="text-align:center;">4</td>
+<td style="text-align:center;">list_2</td>
+<td style="text-align:center;">1</td>
+</tr>
+</tbody>
+</table>
+<p><em>Subscribe to Sync Stream, only sync where list_id = 'list_1'</em></p>
+<p><strong>SQLite</strong></p>
+<table>
+<thead><tr>
+<th style="text-align:center;">id</th>
+<th style="text-align:center;">list_id</th>
+<th style="text-align:center;">completed</th>
+</tr></thead>
+<tbody>
+<tr>
+<td style="text-align:center;">1</td>
+<td style="text-align:center;">list_1</td>
+<td style="text-align:center;">0</td>
+</tr>
+<tr>
+<td style="text-align:center;">2</td>
+<td style="text-align:center;">list_1</td>
+<td style="text-align:center;">1</td>
+</tr>
+</tbody>
+</table>
+<p><em>Eager mode syncs all SQLite data to TanStack DB Collection</em></p>
+<p><strong>Collection</strong></p>
+<table>
+<thead><tr>
+<th style="text-align:center;">id</th>
+<th style="text-align:center;">list_id</th>
+<th style="text-align:center;">completed</th>
+</tr></thead>
+<tbody>
+<tr>
+<td style="text-align:center;">1</td>
+<td style="text-align:center;">list_1</td>
+<td style="text-align:center;">0</td>
+</tr>
+<tr>
+<td style="text-align:center;">2</td>
+<td style="text-align:center;">list_1</td>
+<td style="text-align:center;">1</td>
+</tr>
+</tbody>
+</table>
+<p><em>TanStack DB Query filters for completed = 1</em></p>
+<p><strong>Result</strong></p>
+<table>
+<thead><tr>
+<th style="text-align:center;">id</th>
+<th style="text-align:center;">list_id</th>
+<th style="text-align:center;">completed</th>
+</tr></thead>
+<tbody><tr>
+<td style="text-align:center;">2</td>
+<td style="text-align:center;">list_1</td>
+<td style="text-align:center;">1</td>
+</tr></tbody>
+</table>
+<pre data-language="typescript">const collection = createCollection(
+  powerSyncCollectionOptions({
+    database: db,
+    table: AppSchema.props.todos,
+    syncMode: 'eager',
+    onLoad: async () =&gt; {
+      console.log('onLoad')
+      const subscription = await db
+        .syncStream('todos', { list: 'list_1' })
+        .subscribe()
+
+      await subscription.waitForFirstSync()
+
+      return () =&gt; {
+        console.log('onUnload')
+        subscription.unsubscribe()
+      }
+    },
+  }),
+) 
+
+// A live query that filters by the `completed` state.
+const liveQuery = createLiveQueryCollection({
+  query: (q) =&gt;
+    q
+      .from({ todo: collection })
+      .where(({ todo }) =&gt; eq(todo.completed, 1))
+      .select(({ todo }) =&gt; ({
+        id: todo.id,
+        completed: todo.completed,
+      })),
+})</pre>
+<h3 id="4-on-demand-mode-with-sync-streams">4. On-Demand Mode with Sync Streams</h3>
+<p>Use the <code>onLoadSubset</code> hook to subscribe to a Sync Stream whenever the collection's data boundary changes (i.e. when the set of active live queries changes). In <code>on-demand</code> mode, only rows that satisfy the active live query predicates are synced from SQLite into the TanStack DB collection. The hook can optionally return a cleanup function where you can unsubscribe from the Sync Stream when that subset is no longer needed.</p>
+<p>This example starts with 4 todos in the PowerSync Service, only 2 of which get synced via the Sync Stream to the SQLite database. Because it's on-demand mode, only 1 todo matches gets synced from the SQLite database to the collection. Finally the TanStack DB query only returns the single todo that matches the live query predicate.</p>
+<p><strong>PS Service</strong></p>
+<table>
+<thead><tr>
+<th style="text-align:center;">id</th>
+<th style="text-align:center;">list_id</th>
+<th style="text-align:center;">completed</th>
+</tr></thead>
+<tbody>
+<tr>
+<td style="text-align:center;">1</td>
+<td style="text-align:center;">list_1</td>
+<td style="text-align:center;">0</td>
+</tr>
+<tr>
+<td style="text-align:center;">2</td>
+<td style="text-align:center;">list_1</td>
+<td style="text-align:center;">1</td>
+</tr>
+<tr>
+<td style="text-align:center;">3</td>
+<td style="text-align:center;">list_2</td>
+<td style="text-align:center;">0</td>
+</tr>
+<tr>
+<td style="text-align:center;">4</td>
+<td style="text-align:center;">list_2</td>
+<td style="text-align:center;">1</td>
+</tr>
+</tbody>
+</table>
+<p><em>Subscribe to Sync Stream, only sync where list_id = 'list_1'</em></p>
+<p><strong>SQLite</strong></p>
+<table>
+<thead><tr>
+<th style="text-align:center;">id</th>
+<th style="text-align:center;">list_id</th>
+<th style="text-align:center;">completed</th>
+</tr></thead>
+<tbody>
+<tr>
+<td style="text-align:center;">1</td>
+<td style="text-align:center;">list_1</td>
+<td style="text-align:center;">0</td>
+</tr>
+<tr>
+<td style="text-align:center;">2</td>
+<td style="text-align:center;">list_1</td>
+<td style="text-align:center;">1</td>
+</tr>
+</tbody>
+</table>
+<p><em>On-demand mode only syncs data from SQLite to the TanStack DB collection if they satisfy any of the live queries: completed = 1</em></p>
+<p><strong>Collection</strong></p>
+<table>
+<thead><tr>
+<th style="text-align:center;">id</th>
+<th style="text-align:center;">list_id</th>
+<th style="text-align:center;">completed</th>
+</tr></thead>
+<tbody><tr>
+<td style="text-align:center;">2</td>
+<td style="text-align:center;">list_1</td>
+<td style="text-align:center;">1</td>
+</tr></tbody>
+</table>
+<p><em>TanStack DB Query filters for completed = 1</em></p>
+<p><strong>Result</strong></p>
+<table>
+<thead><tr>
+<th style="text-align:center;">id</th>
+<th style="text-align:center;">list_id</th>
+<th style="text-align:center;">completed</th>
+</tr></thead>
+<tbody><tr>
+<td style="text-align:center;">2</td>
+<td style="text-align:center;">list_1</td>
+<td style="text-align:center;">1</td>
+</tr></tbody>
+</table>
+<pre data-language="typescript">const collection = createCollection(
+  powerSyncCollectionOptions({
+    database: db,
+    table: AppSchema.props.todos,
+    syncMode: 'on-demand',
+    onLoadSubset: async (options) =&gt; {
+      console.log('onLoadSubset')
+      const subscription = await db
+        .syncStream('todos', { list: 'list_1' })
+        .subscribe()
+
+      await subscription.waitForFirstSync()
+
+      return () =&gt; {
+        console.log('onUnloadSubset')
+        subscription.unsubscribe()
+      }
+    },
+  }),
+)
+
+// A live query that filters by the `completed` state.
+const liveQuery = createLiveQueryCollection({
+  query: (q) =&gt;
+    q
+      .from({ todo: collection })
+      .where(({ todo }) =&gt; eq(todo.completed, 1))
+      .select(({ todo }) =&gt; ({
+        id: todo.id,
+        completed: todo.completed,
+      })),
+})</pre>
+<h3 id="5-on-demand-mode-with-simple-predicates">5. On-Demand Mode with Simple Predicates</h3>
+<p>In the previous example, the Sync Stream subscription parameters were hardcoded. In practice, you'll often want to derive those parameters dynamically from the live query's where clause. That way, changing the query automatically adjusts which data is synced from the PowerSync Service. <code>extractSimpleComparisons</code> is a convenience helper that parses the expression tree from <code>onLoadSubset</code> into a flat list of <code>{ field, operator, value }</code> objects.</p>
+<p>Given a live query like:</p>
+<pre data-language="plaintext">.where(({ todo }) =&gt; eq(todo.list_id, selectedListId))</pre>
+<p><code>onLoadSubset</code> receives options.where as an expression tree <code>for eq(list_id, '&lt;uuid&gt;')</code>. The <code>list_id</code> value is parsed from the expression tree and passed to <code>syncStream()</code>.</p>
+<p>Note: This example slightly differs from the previous two as it aims to illustrate <code>extractSimpleComparisons</code> usage.</p>
+<p>This example starts with 4 todos in the PowerSync Service, the Sync Stream subscription criteria (<code>list_id = "list_1"</code>) is derived from the live query registered against the collection. Only 2 todos get synced via the Sync Stream to the SQLite database. Two todos get synced from the SQLite database to the collection. Finally the TanStack DB query returns both todos as they both match <code>eq(todo.list_id, 'list_id')</code>.</p>
+<p><strong>PS Service</strong></p>
+<table>
+<thead><tr>
+<th style="text-align:center;">id</th>
+<th style="text-align:center;">list_id</th>
+<th style="text-align:center;">completed</th>
+</tr></thead>
+<tbody>
+<tr>
+<td style="text-align:center;">1</td>
+<td style="text-align:center;">list_1</td>
+<td style="text-align:center;">0</td>
+</tr>
+<tr>
+<td style="text-align:center;">2</td>
+<td style="text-align:center;">list_1</td>
+<td style="text-align:center;">1</td>
+</tr>
+<tr>
+<td style="text-align:center;">3</td>
+<td style="text-align:center;">list_2</td>
+<td style="text-align:center;">0</td>
+</tr>
+<tr>
+<td style="text-align:center;">4</td>
+<td style="text-align:center;">list_2</td>
+<td style="text-align:center;">1</td>
+</tr>
+</tbody>
+</table>
+<p><em>Derive the list_id criteria from live query, subscribe to Sync Stream, only sync where list = 'list_1'</em></p>
+<p><strong>SQLite</strong></p>
+<table>
+<thead><tr>
+<th style="text-align:center;">id</th>
+<th style="text-align:center;">list_id</th>
+<th style="text-align:center;">completed</th>
+</tr></thead>
+<tbody>
+<tr>
+<td style="text-align:center;">1</td>
+<td style="text-align:center;">list_1</td>
+<td style="text-align:center;">0</td>
+</tr>
+<tr>
+<td style="text-align:center;">2</td>
+<td style="text-align:center;">list_1</td>
+<td style="text-align:center;">1</td>
+</tr>
+</tbody>
+</table>
+<p><em>On-demand mode only syncs data from SQLite to the TanStack DB collection if they satisfy any of the live queries: list_id = 'list_1'</em></p>
+<p><strong>Collection</strong></p>
+<table>
+<thead><tr>
+<th style="text-align:center;">id</th>
+<th style="text-align:center;">list_id</th>
+<th style="text-align:center;">completed</th>
+</tr></thead>
+<tbody>
+<tr>
+<td style="text-align:center;">1</td>
+<td style="text-align:center;">list_1</td>
+<td style="text-align:center;">0</td>
+</tr>
+<tr>
+<td style="text-align:center;">2</td>
+<td style="text-align:center;">list_1</td>
+<td style="text-align:center;">1</td>
+</tr>
+</tbody>
+</table>
+<p><em>TanStack DB Query filters for list_id = 'list_1'</em></p>
+<p><strong>Result</strong></p>
+<table>
+<thead><tr>
+<th style="text-align:center;">id</th>
+<th style="text-align:center;">list_id</th>
+<th style="text-align:center;">completed</th>
+</tr></thead>
+<tbody>
+<tr>
+<td style="text-align:center;">1</td>
+<td style="text-align:center;">list_1</td>
+<td style="text-align:center;">0</td>
+</tr>
+<tr>
+<td style="text-align:center;">2</td>
+<td style="text-align:center;">list_1</td>
+<td style="text-align:center;">1</td>
+</tr>
+</tbody>
+</table>
+<pre data-language="typescript">const collection = createCollection(
+  powerSyncCollectionOptions({
+    database: db,
+    table: AppSchema.props.todos,
+    syncMode: 'on-demand',
+    onLoadSubset: async (options) =&gt; {
+      // Extract simple comparisons from the where expression
+      const comparisons = extractSimpleComparisons(options.where)
+      // comparisons = [{ field: ['todo', 'list_id'], operator: 'eq', value: '&lt;uuid&gt;' }]
+
+      // Find the list_id filter
+      const listIdFilter = comparisons.find(
+        (c) =&gt; c.field.includes('list_id') &amp;&amp; c.operator === 'eq',
+      )
+
+      if (!listIdFilter) {
+        console.warn('No list_id filter found, skipping Sync Stream')
+        return
+      }
+
+      console.log(`Subscribing to todos for list: ${listIdFilter.value}`)
+
+      const subscription = await db
+        .syncStream('todos', { list: listIdFilter.value })
+        .subscribe()
+
+      await subscription.waitForFirstSync()
+
+      return () =&gt; {
+        console.log(`Unsubscribing from todos for list: ${listIdFilter.value}`)
+        subscription.unsubscribe()
+      }
+    },
+  }),
+)
+
+// Simple filter -&gt; triggers `onLoadSubset` with `eq(list_id, '...')`
+const liveQuery = createLiveQueryCollection({
+  query: (q) =&gt;
+    q
+      .from({ todo: collection })
+      .where(
+        ({ todo }) =&gt; eq(todo.list_id, 'list_id'), // or some listId variable
+      )
+      .select(({ todo }) =&gt; ({
+        id: todo.id,
+        completed: todo.completed,
+      })),
+})</pre>
+<h3 id="6-on-demand-mode-with-complex-predicates">6. On-Demand Mode with Complex Predicates</h3>
+<p>While <code>extractSimpleComparisons</code> works well for simple, single-condition filters, live queries often combine multiple conditions using <code>and</code>, <code>or</code>, or other nested expressions. <code>parseWhereExpression</code> lets you provide custom handler functions for each operator (<code>eq</code>, <code>and</code>, etc.). This gives you full control over how a compound expression tree is unpacked and transformed into the parameters object passed to <code>syncStream()</code>. It's useful when your Sync Stream accepts multiple parameters and you need to extract all of them from a single composite where clause - for example, filtering by both <code>list_id</code> and <code>completed</code> status simultaneously.</p>
+<p>Assume a small adjustment to the Sync Stream definition of todos (adding the <code>completed</code> subscription parameter):</p>
+<pre data-language="plaintext">todos:
+    query: SELECT * FROM todos WHERE list_id = subscription.parameter('list') AND completed = subscription.parameter("completed") AND list_id IN (SELECT id FROM lists WHERE owner_id = auth.user_id())</pre>
+<p>The <code>list</code> parameter name is kept as-is (consistent with most examples), but must be mapped to <code>list_id</code> to work with the following example. Alternatively, it can be named <code>list_id</code> in the Sync Stream definition to skip the programmatic mapping step.</p>
+<p>This example starts with 4 todos in the PowerSync Service, the Sync Stream subscription criteria (<code>list_id = "list_1" and completed = 1</code>) is derived from the live query registered against the collection. Only 1 todo gets synced via the Sync Stream to the SQLite database. One todo gets synced from the SQLite database to the collection. Finally the TanStack DB query returns 1 todo that matches <code>eq(todo.list_id, 'list_id') and eq(todo.completed, 1)</code>.</p>
+<p><strong>PS Service</strong></p>
+<table>
+<thead><tr>
+<th style="text-align:center;">id</th>
+<th style="text-align:center;">list_id</th>
+<th style="text-align:center;">completed</th>
+</tr></thead>
+<tbody>
+<tr>
+<td style="text-align:center;">1</td>
+<td style="text-align:center;">list_1</td>
+<td style="text-align:center;">0</td>
+</tr>
+<tr>
+<td style="text-align:center;">2</td>
+<td style="text-align:center;">list_1</td>
+<td style="text-align:center;">1</td>
+</tr>
+<tr>
+<td style="text-align:center;">3</td>
+<td style="text-align:center;">list_2</td>
+<td style="text-align:center;">0</td>
+</tr>
+<tr>
+<td style="text-align:center;">4</td>
+<td style="text-align:center;">list_2</td>
+<td style="text-align:center;">1</td>
+</tr>
+</tbody>
+</table>
+<p><em>Derive the list_id and completed criteria from live query, subscribe to Sync Stream where list = 'list_1' AND completed = 1</em></p>
+<p><strong>SQLite</strong></p>
+<table>
+<thead><tr>
+<th style="text-align:center;">id</th>
+<th style="text-align:center;">list_id</th>
+<th style="text-align:center;">completed</th>
+</tr></thead>
+<tbody><tr>
+<td style="text-align:center;">2</td>
+<td style="text-align:center;">list_1</td>
+<td style="text-align:center;">1</td>
+</tr></tbody>
+</table>
+<p><em>On-demand mode only syncs data from SQLite to the TanStack DB collection if they satisfy any of the live queries: list = 'list_1' AND completed = 1</em></p>
+<p><strong>Collection</strong></p>
+<table>
+<thead><tr>
+<th style="text-align:center;">id</th>
+<th style="text-align:center;">list_id</th>
+<th style="text-align:center;">completed</th>
+</tr></thead>
+<tbody><tr>
+<td style="text-align:center;">2</td>
+<td style="text-align:center;">list_1</td>
+<td style="text-align:center;">1</td>
+</tr></tbody>
+</table>
+<p><em>TanStack DB Query filters for list = 'list_1' AND completed = 1</em></p>
+<p><strong>Result</strong></p>
+<table>
+<thead><tr>
+<th style="text-align:center;">id</th>
+<th style="text-align:center;">list_id</th>
+<th style="text-align:center;">completed</th>
+</tr></thead>
+<tbody><tr>
+<td style="text-align:center;">2</td>
+<td style="text-align:center;">list_1</td>
+<td style="text-align:center;">1</td>
+</tr></tbody>
+</table>
+<pre data-language="typescript">const collection = createCollection(
+  powerSyncCollectionOptions({
+    database: db,
+    table: AppSchema.props.todos,
+    syncMode: 'on-demand',
+    onLoadSubset: async (options) =&gt; {
+      // Parse the where into a flat params record using custom handlers
+      const streamParams = parseWhereExpression(options.where, {
+        handlers: {
+          eq: (field: Array&lt;string&gt;, value: unknown) =&gt; {
+            const mappedField = mapFields(field[field.length - 1]!)
+
+            return {
+              [mappedField]: value,
+            }
+          },
+          and: (...filters: Array&lt;Record&lt;string, unknown&gt;&gt;) =&gt;
+            Object.assign({}, ...filters),
+        },
+        onUnknownOperator: (op, _args) =&gt; {
+          console.warn(`Ignoring unsupported operator in stream params: ${op}`)
+          return {}
+        },
+      })
+      // For a query like: where(({ todo }) =&gt; and(eq(todo.list_id, 'abc'), eq(todo.completed, 0)))
+      // streamParams = { list: 'abc', completed: 0 }
+
+      if (!streamParams || Object.keys(streamParams).length === 0) {
+        console.warn('No stream params extracted, skipping Sync Stream')
+        return
+      }
+
+      console.log(
+        `Subscribing to todos with params: ${JSON.stringify(streamParams)}`,
+      )
+
+      const subscription = await db
+        .syncStream('todos', streamParams)
+        .subscribe()
+
+      await subscription.waitForFirstSync()
+
+      return () =&gt; subscription.unsubscribe()
+    },
+  }),
+)
+
+// Compound filter -&gt; triggers `onLoadSubset` with `and(eq(list_id, '...'), eq(completed, 1))`
+const liveQuery = createLiveQueryCollection({
+  query: (q) =&gt;
+    q
+      .from({ todo: collection })
+      .where(({ todo }) =&gt;
+        and(eq(todo.list_id, 'list_1'), eq(todo.completed, 1)),
+      )
+      .select(({ todo }) =&gt; ({
+        id: todo.id,
+        completed: todo.completed,
+      })),
+})</pre><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; 2021-present Tanner Linsley<br>Licensed under the MIT License.<br>
+    <a href="https://tanstack.com/db/latest/docs/collections/powersync-collection" class="_attribution-link">https://tanstack.com/db/latest/docs/collections/powersync-collection</a>
+  </p>
+</div>

@@ -1,11 +1,11 @@
 <h1 class="wp-block-wporg-code-reference-title">WP_REST_Comments_Controller::create_item_permissions_check( <span class="arg-type">WP_REST_Request</span> <span class="arg-name">$request</span> ): <span class="return-type">true|<a href="../wp_error.html" rel="class">WP_Error</a></span>
 </h1> <section><p>Checks if a given request has access to create a comment.</p> </section> <section><h2 id="parameters">Parameters</h2> <dl>
 <dt>
-<code>$request</code><span class="type"><span class="WP_REST_Request"><a href="../wp_rest_request.html" rel="class">WP_REST_Request</a></span></span><span class="required">required</span>
+<code>$request</code><span class="type"><a href="../wp_rest_request.html" rel="class">WP_REST_Request</a></span><span class="required">required</span>
 </dt>
 <dd><div class="desc"><span class="description">Full details about the request.</span></div></dd>
-</dl></section> <section><h2 id="return">Return</h2> <span class="return-type">true|<a href="../wp_error.html" rel="class">WP_Error</a></span> True if the request has access to create items, error object otherwise.</section> <section><h2 id="source">Source</h2> <pre class="wp-block-code" data-start="499" aria-label="Function source code" data-language="php"><code id="wporg-source-code" lang="php" class="language-php line-numbers">public function create_item_permissions_check( $request ) {
-	$is_note = ! empty( $request['type'] ) &amp;&amp; 'note' === $request['type'];
+</dl></section> <section><h2 id="return">Return</h2> <span class="return-type">true|<a href="../wp_error.html" rel="class">WP_Error</a></span> True if the request has access to create items, error object otherwise.</section> <section><h2 id="source">Source</h2> <pre class="wp-block-code" data-start="545" aria-label="Function source code" data-language="php"><code id="wporg-source-code" lang="php" class="language-php line-numbers">public function create_item_permissions_check( $request ) {
+	$is_note = ! empty( $request['type'] ) &amp;&amp; in_array( $request['type'], array( 'note', 'reaction' ), true );
 
 	if ( ! is_user_logged_in() &amp;&amp; $is_note ) {
 		return new WP_Error(
@@ -31,10 +31,10 @@
 		 *
 		 * @since 4.7.0
 		 *
-		 * @param bool $allow_anonymous Whether to allow anonymous comments to
-		 *                              be created. Default `false`.
-		 * @param WP_REST_Request $request Request used to generate the
-		 *                                 response.
+		 * @param bool            $allow_anonymous Whether to allow anonymous comments to
+		 *                                         be created. Default `false`.
+		 * @param WP_REST_Request $request         Request used to generate the
+		 *                                         response.
 		 */
 		$allow_anonymous = apply_filters( 'rest_allow_anonymous_comments', false, $request );
 
@@ -48,11 +48,28 @@
 	}
 
 	// Limit who can set comment `author`, `author_ip` or `status` to anything other than the default.
-	if ( isset( $request['author'] ) &amp;&amp; get_current_user_id() !== $request['author'] &amp;&amp; ! current_user_can( 'moderate_comments' ) ) {
+	if ( isset( $request['author'] ) &amp;&amp; get_current_user_id() !== $request['author'] &amp;&amp; ! $this-&gt;check_assign_author_permission( $request['author'] ) ) {
 		return new WP_Error(
 			'rest_comment_invalid_author',
 			/* translators: %s: Request parameter. */
 			sprintf( __( "Sorry, you are not allowed to edit '%s' for comments." ), 'author' ),
+			array( 'status' =&gt; rest_authorization_required_code() )
+		);
+	}
+
+	/*
+	 * A reaction is always first-person. create_item() enforces one emoji per
+	 * user per note against the current user, and update_item() refuses to
+	 * reattribute one, so a reaction stored against somebody else would be a
+	 * row the uniqueness check and the reaction summary can never see.
+	 */
+	if (
+		! empty( $request['type'] ) &amp;&amp; 'reaction' === $request['type'] &amp;&amp;
+		isset( $request['author'] ) &amp;&amp; get_current_user_id() !== (int) $request['author']
+	) {
+		return new WP_Error(
+			'rest_comment_invalid_author',
+			__( 'Sorry, you are not allowed to add a reaction on behalf of another user.' ),
 			array( 'status' =&gt; rest_authorization_required_code() )
 		);
 	}
@@ -68,11 +85,19 @@
 		}
 	}
 
-	if ( $is_note &amp;&amp; ! empty( $request['post'] ) &amp;&amp; ! current_user_can( 'edit_post', (int) $request['post'] ) ) {
+	if ( $is_note &amp;&amp; ! empty( $request['post'] ) ) {
+		$target_check = $this-&gt;check_target_post_permission( (int) $request['post'], $request, true );
+
+		if ( is_wp_error( $target_check ) ) {
+			return $target_check;
+		}
+	}
+
+	if ( empty( $request['post'] ) ) {
 		return new WP_Error(
-			'rest_cannot_create_note',
-			__( 'Sorry, you are not allowed to create notes for this post.' ),
-			array( 'status' =&gt; rest_authorization_required_code() )
+			'rest_comment_invalid_post_id',
+			__( 'Sorry, you are not allowed to create this comment without a post.' ),
+			array( 'status' =&gt; 403 )
 		);
 	}
 
@@ -86,12 +111,14 @@
 		);
 	}
 
-	if ( empty( $request['post'] ) ) {
-		return new WP_Error(
-			'rest_comment_invalid_post_id',
-			__( 'Sorry, you are not allowed to create this comment without a post.' ),
-			array( 'status' =&gt; 403 )
-		);
+	/*
+	 * A note's target post was fully checked by check_target_post_permission()
+	 * above. Everything below applies to other comments only: a note is allowed
+	 * on a draft and on a post whose discussion is closed, and the rest would
+	 * repeat what that check already did.
+	 */
+	if ( $is_note ) {
+		return true;
 	}
 
 	$post = get_post( (int) $request['post'] );
@@ -104,15 +131,7 @@
 		);
 	}
 
-	if ( $is_note &amp;&amp; ! $this-&gt;check_post_type_supports_notes( $post-&gt;post_type ) ) {
-		return new WP_Error(
-			'rest_comment_not_supported_post_type',
-			__( 'Sorry, this post type does not support notes.' ),
-			array( 'status' =&gt; 403 )
-		);
-	}
-
-	if ( 'draft' === $post-&gt;post_status &amp;&amp; ! $is_note ) {
+	if ( 'draft' === $post-&gt;post_status ) {
 		return new WP_Error(
 			'rest_comment_draft_post',
 			__( 'Sorry, you are not allowed to create a comment on this post.' ),
@@ -136,7 +155,7 @@
 		);
 	}
 
-	if ( ! comments_open( $post-&gt;ID ) &amp;&amp; ! $is_note ) {
+	if ( ! comments_open( $post-&gt;ID ) ) {
 		return new WP_Error(
 			'rest_comment_closed',
 			__( 'Sorry, comments are closed for this item.' ),
@@ -147,7 +166,7 @@
 	return true;
 }
 </code></pre>
-<p class="wporg-dot-link-list"><a href="https://developer.wordpress.org/reference/files/wp-includes/rest-api/endpoints/class-wp-rest-comments-controller.php/">View all references</a> <a href="https://core.trac.wordpress.org/browser/tags/7.0/src/wp-includes/rest-api/endpoints/class-wp-rest-comments-controller.php#L499">View on Trac</a> <a href="https://github.com/WordPress/wordpress-develop/blob/7.0/src/wp-includes/rest-api/endpoints/class-wp-rest-comments-controller.php#L499-L640">View on GitHub</a></p></section> <section><h2 id="hooks">Hooks</h2> <dl>
+<p class="wporg-dot-link-list"><a href="https://developer.wordpress.org/reference/file/wp-includes/rest-api/endpoints/class-wp-rest-comments-controller.php/">View all references</a> <a href="https://core.trac.wordpress.org/browser/tags/7.2/src/wp-includes/rest-api/endpoints/class-wp-rest-comments-controller.php#L545">View on Trac</a> <a href="https://github.com/WordPress/wordpress-develop/blob/7.2/src/wp-includes/rest-api/endpoints/class-wp-rest-comments-controller.php#L545-L705">View on GitHub</a></p></section> <section><h2 id="hooks">Hooks</h2> <dl>
 <dt class="wp-block-wporg-code-reference-title has-normal-font-size"><a href="../../hooks/rest_allow_anonymous_comments.html"><span class="hook-func">apply_filters</span>( ‘rest_allow_anonymous_comments’, <nobr><span class="arg-type">bool</span> <span class="arg-name">$allow_anonymous</span></nobr>, <nobr><span class="arg-type">WP_REST_Request</span> <span class="arg-name">$request</span></nobr> )</a></dt>
 <dd>
 <p>Filters whether comments can be created via the REST API without authentication.</p> </dd>

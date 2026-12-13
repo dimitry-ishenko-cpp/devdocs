@@ -1,0 +1,258 @@
+<h1>Convex Collection</h1>
+<p><code>@tanstack/convex-db-collection</code> subscribes to a Convex query and keeps its rows in a TanStack DB collection. Use DB for local filters, joins, and optimistic writes. Convex still runs your server functions and handles authentication, reconnects, and access control.</p>
+<h2 id="install">Install</h2>
+<pre data-language="bash">npm install @tanstack/convex-db-collection @tanstack/db convex</pre>
+<h2 id="subscribe-to-a-query">Subscribe to a query</h2>
+<p>Use a public Convex query that returns an array of documents. The adapter infers document and argument types from your generated function reference.</p>
+<pre data-language="typescript">import { createCollection } from '@tanstack/db'
+import { convexCollectionOptions } from '@tanstack/convex-db-collection'
+import { ConvexClient } from 'convex/browser'
+import { api } from './convex/_generated/api'
+import type { FunctionReturnType } from 'convex/server'
+
+type Task = FunctionReturnType&lt;typeof api.tasks.list&gt;[number]
+
+const client = new ConvexClient('https://your-deployment.convex.cloud')
+
+export const tasks = createCollection(
+  convexCollectionOptions({
+    id: 'tasks',
+    client,
+    query: api.tasks.list,
+    queryArgs: { projectId },
+    getKey: (task: Task) =&gt; task._id,
+  }),
+)
+
+await tasks.preload()</pre>
+<p>An existing <code>ConvexReactClient</code>, including the client from <code>useConvex()</code>, also works. The adapter imports neither React nor the Convex runtime. Keep the client and collection stable across renders.</p>
+<p>Create fresh adapter options for each direct <code>createCollection</code> call. Reusing the same options, including a shallow copy, throws. A <code>collectionOptions</code> descriptor can still materialize independent collections in separate <code>DbClient</code> instances.</p>
+<p>Each result replaces the subscribed query's rows. Missing documents are deleted, and missing fields are removed. An empty array is a ready, empty collection. Keys must be unique strings or finite numbers. Duplicate keys reject the complete result and preserve the last valid snapshot.</p>
+<p><code>convexCollectionOptions</code> uses eager sync. DB filters, ordering, and limits apply locally to the subscribed result. They do not change your Convex query or fetch documents outside its result. To change the query arguments, create a new collection with a distinct ID.</p>
+<h2 id="write-through-convex-mutations">Write through Convex mutations</h2>
+<p>Supply handlers for the operations your application supports. Await mutations on the same client used for the subscription.</p>
+<pre data-language="typescript">import { createCollection } from '@tanstack/db'
+import { convexCollectionOptions } from '@tanstack/convex-db-collection'
+
+const tasks = createCollection(
+  convexCollectionOptions({
+    id: 'tasks',
+    client,
+    query: api.tasks.list,
+    queryArgs: { projectId },
+    getKey: (task: Task) =&gt; task._id,
+    onUpdate: async ({ transaction }) =&gt; {
+      await Promise.all(
+        transaction.mutations.map(({ original, changes }) =&gt;
+          client.mutation(api.tasks.update, {
+            id: original._id,
+            ...changes,
+          }),
+        ),
+      )
+    },
+    onDelete: async ({ transaction }) =&gt; {
+      await Promise.all(
+        transaction.mutations.map(({ original }) =&gt;
+          client.mutation(api.tasks.remove, { id: original._id }),
+        ),
+      )
+    },
+  }),
+)
+
+const taskId: string = selectedTask._id
+const transaction = tasks.update(taskId, (task) =&gt; {
+  task.completed = true
+})
+await transaction.when('settled')</pre>
+<p>DB applies optimistic writes immediately. Successful Convex mutation promises wait for the client's queries to catch up. Before a handler settles, the adapter reads the latest cached result and waits for DB to accept its sync writes. It does not wait for visibility held by that same optimistic transaction. If a wrapping persistence layer rejects source acceptance, that sync run stays failed. Call <code>collection.reload()</code> before retrying replay. After readiness, a provider query error can recover when a later valid result arrives. A failed first load requires <code>reload()</code>. A rejected handler rolls back its optimistic writes.</p>
+<p>Awaiting an HTTP mutation, an action, a different client's mutation, or a detached promise does not provide this query synchronization guarantee. Avoid applying Convex optimistic updates to the same query, because the adapter would receive those local results as source data.</p>
+<p>A DB transaction does not make several Convex calls atomic. For atomic batches, send the complete batch through one Convex mutation. That mutation defines argument validation, authorization, and server write behavior.</p>
+<h3 id="inserts-and-generated-ids">Inserts and generated IDs</h3>
+<p>Convex assigns <code>_id</code> on the server. DB needs a stable key before an optimistic insert. For optimistic inserts, add an application key such as <code>clientId</code> to your schema and documents. Use that key in <code>getKey</code> and send it through your insert mutation. Use <code>select</code> to omit server-only fields from the local row type.</p>
+<pre data-language="typescript">convexCollectionOptions({
+  client,
+  query: api.tasks.list,
+  queryArgs: { projectId },
+  select: (tasks) =&gt; tasks.map((task) =&gt; ({
+    clientId: task.clientId,
+    projectId: task.projectId,
+    title: task.title,
+  })),
+  getKey: (task: { clientId: string; projectId: string; title: string }) =&gt; task.clientId,
+  onInsert: async ({ transaction }) =&gt; {
+    await Promise.all(
+      transaction.mutations.map(({ modified }) =&gt;
+        client.mutation(api.tasks.create, {
+          clientId: modified.clientId,
+          projectId: modified.projectId,
+          title: modified.title,
+        }),
+      ),
+    )
+  },
+})</pre>
+<p>Insert a local row with <code>tasks.insert({ clientId: crypto.randomUUID(), projectId, title })</code>. The server query must return the same <code>clientId</code>.</p>
+<p>Alternatively, call <code>client.mutation(api.tasks.create, args)</code> directly. The subscription adds the resulting document with its server ID. The adapter does not invent Convex IDs or silently replace temporary keys.</p>
+<h2 id="project-query-results">Project query results</h2>
+<p>For an envelope or a nullable document, supply <code>select</code>. Its output is the complete set of rows for that collection.</p>
+<pre data-language="typescript">convexCollectionOptions({
+  client,
+  query: api.tasks.listWithMetadata,
+  queryArgs: { projectId },
+  select: (result) =&gt; result.tasks,
+  getKey: (task: Task) =&gt; task._id,
+})
+
+convexCollectionOptions({
+  client,
+  query: api.tasks.get,
+  queryArgs: { id: taskId },
+  select: (task) =&gt; (task === null ? [] : [task]),
+  getKey: (task: Task) =&gt; task._id,
+})</pre>
+<p>Keep projections synchronous and treat query results as immutable. A projection can change the row shape. A standard schema can validate local writes through the collection's <code>schema</code> option.</p>
+<h2 id="complete-eager-pagination">Complete eager pagination</h2>
+<p>Use <code>convexPaginatedCollectionOptions</code> for a complete eager mirror of a finite query that returns Convex's <code>PaginationResult</code>. The adapter supplies <code>paginationOpts</code>, loads every page automatically, and keeps the full result and its page subscriptions in memory. <code>preload()</code> waits for the whole result. Set a server-side scope such as a project or workspace before using it with a large table.</p>
+<pre data-language="typescript">import { createCollection } from '@tanstack/db'
+import { convexPaginatedCollectionOptions } from '@tanstack/convex-db-collection'
+
+const tasks = createCollection(
+  convexPaginatedCollectionOptions({
+    id: 'project-tasks',
+    client,
+    query: api.tasks.paginated,
+    queryArgs: { projectId },
+    pageSize: 100,
+    maxRows: 5_000,
+    getKey: (task: Task) =&gt; task._id,
+  }),
+)
+
+await tasks.preload()</pre>
+<p>Your server query must pass <code>paginationOpts</code> through to the same ordered Convex database query on every call. Use Convex's <code>paginationOptsValidator</code> for argument validation.</p>
+<p>The adapter keeps each loaded cursor range subscribed. Fixed <code>endCursor</code> boundaries prevent gaps when rows move or are deleted. Convex split hints replace a range with two subscriptions. The adapter publishes a replacement only after every range is available and the final page reports exhaustion. <code>preload()</code> waits for this complete initial result. During later page acquisition, the last complete snapshot stays visible.</p>
+<p><code>pageSize</code> defaults to 100 and must be a positive safe integer. It sets the initial request size. Reactive ranges can contain more rows after inserts. Both supported clients use their public query subscription APIs, without experimental pagination methods.</p>
+<p><code>maxRows</code> defaults to 10,000 and must be a positive safe integer. It caps the accepted complete result. An oversized result rejects with <code>RangeError</code> before the adapter publishes it or continues past a known oversized prefix. Initial <code>preload()</code> rejects; later growth preserves the last accepted snapshot and reports the error through <code>onError</code> and <code>getSyncError()</code>. Raise the finite cap only for a source size your application can hold.</p>
+<p>The cap does not limit the bytes in a server response or guarantee peak memory use. A single reactive page can already exceed it. <code>pageSize</code> does not bound total memory or initial load time. Initial acquisition can inspect earlier cached pages repeatedly as it extends the cursor chain.</p>
+<p>In eager mode, <code>select</code> receives the complete row array. DB applies local filters, joins, ordering, and limits to that mirror.</p>
+<h2 id="lazy-pagination-for-a-fixed-query">Lazy pagination for a fixed query</h2>
+<p>Set <code>syncMode: 'on-demand'</code> on the same paginated factory to acquire pages as an ordered DB query needs them. Declare the server query's leading numeric order with <code>queryOrder</code>. The server function must always paginate that same query in that direction.</p>
+<pre data-language="typescript">import type { FunctionReference, PaginationOptions, PaginationResult } from 'convex/server'
+
+type RankedTask = { _id: string; rank: number }
+const paginatedByRank: FunctionReference&lt;
+  'query',
+  'public',
+  { projectId: string; paginationOpts: PaginationOptions },
+  PaginationResult&lt;RankedTask&gt;
+&gt; = api.tasks.paginatedByRank
+
+const tasks = createCollection(
+  convexPaginatedCollectionOptions({
+    client,
+    query: paginatedByRank,
+    queryArgs: { projectId },
+    syncMode: 'on-demand',
+    queryOrder: { field: 'rank', direction: 'asc' },
+    autoIndex: 'eager',
+    defaultIndexType: BTreeIndex,
+    pageSize: 100,
+    getKey: (task) =&gt; task._id,
+  }),
+)
+
+const window = createLiveQueryCollection((q) =&gt;
+  q.from({ task: tasks })
+    .orderBy(({ task }) =&gt; task.rank)
+    .orderBy(({ task }) =&gt; task._id)
+    .select(({ task }) =&gt; task)
+    .limit(25),
+)
+await window.preload()
+await window.utils.setWindow({ offset: 25, limit: 25 })</pre>
+<p>Import <code>createLiveQueryCollection</code> and <code>BTreeIndex</code> from <code>@tanstack/db</code>. The leading DB order must match <code>queryOrder</code>; trailing order terms run locally. Each load acquires a contiguous prefix with every row tied at its leading boundary. This may load more rows than the displayed window. Offset windows acquire the preceding prefix too. An unlimited source request, including <code>tasks.preload()</code>, loads the whole query. With no demand or a zero limit, no page is started.</p>
+<p>The explicit query type above states the server contract. Convex's generated API normally supplies that type, so an app can pass <code>api.tasks.paginatedByRank</code> directly.</p>
+<p>The initial profile supports finite numeric leading fields, aligned ordered windows, core boundary-tie requests, and forward continuations. It rejects other source filters and differently ordered requests. Put application filters in the fixed server query's arguments. <code>select</code> on the collection options is unavailable in on-demand mode; use DB query projections as shown above. This API does not translate general DB queries into Convex functions.</p>
+<p>Loaded ranges stay subscribed until collection cleanup. Later inserts, deletes, moves, splits, and reconnects repair the active windows. A change to a loaded range is applied at once, also while a request still waits for a later range, so a successful mutation handler sees its own write. A loaded range that splits keeps its last result until both halves arrive. While more coverage is pending, a public live query retains its last complete window. A successful subset load waits for its accepted writes to become visible, including when optimistic writes hold them. <code>utils.awaitSync()</code> waits for source acceptance and remains safe inside mutation handlers.</p>
+<p><code>maxRows</code> also caps the retained lazy prefix. It does not bound requests, network bytes, scans, or peak memory. A boundary tie or a whole-source request can still require the complete query. Use server-side scoping and a suitable finite cap for your application.</p>
+<h2 id="durable-offline-writes">Durable offline writes</h2>
+<p>Use the existing durable outbox with the Convex bridge:</p>
+<pre data-language="bash">npm install @tanstack/offline-transactions</pre>
+<p>Start from a stable Collection that uses an application key such as <code>clientId</code>. Keep its ID, registry key, and named mutation function stable across reloads.</p>
+<pre data-language="typescript">import { IndexedDBAdapter, startOfflineExecutor } from '@tanstack/offline-transactions'
+import { convexMutationCodec, convexOfflineMutation } from '@tanstack/convex-db-collection/offline'
+
+type Task = { clientId: string; title: string; completed: boolean }
+
+const executor = startOfflineExecutor({
+  mutationCodec: convexMutationCodec,
+  collections: { tasks },
+  storage: new IndexedDBAdapter('project-task-outbox'),
+  mutationFns: {
+    saveTask: convexOfflineMutation({
+      client,
+      mutation: api.tasks.saveIdempotently,
+      collections: [tasks],
+      getArgs: ({ transaction }) =&gt; {
+        const task = transaction.mutations[0].modified as Task
+        return { clientId: task.clientId, title: task.title, completed: task.completed }
+      },
+    }),
+  },
+})
+
+await executor.waitForInit()
+
+const addTask = executor.createOfflineAction&lt;Task&gt;({
+  mutationFnName: 'saveTask',
+  onMutate: (task) =&gt; { tasks.insert(task) },
+})
+
+const transaction = addTask({
+  clientId: crypto.randomUUID(),
+  title: 'Works after a reload',
+  completed: false,
+})
+
+void transaction.when('settled').catch(reportError)</pre>
+<p>Use the offline action to create durable writes. Calling <code>tasks.insert()</code> directly uses its normal handler and does not enter the durable outbox. The example's <code>tasks</code> Collection must project the same <code>Task</code> shape and use <code>clientId</code> as its key.</p>
+<p>The opt-in codec preserves Convex BigInt, binary data, special floats, and undefined fields in mutation changes. Keep the same codec configured across reloads. Missing or incompatible codecs stop replay and retain the stored work. Transaction metadata keeps the outbox’s existing JSON/Date/Temporal behavior.</p>
+<p>The outbox records the transaction before sending it. After a reload, the executor restores pending optimistic writes and replays their named mutation functions. The bridge supplies the original <code>idempotencyKey</code>, waits for the Convex mutation, then waits for each configured Collection to accept its source snapshot. It does not wait for visibility held by that same optimistic transaction. If a wrapping persistence layer rejects source acceptance, that sync run stays failed. Call <code>collection.reload()</code> before retrying replay. After readiness, a provider query error can recover when a later valid result arrives. A failed first load requires <code>reload()</code>.</p>
+<p>Convex handles WebSocket interruptions without rejecting the mutation promise. Argument-construction errors and rejected mutation calls are terminal failures. The bridge turns them into <code>NonRetriableError</code>, so the executor rolls back instead of retrying invalid writes indefinitely. A later source-sync failure can retry with the original key.</p>
+<h3 id="deduplicate-on-the-server">Deduplicate on the server</h3>
+<p>Your Convex mutation must accept <code>idempotencyKey: v.string()</code>. In that same mutation transaction:</p>
+<ol>
+<li>Look up the key in an indexed receipts table.</li>
+<li>If a receipt exists, return its saved result.</li>
+<li>Apply the complete write or batch.</li>
+<li>Store the key and result in the receipts table.</li>
+</ol>
+<p>Convex executes these writes atomically. A client can lose an acknowledgement after the server commits, so SDK request deduplication alone cannot replace this durable receipt. Keep receipts for at least the full replay lifetime. Scope receipt keys to the authenticated owner, and apply authorization before returning a saved result.</p>
+<p>The <a href="https://github.com/TanStack/db/blob/main/packages/convex-db-collection/e2e/backend/convex/tasks.ts" target="_blank" rel="noopener">real backend test fixture</a> shows an idempotent write mutation. It is an isolated test backend without application authorization, so add your own access checks.</p>
+<p>For atomic batches, <code>getArgs</code> must include every operation in the offline transaction and your server mutation must apply them together. The example handles one insert per action. Supply the platform's storage and coordination adapters when using the executor outside a browser. See the <a href="../guides/offline-transactions.html">offline transactions guide</a> for leadership, storage failures, retry policy, and disposal.</p>
+<p>The outbox stores pending writes, not a full offline read cache. Pair the Collection with DB's persistence support when it must show previously synced rows after a reload without network access.</p>
+<h2 id="errors-and-cleanup">Errors and cleanup</h2>
+<pre data-language="typescript">convexCollectionOptions({
+  client,
+  query: api.tasks.list,
+  queryArgs: { projectId },
+  getKey: (task: Task) =&gt; task._id,
+  onError: (error) =&gt; reportError(error),
+})</pre>
+<p>An initial subscription or projection error rejects <code>preload()</code> with the original error, ends that sync run, and releases its query subscription. Call <code>collection.reload()</code> to try again. Later recoverable errors preserve existing rows, set <code>collection.health.failureReason</code>, and call <code>onError</code>. A valid query result clears that failure reason. <code>collection.utils.getSyncError()</code> returns the latest error, but this getter is not reactive. A rejected source acceptance stops the run and sets its health error; it also requires <code>reload()</code>.</p>
+<p>Collection cleanup rejects while live queries or Effects read it. Unmount those consumers first, or use <code>collection.cleanup({ dependents: true })</code>. Cleanup unsubscribes and invalidates callbacks from that sync run. It does not close the shared Convex client. After a restart, the first result replaces retained data, including when the result is empty. The Convex client serves a query's cached result to a new subscription at once, so a restart soon after cleanup can start from the previous run's rows until the server's next result. A cached error does not fail the restarted run: it waits for the server's result instead, so a query that has recovered is not reported failed again. The same holds for a Collection that subscribes to a query another subscription on the same client has in error. Close the client separately when your application no longer needs it.</p>
+<h2 id="scope">Scope</h2>
+<p>This adapter uses the supported <code>onUpdate</code> and <code>watchQuery</code> APIs, tested with Convex 1.47.0 and a real isolated local Convex backend. It does not access private client fields or implement a second Convex protocol.</p>
+<p>Convex only exposes data through your server functions. The adapter cannot bypass authorization, subscribe directly to an arbitrary table, or translate arbitrary DB predicates into Convex functions. Queries remain subject to Convex read and result limits. A paginated query result describes one page, not a complete table. Automatic reactive pagination uses <code>convexPaginatedCollectionOptions</code>. Arbitrary server predicate pushdown is not implemented.</p>
+<p>Convex manages connection recovery. Use the offline bridge for durable writes. A full read cache and an SSR snapshot fetch remain separate concerns. Reuse your existing Convex authentication setup. For SSR, use request-scoped <code>DbClient</code> instances and the DB hydration APIs. A module-scoped descriptor can wrap <code>convexCollectionOptions</code> with <code>collectionOptions</code>; each client receives fresh adapter state. Supply an appropriate Convex client for each request and close it when finished.</p>
+<h2 id="run-the-backend-tests">Run the backend tests</h2>
+<pre data-language="bash">pnpm --filter @tanstack/convex-db-collection... build
+pnpm --filter @tanstack/convex-db-collection test:e2e</pre>
+<p>The test command starts an anonymous local Convex backend, deploys the fixture, runs both client integrations and generated process-crash histories, then stops the backend. It needs network access on the first run to download Convex's backend binary. It does not use your cloud deployment or deploy key.</p><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; 2021-present Tanner Linsley<br>Licensed under the MIT License.<br>
+    <a href="https://tanstack.com/db/latest/docs/collections/convex-collection" class="_attribution-link">https://tanstack.com/db/latest/docs/collections/convex-collection</a>
+  </p>
+</div>

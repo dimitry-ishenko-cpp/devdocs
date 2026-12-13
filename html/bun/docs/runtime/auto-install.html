@@ -1,41 +1,72 @@
 <header><h1>Auto-install</h1>
 <p>Bun's automatic package installation feature for standalone script execution</p></header><div>
-<p>If Bun finds no <code>node_modules</code> directory in the working directory or higher, it abandons Node.js-style module resolution in favor of the <strong>Bun module resolution algorithm</strong>.</p>
+<p>If Bun finds no <code>node_modules</code> directory in the directory of the importing file or higher, it abandons Node.js-style module resolution in favor of the <strong>Bun module resolution algorithm</strong>.</p>
 <p>Under Bun-style module resolution, Bun auto-installs every imported package on the fly into a <a href="../pm/global-cache.html">global module cache</a> during execution. <a href="../pm/cli/install.html"><code>bun install</code></a> uses the same cache.</p>
 <div data-lang="ts">
 <div><span translate="no">index.ts</span></div>
-<div><div><div><div data-h="0"><pre data-language="typescript">import { foo } from "foo"; // install `latest` version
+<div><div><div><div><div data-h="0"><pre data-language="typescript">import { foo } from "foo"; // install `latest` version
 
-foo();</pre></div></div></div></div>
+foo();</pre></div></div></div></div></div>
 </div>
 <p>The first time you run this script, Bun auto-installs <code>"foo"</code> and caches it. Later runs use the cached version.</p>
+<p>Auto-install is off when a <a href="bunfig.html#install-security-scanner">security scanner</a> is configured in the global <code>.bunfig.toml</code>, or in a <code>bunfig.toml</code> from the working directory or the importing file up to the <a href="#project-root">project root</a>. It is also off when one of those files can't be parsed, or when a <code>package.json</code> that Bun reads to find the project root can't be read or parsed. <code>-i</code> and <code>--install</code> do not turn it back on. The import fails and tells you to run <code>bun install</code>.</p>
+<hr>
+<h2 id="project-root">Project root</h2>
+<p>Auto-install reads the lockfile and the settings of one project, the project of the importing file:</p>
+<ol>
+<li>The nearest directory, at or above the file, that has a <code>package.json</code> with a <code>name</code>, <code>workspaces</code>, or dependencies. A <code>package.json</code> without any of them, such as <code>{ "type": "commonjs" }</code>, belongs to the project above it.</li>
+<li>The workspace root, if that directory is a member of a workspace.</li>
+<li>The topmost directory that has a <code>package.json</code>, if none of them has a <code>name</code>, <code>workspaces</code>, or dependencies.</li>
+<li>The directory of the file, if there is no <code>package.json</code>.</li>
+</ol>
+<p>A file in <code>node_modules</code> belongs to the project that the <code>node_modules</code> directory is in. Bun reads the lockfile of the project root only. It reads a <code>.npmrc</code> and the <code>[install]</code> settings of a <code>bunfig.toml</code> in each directory from the project root down to the importing file, and in the directory where you started <code>bun</code>.</p>
+<p>The first import that needs auto-install decides the project for the rest of the process.</p>
 <hr>
 <h2 id="version-resolution">Version resolution</h2>
 <p>Bun determines which version to install as follows:</p>
 <ol>
-<li>Check for a <code>bun.lock</code> file in the project root. If it exists, use the version specified in the lockfile.</li>
-<li>Otherwise, scan up the tree for a <code>package.json</code> that includes <code>"foo"</code> as a dependency. If found, use the specified semver version or version range.</li>
+<li>Scan up the tree for a <code>package.json</code> that lists <code>"foo"</code> in <code>dependencies</code>, <code>devDependencies</code>, <code>optionalDependencies</code>, or <code>peerDependencies</code>. If found, use the specified semver version or version range.</li>
 <li>Otherwise, use <code>latest</code>.</li>
+<li>Look for a <code>bun.lock</code> file in the <a href="#project-root">project root</a>. If the lockfile has a version of <code>"foo"</code> that satisfies the range, use that version.</li>
 </ol>
+<p>The dependencies of a package that comes from the lockfile also load the versions in the lockfile.</p>
+<p>A <code>workspace:</code>, <code>file:</code>, or <code>link:</code> dependency loads from its folder on disk, and so does a workspace package that a range matches. Nothing is copied. A tarball (a <code>file:</code> path or a URL) is extracted into the cache.</p>
+<p>Without a lockfile, Bun reads <code>overrides</code>, <code>resolutions</code>, <code>catalog</code>, <code>catalogs</code>, and <code>workspaces</code> from the <code>package.json</code> of the project root. A peer dependency of an auto-installed package loads the version that this <code>package.json</code> lists, if it lists one.</p>
 <hr>
 <h2 id="cache-behavior">Cache behavior</h2>
 <p>Once Bun determines a version or version range, it:</p>
 <ol>
 <li>Checks the module cache for a compatible version. If one exists, uses it.</li>
 <li>When resolving <code>latest</code>, checks if <code>package@latest</code> was downloaded and cached in the last <em>24 hours</em>. If so, uses it.</li>
-<li>Otherwise, downloads and installs the appropriate version from the <code>npm</code> registry.</li>
+<li>Otherwise, downloads and installs the appropriate version from the registry.</li>
 </ol>
+<p>With <code>bun --prefer-offline</code> (or <a href="bunfig.html#install-prefer"><code>install.prefer = "offline"</code></a>), Bun resolves versions and tags from the cached registry metadata, however old it is, and only asks the registry for a package that is not in the cache.</p>
+<p>The first import of a package that is not in the cache blocks the thread until the download finishes. Timers and other requests' handlers do not run inside <code>require()</code>, <code>import()</code>, or <code>Bun.resolveSync()</code>.</p>
+<p>The import fails if the registry sends nothing for about 30 seconds (<code>BUN_CONFIG_HTTP_IDLE_TIMEOUT</code> changes that).</p>
+<p>When the registry responds that a package doesn't exist (404), Bun doesn't request it again for 5 minutes, or less if the response's <code>Cache-Control</code> says so. After any other failure of a lookup or a download, such as a 5xx or a dropped connection, Bun retries the request a few times. If the import still fails, an import in a later turn of the event loop (after a timer or I/O) sends the request again.</p>
+<p>When Bun cannot write to the cache, on a read-only file system for example, packages that are already in the cache still load. An import that needs a download throws the same error as an import of a missing package, with the reason as a note.</p>
+<hr>
+<h2 id="registries">Registries</h2>
+<p>Bun downloads packages from the npm registry (<code>https://registry.npmjs.org/</code>) unless you configure another one. Auto-install reads the default registry, the scoped registries, and their credentials from <a href="bunfig.html#install-registry"><code>bunfig.toml</code></a> and from <a href="../pm/npmrc.html"><code>.npmrc</code></a>.</p>
+<div data-lang="ini">
+<div><span translate="no">.npmrc</span></div>
+<div><div><div><div><div data-h="1"><pre>@myorg:registry=https://npm.myorg.com/
+//npm.myorg.com/:_authToken=${NPM_TOKEN}</pre></div></div></div></div></div>
+</div>
+<p>Bun reads the user's <code>.npmrc</code>, then the <code>.npmrc</code> in the directory where you started <code>bun</code>, then each <code>.npmrc</code> from the <a href="#project-root">project root</a> down to the importing file. Then it reads the <code>[install]</code> section of each <code>bunfig.toml</code> in those same directories, in the same order. Later files override earlier ones, so the file closest to the importing file wins. If you started <code>bun</code> from a directory inside the project, that directory's files are read in their normal position instead of first. Other <code>.npmrc</code> options, such as <code>cache</code>, apply to <code>bun install</code> and the other package manager commands only. <code>install.auto</code> and <code>install.prefer</code> count only in the directory where you started <code>bun</code>.</p>
+<p>Auto-install replaces <code>${NAME}</code> with a variable from the environment of the script, which includes its <code>.env</code> files. <code>bun install</code> reads <code>.env.production</code> where a script reads <code>.env.development</code> by default.</p>
 <hr>
 <h2 id="installation">Installation</h2>
 <p>Bun installs and caches packages into <code>&lt;cache&gt;/&lt;pkg&gt;@&lt;version&gt;</code>, so Bun can cache multiple versions of the same package at once. It also creates a symlink under <code>&lt;cache&gt;/&lt;pkg&gt;/&lt;version&gt;</code> to speed up looking up all cached versions of a package.</p>
+<p>A package whose tarball ships a <code>node_modules</code> folder (<code>bundledDependencies</code>) loads the packages in that folder from there, and its other dependencies from the cache.</p>
 <hr>
 <h2 id="version-specifiers">Version specifiers</h2>
 <p>To bypass version resolution entirely, specify a version or version range directly in your import statement.</p>
 <div data-lang="ts">
 <div><span translate="no">index.ts</span></div>
-<div><div><div><div data-h="1"><pre data-language="typescript">import { z } from "zod@3.0.0"; // specific version
+<div><div><div><div><div data-h="2"><pre data-language="typescript">import { z } from "zod@3.0.0"; // specific version
 import { z } from "zod@next"; // npm tag
-import { z } from "zod@^3.20.0"; // semver range</pre></div></div></div></div>
+import { z } from "zod@^3.20.0"; // semver range</pre></div></div></div></div></div>
 </div>
 <hr>
 <h2 id="benefits">Benefits</h2>
@@ -54,6 +85,9 @@ import { z } from "zod@^3.20.0"; // semver range</pre></div></div></div></div>
 <ul>
 <li>No Intellisense. TypeScript auto-completion in IDEs relies on type declaration files inside <code>node_modules</code>. We are investigating solutions to this.</li>
 <li>No <a href="https://github.com/ds300/patch-package" target="_blank" rel="noopener noreferrer">patch-package</a> support</li>
+<li>No git dependencies. Run <code>bun install</code> for a dependency on a git URL.</li>
+<li>An <code>overrides</code> or <code>resolutions</code> entry applies only if it names a version, a range, a tag, an <code>npm:</code> alias, or a <code>catalog:</code>. One that points at a folder (<code>file:</code>, <code>link:</code>), a tarball, or a git repository does not apply. Run <code>bun install</code> for those.</li>
+<li>One project per process. The registries, <code>overrides</code>, <code>resolutions</code>, and catalogs of another project do not apply to the files that the process imports from it.</li>
 </ul>
 <hr>
 <h2 id="faq">FAQ</h2>

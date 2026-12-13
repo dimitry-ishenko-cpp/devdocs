@@ -1,0 +1,165 @@
+<h1 class="wp-block-wporg-code-reference-title">WP_Abilities_Users::execute_users_query( <span class="arg-type">mixed</span> <span class="arg-name">$input</span> = <code class="arg-default">array()</code> ): <span class="return-type">array&lt;string,</span>
+</h1> <section><p>Executes the <code>core/users-query</code> ability.</p> </section> <section><h2 id="parameters">Parameters</h2> <dl>
+<dt>
+<code>$input</code><span class="type">mixed</span><span class="required">optional</span>
+</dt>
+<dd>
+<div class="desc"><span class="description">The ability input. </span></div>
+<p class="default">Default:<code>array()</code></p>
+</dd>
+</dl></section> <section><h2 id="return">Return</h2> <span class="return-type">array&lt;string,</span> mixed&gt;|<a href="../wp_error.html" rel="class">WP_Error</a> A page of user data, or a <a href="../wp_error.html" rel="class">WP_Error</a> on failure.</section> <section><h2 id="source">Source</h2> <pre class="wp-block-code" data-start="176" aria-label="Function source code" data-language="php"><code id="wporg-source-code" lang="php" class="language-php line-numbers">private function execute_users_query( $input = array() ) {
+	$input  = rest_sanitize_object( $input );
+	$fields = $this-&gt;normalize_fields( $input );
+
+	/*
+	 * A `where` that is not an object cannot be honored. Reject it rather than reading it
+	 * as no filter at all, which would widen the request to every readable user.
+	 */
+	$where = $this-&gt;get_input_object( $input, 'where' );
+	if ( null === $where ) {
+		return $this-&gt;invalid_filter_error( 'where', __( 'The where filter must be an object.' ) );
+	}
+
+	// Pagination that is not an object falls back to the defaults, like page values that cannot be parsed.
+	$pagination = $this-&gt;get_input_object( $input, 'pagination' ) ?? array();
+	$page       = $this-&gt;parse_filter_int( $pagination['page'] ?? 1, 1 ) ?? 1;
+
+	/*
+	 * On transports that skip schema validation, a filter that cannot be honored must
+	 * not be dropped, which would silently widen the query. Reject it instead, so the
+	 * query fails closed, as the content query does with its filters. WP_User_Query
+	 * ignores an empty list, so a list with no valid value left would return every user.
+	 */
+	$query_args = array();
+	foreach ( self::IDENTIFIER_LISTS as $key =&gt; $query_var ) {
+		if ( ! isset( $where[ $key ] ) ) {
+			continue;
+		}
+
+		$query_args[ $query_var ] = 'ids' === $key ? $this-&gt;normalize_id_list( $where[ $key ] ) : $this-&gt;normalize_string_list( $where[ $key ] );
+		if ( empty( $query_args[ $query_var ] ) ) {
+			return $this-&gt;invalid_filter_error(
+				"where[{$key}]",
+				/* translators: %s: The name of the filter, such as ids. */
+				sprintf( __( 'The %s filter must list one or more valid values.' ), $key )
+			);
+		}
+	}
+
+	/*
+	 * An explicit `per_page` always wins. Otherwise a request that lists users by ID, slug,
+	 * or username returns every matching user on the first page, since the input schema
+	 * caps each list at the maximum page size.
+	 */
+	$default_per_page     = empty( $query_args ) ? self::DEFAULT_PER_PAGE : self::MAX_PER_PAGE;
+	$per_page             = min( self::MAX_PER_PAGE, $this-&gt;parse_filter_int( $pagination['per_page'] ?? null, 1 ) ?? $default_per_page );
+	$query_args['number'] = $per_page;
+	$query_args['paged']  = $page;
+
+	if ( isset( $where['roles'] ) ) {
+		$query_args['role__in'] = $this-&gt;normalize_string_list( $where['roles'] );
+		if ( empty( $query_args['role__in'] ) ) {
+			return $this-&gt;invalid_filter_error( 'where[roles]', __( 'The roles filter must list one or more role names.' ) );
+		}
+	}
+
+	/*
+	 * The permission callback already refuses the role and username filters to callers
+	 * who cannot list users. Refuse them here too, rather than dropping them, which would
+	 * widen the query to every public author, so a direct call fails closed.
+	 */
+	$can_list_users = current_user_can( 'list_users' );
+	if ( isset( $where['roles'] ) &amp;&amp; ! $can_list_users ) {
+		return new WP_Error(
+			'users_cannot_filter_by_role',
+			__( 'Sorry, you are not allowed to filter users by role.' ),
+			array( 'status' =&gt; rest_authorization_required_code() )
+		);
+	}
+
+	if ( isset( $where['usernames'] ) &amp;&amp; ! $can_list_users ) {
+		return new WP_Error(
+			'users_cannot_filter_by_username',
+			__( 'Sorry, you are not allowed to filter users by username.' ),
+			array( 'status' =&gt; rest_authorization_required_code() )
+		);
+	}
+
+	$has_published_posts = $this-&gt;normalize_has_published_posts( $where );
+	if ( array_key_exists( 'has_published_posts', $where ) &amp;&amp; null === $has_published_posts ) {
+		return $this-&gt;invalid_filter_error( 'where[has_published_posts]', __( 'The has_published_posts filter must be true or list one or more post type names.' ) );
+	}
+
+	/*
+	 * Callers who cannot list users only see public authors, as in the REST users
+	 * controller, so the filter is always applied for them. This intentionally excludes
+	 * the caller's own account when they have no published posts, which
+	 * `core/get-user-info` returns instead.
+	 */
+	if ( null !== $has_published_posts || ! $can_list_users ) {
+		/*
+		 * The post types are always resolved here rather than passed as `true`.
+		 * WP_User_Query reads `true` as `get_post_types( array( 'public' =&gt; true ) )`,
+		 * which is not the same as the publicly viewable set the rest of the ability
+		 * uses. Resolving here also picks up post types registered or unregistered
+		 * after the input schema was built.
+		 */
+		$public_post_types = $this-&gt;get_public_post_types();
+
+		$has_published_posts = is_array( $has_published_posts )
+			? array_values( array_intersect( $public_post_types, $has_published_posts ) )
+			: $public_post_types;
+
+		if ( empty( $has_published_posts ) ) {
+			return $this-&gt;prepare_output( array(), 0, 0 );
+		}
+
+		$query_args['has_published_posts'] = $has_published_posts;
+	}
+
+	$query = new WP_User_Query( $query_args );
+
+	/*
+	 * The rows and the totals come from the same query, so they agree. As in the REST
+	 * users controller, rows are not filtered by site membership afterwards: on
+	 * multisite, WP_User_Query already limits the query to members of the current site.
+	 */
+	$total_users = $query-&gt;get_total();
+	$total_pages = (int) ceil( $total_users / $per_page );
+
+	/*
+	 * A page past the last one does not exist, so report it as not found instead of
+	 * returning a bare empty list. A genuinely empty result set still returns zero
+	 * totals and no error.
+	 */
+	if ( $total_users &gt; 0 &amp;&amp; $page &gt; $total_pages ) {
+		return $this-&gt;invalid_page_number_error();
+	}
+
+	$users = array();
+	foreach ( $query-&gt;get_results() as $user ) {
+		if ( ! $user instanceof WP_User ) {
+			continue;
+		}
+
+		$users[] = $this-&gt;format_user( $user, $fields );
+	}
+
+	return $this-&gt;prepare_output( $users, $total_users, $total_pages );
+}
+</code></pre>
+<p class="wporg-dot-link-list"><a href="https://developer.wordpress.org/reference/file/wp-includes/abilities/class-wp-abilities-users.php/">View all references</a> <a href="https://core.trac.wordpress.org/browser/tags/7.2/src/wp-includes/abilities/class-wp-abilities-users.php#L176">View on Trac</a> <a href="https://github.com/WordPress/wordpress-develop/blob/7.2/src/wp-includes/abilities/class-wp-abilities-users.php#L176-L315">View on GitHub</a></p></section>  <section><h2 id="changelog">Changelog</h2> <section style="margin-top:var(--wp--preset--spacing--20)"><figure class="wp-block-table "><table>
+<thead><tr>
+<th scope="col">Version</th>
+<th scope="col">Description</th>
+</tr></thead>
+<tbody><tr class="">
+<td><a href="https://developer.wordpress.org/reference/since/7.2.0/">7.2.0</a></td>
+<td>Introduced.</td>
+</tr></tbody>
+</table></figure></section> </section><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; 2003&ndash;2026 WordPress Foundation<br>Licensed under the GNU GPLv2+ License.<br>
+    <a href="https://developer.wordpress.org/reference/classes/wp_abilities_users/execute_users_query" class="_attribution-link">https://developer.wordpress.org/reference/classes/wp_abilities_users/execute_users_query</a>
+  </p>
+</div>

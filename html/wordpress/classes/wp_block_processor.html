@@ -414,6 +414,7 @@ return (
 	 * associated with token boundaries still point to the delimiters even
 	 * when processing HTML spans, so there’s no need to track them independently.
 	 *
+	 * @since 6.9.0
 	 * @var 'push'|'void'|'pop'|null
 	 */
 	private $next_stack_op = null;
@@ -707,6 +708,11 @@ return (
 					$this-&gt;open_blocks_at[]         = $after_prev_delimiter;
 					$this-&gt;open_blocks_length[]     = 0;
 					$this-&gt;was_void                 = true;
+
+					if ( $backup &gt; 0 ) {
+						$this-&gt;last_error = self::INCOMPLETE_INPUT;
+					}
+
 					return true;
 				}
 
@@ -849,12 +855,31 @@ return (
 			 * This also matches the behavior in the official block parser,
 			 * even though it allows for matching invalid JSON content.
 			 *
+			 * The delimiter must also be a single complete HTML comment.
+			 *
 			 * &lt;!-- /wp:core/paragraph {"dropCap":true} /-⃨-⃨&gt;⃨
 			 */
-			$comment_closing_at = strpos( $text, '--&gt;', $json_at );
-			if ( false === $comment_closing_at ) {
+			$after_comment_end = $this-&gt;find_html_comment_end( $comment_opening_at, $end );
+
+			/*
+			 * The reported end of the comment could be after the end of the document if
+			 * no actual end was found, so differentiate a comment ending at the end of
+			 * the document from documents with missing comment ends.
+			 */
+			if ( $after_comment_end &gt;= $end &amp;&amp; ! str_ends_with( $text, '--&gt;' ) &amp;&amp; ! str_ends_with( $text, '--!&gt;' ) ) {
 				goto incomplete;
 			}
+
+			/*
+			 * Only normative comment closers are recognized block delimiters,
+			 * so skip past any HTML comments ending in `--!&gt;`.
+			 */
+			if ( '!' === $text[ $after_comment_end - 2 ] ) {
+				$at = $after_comment_end;
+				continue;
+			}
+
+			$comment_closing_at = $after_comment_end - 3;
 
 			// &lt;!-- /wp:core/paragraph {"dropCap":true} /⃨--&gt;
 			if ( '/' === $text[ $comment_closing_at - 1 ] ) {
@@ -877,7 +902,7 @@ return (
 					break;
 				}
 
-				$at = $this-&gt;find_html_comment_end( $comment_opening_at, $end );
+				$at = $after_comment_end;
 				continue;
 			}
 
@@ -885,6 +910,7 @@ return (
 			 * There's JSON, so attempt to find its boundary.
 			 *
 			 * @todo It’s likely faster to scan forward instead of in reverse.
+			 * @todo Skip ahead with `strcspn()` and decide only on syntax characters.
 			 *
 			 * &lt;!-- /wp:core/paragraph {"dropCap":true}⃨ ⃨/--&gt;
 			 */
@@ -906,7 +932,7 @@ return (
 						break 2;
 
 					default:
-						++$at;
+						$at = $after_comment_end;
 						continue 3;
 				}
 			}
@@ -916,7 +942,7 @@ return (
 			 * mandatory whitespace is missing.
 			 */
 			if ( 0 === $json_length || 0 === $after_json_whitespace_length ) {
-				$at = $this-&gt;find_html_comment_end( $comment_opening_at, $end );
+				$at = $after_comment_end;
 				continue;
 			}
 
@@ -927,6 +953,19 @@ return (
 
 		// The end of the document was reached without a match.
 		if ( self::MATCHED !== $this-&gt;state ) {
+			// Stop at top-level free-form HTML at the end of the document.
+			if ( $after_prev_delimiter &lt; $end ) {
+				$this-&gt;state                    = self::HTML_SPAN;
+				$this-&gt;after_previous_delimiter = $after_prev_delimiter;
+				$this-&gt;matched_delimiter_at     = $end;
+				$this-&gt;matched_delimiter_length = 0;
+				$this-&gt;open_blocks_at[]         = $after_prev_delimiter;
+				$this-&gt;open_blocks_length[]     = 0;
+				$this-&gt;was_void                 = true;
+
+				return true;
+			}
+
 			$this-&gt;state = self::COMPLETE;
 			return false;
 		}
@@ -1114,20 +1153,16 @@ return (
 	 *
 	 * @since 6.9.0
 	 *
-	 * @return array[]|null {
-	 *     Array of block structures.
+	 * @return array|null {
+	 *     An associative array of a single parsed block object. See WP_Block_Parser_Block.
 	 *
-	 *     @type array ...$0 {
-	 *         An associative array of a single parsed block object. See WP_Block_Parser_Block.
-	 *
-	 *         @type string|null $blockName    Name of block.
-	 *         @type array       $attrs        Attributes from block comment delimiters.
-	 *         @type array[]     $innerBlocks  List of inner blocks. An array of arrays that
-	 *                                         have the same structure as this one.
-	 *         @type string      $innerHTML    HTML from inside block comment delimiters.
-	 *         @type array       $innerContent List of string fragments and null markers where
-	 *                                         inner blocks were found.
-	 *     }
+	 *     @type string|null $blockName    Name of block.
+	 *     @type array       $attrs        Attributes from block comment delimiters.
+	 *     @type array[]     $innerBlocks  List of inner blocks. An array of arrays that
+	 *                                     have the same structure as this one.
+	 *     @type string      $innerHTML    HTML from inside block comment delimiters.
+	 *     @type array       $innerContent List of string fragments and null markers where
+	 *                                     inner blocks were found.
 	 * }
 	 */
 	public function extract_full_block_and_advance(): ?array {
@@ -1151,6 +1186,10 @@ return (
 			'innerContent' =&gt; array(),
 		);
 
+		if ( self::VOID === $this-&gt;get_delimiter_type() ) {
+			return $block;
+		}
+
 		$depth = $this-&gt;get_depth();
 		while ( $this-&gt;next_token() &amp;&amp; $this-&gt;get_depth() &gt; $depth ) {
 			if ( $this-&gt;is_html() ) {
@@ -1170,17 +1209,6 @@ return (
 				$inner_block             = $this-&gt;extract_full_block_and_advance();
 				$block['innerBlocks'][]  = $inner_block;
 				$block['innerContent'][] = null;
-			}
-
-			/*
-			 * Because the parser has advanced past the closing block token, it
-			 * may be matched on an HTML span. This needs to be processed before
-			 * moving on to the next token at the start of the next loop iteration.
-			 */
-			if ( $this-&gt;is_html() ) {
-				$chunk                   = $this-&gt;get_html_content();
-				$block['innerHTML']     .= $chunk;
-				$block['innerContent'][] = $chunk;
 			}
 		}
 
@@ -1206,7 +1234,7 @@ return (
 			$comment_starting_at + 2 + $span_of_dashes &lt; $search_end &amp;&amp;
 			'&gt;' === $text[ $comment_starting_at + 2 + $span_of_dashes ]
 		) {
-			return $comment_starting_at + $span_of_dashes + 1;
+			return $comment_starting_at + 2 + $span_of_dashes + 1;
 		}
 
 		// Otherwise, there are other characters inside the comment, find the first `--&gt;` or `--!&gt;`.
@@ -1226,7 +1254,7 @@ return (
 				return $closer_must_be_at + 1;
 			}
 
-			++$now_at;
+			$now_at = $closer_must_be_at;
 		}
 
 		return $search_end;
@@ -1317,6 +1345,8 @@ return (
 	 *     $is_core_paragraph = $processor-&gt;is_block_type( 'paragraph' );
 	 *     $is_core_paragraph = $processor-&gt;is_block_type( 'core/paragraph' );
 	 *     $is_formula        = $processor-&gt;is_block_type( 'math-block/formula' );
+	 *
+	 * @since 6.9.0
 	 *
 	 * @param string $block_type Block type name for the desired block.
 	 *                           E.g. "paragraph", "core/paragraph", "math-blocks/formula".
@@ -1449,8 +1479,8 @@ return (
 	 *
 	 * @see self::is_block_type()
 	 *
-	 * @param string[] $block_type Optional. Is the matched block type one of these?
-	 *                             If none are provided, will not test block type.
+	 * @param string ...$block_type Optional. Is the matched block type one of these?
+	 *                              If none are provided, will not test block type.
 	 * @return bool Whether the matched block delimiter opens a block, and whether it
 	 *              opens a block of one of the given block types, if provided.
 	 */
@@ -1474,13 +1504,7 @@ return (
 			return true;
 		}
 
-		foreach ( $block_type as $block ) {
-			if ( $this-&gt;is_block_type( $block ) ) {
-				return true;
-			}
-		}
-
-		return false;
+		return array_any( $block_type, fn( $block ) =&gt; $this-&gt;is_block_type( $block ) );
 	}
 
 	/**
@@ -1491,6 +1515,8 @@ return (
 	 * @see self::is_non_whitespace_html()
 	 *
 	 * @return bool Whether the processor is matched on an HTML span.
+	 *
+	 * @phpstan-impure
 	 */
 	public function is_html(): bool {
 		return self::HTML_SPAN === $this-&gt;state;
@@ -1675,9 +1701,9 @@ return (
 	 * @return string Fully-qualified block type including namespace.
 	 */
 	public static function normalize_block_type( string $block_type ): string {
-		return false === strpos( $block_type, '/' )
-			? "core/{$block_type}"
-			: $block_type;
+		return str_contains( $block_type, '/' )
+			? $block_type
+			: "core/{$block_type}";
 	}
 
 	/**
@@ -1874,7 +1900,7 @@ return (
 	const COMPLETE = 'processor-complete';
 }
 </code></pre>
-<p class="wporg-dot-link-list"><a href="https://developer.wordpress.org/reference/files/wp-includes/class-wp-block-processor.php/">View all references</a> <a href="https://core.trac.wordpress.org/browser/tags/7.0/src/wp-includes/class-wp-block-processor.php#L267">View on Trac</a> <a href="https://github.com/WordPress/wordpress-develop/blob/7.0/src/wp-includes/class-wp-block-processor.php#L267-L1999">View on GitHub</a></p></section> <section><h2 id="changelog">Changelog</h2> <section style="margin-top:var(--wp--preset--spacing--20)"><figure class="wp-block-table "><table>
+<p class="wporg-dot-link-list"><a href="https://developer.wordpress.org/reference/file/wp-includes/class-wp-block-processor.php/">View all references</a> <a href="https://core.trac.wordpress.org/browser/tags/7.2/src/wp-includes/class-wp-block-processor.php#L267">View on Trac</a> <a href="https://github.com/WordPress/wordpress-develop/blob/7.2/src/wp-includes/class-wp-block-processor.php#L267-L2025">View on GitHub</a></p></section> <section><h2 id="changelog">Changelog</h2> <section style="margin-top:var(--wp--preset--spacing--20)"><figure class="wp-block-table "><table>
 <thead><tr>
 <th scope="col">Version</th>
 <th scope="col">Description</th>

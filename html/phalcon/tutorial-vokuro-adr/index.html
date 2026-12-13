@@ -1,0 +1,196 @@
+<h1>Tutorial - Vökuró ADR</h1>
+<h2 id="vokuro-adr">Vökuró ADR</h2> <p><a href="https://github.com/phalcon/vokuro-adr">Vökuró ADR</a> is the <a href="https://pmjones.io/adr/">Action-Domain-Responder</a> port of the <a href="https://docs.phalcon.io/5.24/tutorial-vokuro/">Vökuró</a> sample application. It offers the same features - login, sign up, ACL permissions, user and profile management, forms, and transactional e-mail - rebuilt as ports and adapters. The same use cases as the MVC version, arranged so that no <code>Phalcon\Di\DiInterface</code> reaches the delivery ring.</p> <p>Vökuró ADR runs on <strong>Phalcon v6</strong> (the <code>phalcon/phalcon</code> PHP package). Phalcon v5 (the C extension) does not ship an ADR stack yet, so there is no v5 build.</p> <p>Where the MVC tutorial has controllers, models, and views, this one has actions, domains, and responders. Read it as the companion to the <a href="../adr/index.html">ADR overview</a> and <a href="../mvc-to-adr/index.html">Migrating from MVC</a> pages: those describe the framework components, this shows a complete application built on them.</p> <aside role="note" aria-label="NOTE"><div>
+<p>NOTE</p>
+<div><p>You can use Vökuró ADR as a starting point for an application built on the ADR pattern. It is a reference, not a template that fits every need.</p></div>
+</div></aside> <aside role="note" aria-label="WARNING"><div>
+<p>WARNING</p>
+<div><p>This tutorial assumes you are familiar with the Action-Domain-Responder pattern. See the <a href="../adr/index.html">ADR overview</a> for an introduction.</p></div>
+</div></aside> <aside role="note" aria-label="WARNING"><div>
+<p>WARNING</p>
+<div><p>The code below is trimmed to increase readability. The full source is in the <a href="https://github.com/phalcon/vokuro-adr">repository</a>.</p></div>
+</div></aside> <h2 id="installation">Installation</h2> <p>The quickest path on a local PHP host is Composer. It downloads the application from Packagist, installs the dependencies, and copies <code>resources/.env.example</code> to <code>.env</code>:</p> <figure data-nb-lang="bash"><pre data-language="bash" data-nb-lang="bash">composer create-project phalcon/vokuro-adr vokuro-adr
+cd vokuro-adr</pre></figure> <p>The application runs on the bundled <code>phalcon/phalcon</code> (v6) package, so no extension is required. Point <code>.env</code> at a MySQL database, then create and seed the schema:</p> <figure data-nb-lang="bash"><pre data-language="bash" data-nb-lang="bash">composer migrate
+composer seed
+php -S localhost:8080 -t public</pre></figure> <p>The Docker stack needs nothing on the host except Docker. It defines the application, a MySQL 8.0 database, and a <a href="https://mailpit.axllent.org">Mailpit</a> SMTP catcher so no e-mail leaves the host:</p> <figure data-nb-lang="bash"><pre data-language="bash" data-nb-lang="bash">cp resources/.env.example .env
+docker compose up -d --build
+
+docker compose exec app composer migrate
+docker compose exec app composer seed</pre></figure> <p>The application is then on <a href="http://localhost:8081">http://localhost:8081</a> and Mailpit on <a href="http://localhost:8026">http://localhost:8026</a>. Sign in with a seeded account, for example <code>sarah.connor@skynet.dev</code> / <code>password1</code>.</p> <h2 id="structure">Structure</h2> <p>The source follows the direction of a request. Each ring depends only on the one beneath it:</p> <figure data-nb-lang="text"><pre data-language="text" data-nb-lang="text">src/
+    Action/          one class per route (delivery)
+    Responder/       turns a payload into a response (delivery)
+    Middleware/      runs around the action (delivery)
+    Forms/           renders form fields (delivery)
+    Domain/          use cases, entities, value objects, collections
+    Contracts/       the ports the domain depends on
+    Application/     policy adapters (ACL, authorization, remember-me)
+    Infrastructure/  technology-bound adapters (repositories, mail, http, view)
+    AppFront.php     the composition root</pre></figure> <p>The delivery ring (<code>Action</code>, <code>Responder</code>, <code>Middleware</code>, <code>Forms</code>) speaks HTTP. The <code>Domain</code> does not. Everything the domain needs is a port in <code>Contracts</code>, and the adapters that satisfy those ports live in <code>Application</code> and <code>Infrastructure</code>.</p> <h2 id="the-request-flow">The request flow</h2> <p>A request travels <strong>Action → Domain → Responder</strong>:</p> <pre data-language="">flowchart LR
+    R[Request] --&gt; M[Middleware]
+    M --&gt; A[Action]
+    A --&gt; D[Domain]
+    D -- Payload --&gt; A
+    A --&gt; P[Responder]
+    P --&gt; Resp[Response]</pre> <p><code>AppFront</code> boots a container, the router maps the path to an action, the global and route middleware run, the action calls a domain and hands the returned payload to a responder, and the responder produces the response. The payload is the only thing that crosses the domain boundary.</p> <h2 id="action">Action</h2> <p>An action is one class per route. It reads the request, calls a domain, and hands the payload to a responder. It carries no business rules. See the <a href="../adr-actions/index.html">Actions</a> page for the contract.</p> <p>The action that shows the registration form does nothing but render a template:</p> <figure data-nb-lang="php"><pre data-language="php" data-nb-lang="php">&lt;?php
+
+namespace Vokuro\Action\Session;
+
+use Phalcon\ADR\Payload\Payload;
+use Phalcon\Contracts\ADR\Action;
+use Phalcon\Contracts\Http\AttributeRequest;
+use Phalcon\Http\Response;
+use Phalcon\Http\ResponseInterface;
+use Vokuro\Responder\AuthResponder;
+
+final class GetSessionSignup implements Action
+{
+    public function __construct(private AuthResponder $responder)
+    {
+    }
+
+    public function __invoke(AttributeRequest $request): ResponseInterface
+    {
+        return ($this-&gt;responder-&gt;withTemplate('session/signup'))(
+            $request,
+            new Response(),
+            Payload::success()
+        );
+    }
+}</pre></figure> <p>The responder the action <strong>type-hints</strong> is how it chooses a layout. This action asks for the <code>AuthResponder</code>, so the page is rendered in the authentication layout. The action never names a layout string.</p> <h2 id="domain">Domain</h2> <p>A domain is a use case. It takes a <code>Phalcon\ADR\Input\Input</code>, does its work through ports, and returns a payload. It knows nothing about HTTP. See the <a href="../adr-domain/index.html">Domain</a> and <a href="../adr-input/index.html">Input</a> pages for the contracts.</p> <p>The rules the sign up form used to declare now live in the domain: required fields, password length, the confirmation match, uniqueness of the address. <code>SignUp</code> validates the input, creates the account, issues a confirmation code, and mails it:</p> <figure data-nb-lang="php"><pre data-language="php" data-nb-lang="php">&lt;?php
+
+namespace Vokuro\Domain\Session;
+
+use Phalcon\ADR\Input\Input;
+use Phalcon\ADR\Payload\Payload;
+use Phalcon\Contracts\ADR\Payload\Payload as PayloadInterface;
+use Phalcon\Encryption\Security;
+use Vokuro\Contracts\Mailer;
+use Vokuro\Contracts\Repository\EmailConfirmationRepository;
+use Vokuro\Contracts\Repository\UserRepository;
+
+final class SignUp
+{
+    public function __construct(
+        private UserRepository $users,
+        private EmailConfirmationRepository $confirmations,
+        private Security $security,
+        private Mailer $mailer
+    ) {
+    }
+
+    public function __invoke(Input $input): PayloadInterface
+    {
+        $name  = trim((string) $input-&gt;get('name'));
+        $email = trim((string) $input-&gt;get('email'));
+
+        $messages = $this-&gt;validate(/* ... */);
+
+        if ([] !== $messages) {
+            return Payload::invalid($messages);
+        }
+
+        $userId = $this-&gt;users-&gt;add([
+            'name'     =&gt; $name,
+            'email'    =&gt; $email,
+            'password' =&gt; $this-&gt;security-&gt;hash((string) $input-&gt;get('password')),
+            // ...
+        ]);
+
+        $this-&gt;confirm($userId, $name, $email);
+
+        return Payload::created(['id' =&gt; $userId, 'email' =&gt; $email])
+            -&gt;withMessages(['A confirmation mail has been sent to ' . $email]);
+    }
+}</pre></figure> <p>The domain depends on ports (<code>UserRepository</code>, <code>EmailConfirmationRepository</code>, <code>Mailer</code>), never on a concrete class. It returns a payload for every outcome: <code>Payload::invalid()</code> when a field is wrong, <code>Payload::created()</code> when the account is made.</p> <p>Entities and value objects live alongside the use cases in <code>Domain\Model</code> and are readonly. Typed collections extend <code>Phalcon\Support\Collection</code> and are keyed by id.</p> <h2 id="payload">Payload</h2> <p>The payload is the contract between the domain and the responder. It carries a <strong>status</strong> (a domain-level outcome), a <strong>result</strong> (the data a success produced), <strong>messages</strong> (errors or notices, keyed by field where they belong to one), and <strong>extras</strong> (view state the result should not carry). See the <a href="../adr-payload/index.html">Payload</a> page for the full surface.</p> <p>Build a payload with a named factory rather than setting the status by hand. The responder maps each status to an HTTP code:</p> <div><table> <thead> <tr> <th>Factory</th> <th>Status</th> <th>HTTP</th> </tr> </thead> <tbody> <tr> <td><code>Payload::success($result)</code></td> <td><code>SUCCESS</code></td> <td><code>200</code></td> </tr> <tr> <td><code>Payload::created($result)</code></td> <td><code>CREATED</code></td> <td><code>201</code></td> </tr> <tr> <td><code>Payload::found($result)</code></td> <td><code>FOUND</code></td> <td>
+<code>302</code> (redirect)</td> </tr> <tr> <td><code>Payload::invalid($messages)</code></td> <td><code>NOT_VALID</code></td> <td><code>422</code></td> </tr> <tr> <td><code>Payload::notFound($messages)</code></td> <td><code>NOT_FOUND</code></td> <td><code>404</code></td> </tr> <tr> <td><code>Payload::forbidden($messages)</code></td> <td><code>NOT_AUTHORIZED</code></td> <td><code>403</code></td> </tr> <tr> <td><code>Payload::error($messages)</code></td> <td><code>ERROR</code></td> <td><code>500</code></td> </tr> </tbody> </table></div> <p>A <code>created</code> payload can still carry a notice through <code>withMessages()</code>, as <code>SignUp</code> does above. An unmapped status resolves to <code>500</code>, never a silent <code>200</code>.</p> <h2 id="responder">Responder</h2> <p>A responder turns a payload into a response. It is mechanical: no decision about <em>what</em> happened, only how to present it. See the <a href="../adr-responders/index.html">Responders</a> page for the framework responders.</p> <p>The application uses five:</p> <div><table> <thead> <tr> <th>Responder</th> <th>Produces</th> </tr> </thead> <tbody> <tr> <td>
+<code>ViewResponder</code> (framework)</td> <td>HTML from a template, status from the payload</td> </tr> <tr> <td><code>AuthResponder</code></td> <td>the same, in the authentication layout</td> </tr> <tr> <td><code>PrivateResponder</code></td> <td>the same, in the management (sidebar) layout</td> </tr> <tr> <td>
+<code>RedirectResponder</code> (framework)</td> <td>a <code>302</code> to a <code>Redirect</code> result</td> </tr> <tr> <td><code>ErrorPageResponder</code></td> <td>the error page for a browser, JSON for an API client</td> </tr> </tbody> </table></div> <p><code>AuthResponder</code> and <code>PrivateResponder</code> each wrap one <code>ViewResponder</code> bound to their layout. A renderer knows a single layout, so the layout an action wants is declared by which responder it asks for:</p> <figure data-nb-lang="php"><pre data-language="php" data-nb-lang="php">&lt;?php
+
+namespace Vokuro\Responder;
+
+use Phalcon\ADR\Responder\ViewResponder;
+use Phalcon\Contracts\ADR\Payload\Payload;
+use Phalcon\Contracts\ADR\Responder\Responder;
+use Phalcon\Http\RequestInterface;
+use Phalcon\Http\ResponseInterface;
+
+final class AuthResponder implements Responder
+{
+    public function __construct(private ViewResponder $responder)
+    {
+    }
+
+    public function __invoke(
+        RequestInterface $request,
+        ResponseInterface $response,
+        Payload $payload
+    ): ResponseInterface {
+        return ($this-&gt;responder)($request, $response, $payload);
+    }
+
+    public function withTemplate(string $template): static
+    {
+        $cloned            = clone $this;
+        $cloned-&gt;responder = $this-&gt;responder-&gt;withTemplate($template);
+
+        return $cloned;
+    }
+}</pre></figure> <h2 id="ports-and-adapters">Ports and adapters</h2> <p>Everything the actions and domains depend on is a <strong>port</strong> - a small interface in <code>Contracts</code>. The adapters that implement them are split by responsibility.</p> <p><code>Application</code> holds policy with no framework: <code>Acl</code> (the resource and action map), <code>Authorizer</code> (grants per profile), and <code>RememberMe</code> (the cookie sign-in).</p> <p><code>Infrastructure</code> holds the technology-bound adapters: the eight repositories over <code>Phalcon\DataMapper</code> (a <code>Connection</code> and a <code>QueryFactory</code>, returning domain objects), the Symfony-backed <code>Mailer</code>, the <code>Cookies</code> adapter over the PHP runtime, the <code>Csrf</code> adapter, and the view renderer.</p> <div><table> <thead> <tr> <th>Port (<code>Contracts</code>)</th> <th>Adapter</th> </tr> </thead> <tbody> <tr> <td>
+<code>Repository\*</code> (8)</td> <td><code>Infrastructure\Repository\*</code></td> </tr> <tr> <td><code>Mailer</code></td> <td><code>Infrastructure\Mail\Mailer</code></td> </tr> <tr> <td><code>Cookies</code></td> <td><code>Infrastructure\Http\Cookies</code></td> </tr> <tr> <td><code>Csrf</code></td> <td><code>Infrastructure\Http\Csrf</code></td> </tr> <tr> <td><code>Authorization</code></td> <td><code>Application\Authorizer</code></td> </tr> </tbody> </table></div> <p>A domain depends only on the port, so the storage or transport behind it can change without the domain noticing. Tests swap in in-memory fakes of the same ports.</p> <p>CSRF is worth a note. It sits behind the <code>Csrf</code> port - <code>token()</code> for views, <code>check($request)</code> for actions - with the adapter wrapping the injected <code>Phalcon\Encryption\Security</code>. The <code>'csrf'</code> field name and the token dance stay out of the actions and views: a form renders <code>$csrf-&gt;token()</code>, and the action asks <code>$this-&gt;csrf-&gt;check($request)</code>.</p> <h2 id="middleware">Middleware</h2> <p>Middleware runs around the action. See the <a href="../adr-middleware/index.html">Middleware</a> page for the contract. Vökuró ADR has three:</p> <ul> <li>
+<code>RememberMeLogin</code> is global. It signs a returning visitor in from the cookie before anything else runs.</li> <li>
+<code>RequireLogin</code> guards the routes that need an account.</li> <li>
+<code>RequirePermission</code> guards the <code>Users</code>, <code>Profiles</code>, and <code>Permissions</code> routes against the ACL.</li> </ul> <p>Each implements <code>Phalcon\Contracts\ADR\Middleware</code> and receives the next handler in the chain.</p> <h2 id="the-composition-root">The composition root</h2> <p><code>src/AppFront.php</code> extends <code>Phalcon\ADR\Front\AbstractHttpFront</code>. It builds a <code>Phalcon\Container\Container</code>, loads the environment, and registers the providers - the services above, the session, logger, and renderers. Its <code>getApplication()</code> override builds the <code>Phalcon\ADR\Application</code>, sets the router’s base namespace with <code>setBaseNamespace()</code>, and attaches the route guards with <code>secureWith()</code> - <code>RequireLogin</code> and <code>RequirePermission</code> on the <code>Users</code>, <code>Profiles</code>, and <code>Permissions</code> namespaces. The framework then matches the route, runs the middleware and action, and emits the response. See the <a href="../adr-front-controller/index.html">Front Controller</a> page for the boot sequence.</p> <p>Two choices are deliberate:</p> <ul> <li>
+<strong><code>Phalcon\DataMapper</code>, not <code>Mvc\Model</code>.</strong> The ORM resolves its services through a <code>Phalcon\Di\DiInterface</code> an ADR application does not have. The <a href="../datamapper/index.html">data mapper</a> needs no container.</li> <li>
+<strong><code>.phtml</code> templates, not Volt.</strong> Registering a view engine requires a <code>DiInterface</code>, so the views are plain PHP. Templates receive <code>tag</code> (the <code>TagFactory</code>), <code>url</code>, and <code>csrf</code> as variables rather than reaching into a container.</li> </ul> <h2 id="sign-up-end-to-end">Sign Up, end to end</h2> <p>The registration flow shows every ring in one pass.</p> <p><strong>The form</strong> renders the fields and nothing more. It declares no validators - the rules moved to the domain:</p> <figure data-nb-lang="php"><pre data-language="php" data-nb-lang="php">&lt;?php
+
+namespace Vokuro\Forms;
+
+use Phalcon\Forms\Element\Password;
+use Phalcon\Forms\Element\Text;
+use Phalcon\Forms\Form;
+
+class SignUpForm extends Form
+{
+    public function initialize(): void
+    {
+        $this-&gt;add(new Text('name'));
+        $this-&gt;add(new Text('email'));
+        $this-&gt;add(new Password('password'));
+        $this-&gt;add(new Password('confirmPassword'));
+        // terms check + submit ...
+    }
+}</pre></figure> <p><strong>The GET action</strong> (<code>GetSessionSignup</code>, shown earlier) renders <code>session/signup</code> in the auth layout with <code>Payload::success()</code>. The template renders the form and a hidden <code>$csrf-&gt;token()</code> field.</p> <p><strong>The POST action</strong> checks the token, then delegates to the domain. It renders the same template either way - with the per-field errors, or with the confirmation notice:</p> <figure data-nb-lang="php"><pre data-language="php" data-nb-lang="php">final class PostSessionSignup implements Action
+{
+    public function __construct(
+        private SignUp $domain,
+        private AuthResponder $responder,
+        private Csrf $csrf
+    ) {
+    }
+
+    public function __invoke(AttributeRequest $request): ResponseInterface
+    {
+        $payload = Payload::invalid(
+            ['csrf' =&gt; 'The form has expired, please try again']
+        );
+
+        if (true === $this-&gt;csrf-&gt;check($request)) {
+            $payload = ($this-&gt;domain)(Input::fromRequest($request));
+        }
+
+        return ($this-&gt;responder-&gt;withTemplate('session/signup'))(
+            $request,
+            new Response(),
+            $payload
+        );
+    }
+}</pre></figure> <p><strong>The domain</strong> (<code>SignUp</code>, shown earlier) validates the input. On a bad field it returns <code>Payload::invalid($messages)</code>, keyed by field, and the template puts each message under the input it belongs to. On success it hashes the password, adds the user through the <code>UserRepository</code>, issues a confirmation code, mails it through the <code>Mailer</code> port, and returns <code>Payload::created()</code> with the confirmation notice.</p> <p><strong>The responder</strong> flattens the payload into the template variables - <code>$result</code>, <code>$messages</code>, <code>$extras</code> - renders <code>session/signup</code> inside the auth layout, and sets the response status from the payload’s status. A <code>NOT_VALID</code> payload renders the form again with errors under the fields; a <code>CREATED</code> payload renders it with the confirmation notice. No branch in the action decides which - the payload does.</p> <p>The account stays inactive until the visitor follows the link in the confirmation mail, which Mailpit captures during development.</p> <h2 id="conclusion">Conclusion</h2> <p>Vökuró ADR keeps HTTP at the edges. Actions read the request and choose a responder; domains hold the rules and return a payload; responders present it. The pieces in between are ports, and their adapters are wired once in <code>AppFront</code>. The result is a set of small units that can be understood and tested in isolation, on Phalcon v6 with no <code>DiInterface</code> in the delivery ring.</p> <h2 id="references">References</h2> <ul> <li>
+<a href="https://pmjones.io/adr/">Action-Domain-Responder</a> - the pattern</li> <li>
+<a href="../adr/index.html">ADR overview</a> - the framework components</li> <li>
+<a href="../mvc-to-adr/index.html">Migrating from MVC</a> - the MVC-to-ADR map</li> <li>
+<a href="https://docs.phalcon.io/5.24/tutorial-vokuro/">Vökuró (MVC) tutorial</a> - the same application in MVC</li> <li>
+<a href="https://github.com/phalcon/vokuro-adr">Vökuró ADR repository</a> - the full source</li> </ul><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; 2011&ndash;2026 Phalcon Framework Team<br>Licensed under the BSD 3-Clause License.<br>
+    <a href="https://docs.phalcon.io/5.24/tutorial-vokuro-adr/" class="_attribution-link">https://docs.phalcon.io/5.24/tutorial-vokuro-adr/</a>
+  </p>
+</div>

@@ -1,0 +1,549 @@
+<h1>Configuring PAM Authentication and User Mapping with LDAP Authentication</h1>
+
+
+
+<p>In this article, we will walk through the configuration of PAM authentication using the <a href="authentication-plugin-pam.html">pam</a> authentication plugin and user and group mapping with the <a href="user-and-group-mapping-with-pam.html">pam<em>user</em>map</a> PAM module. The primary authentication will be handled by the <a href="https://linux.die.net/man/5/pam_ldap">pam_ldap</a> PAM module, which performs LDAP authentication. We will also set up an OpenLDAP server.</p>
+
+<h2>Hypothetical Requirements</h2>
+
+<p>In this walkthrough, we are going to assume the following hypothetical requirements:</p>
+
+<ul>
+<li>The LDAP user <code>foo</code> should be mapped to the MariaDB user <code>bar</code>. (<code>foo: bar</code>)</li>
+<li>Any LDAP user in the LDAP group <code>dba</code> should be mapped to the MariaDB user <code>dba</code>. (<code>@dba: dba</code>)</li>
+</ul>
+
+<h2>Setting up the OpenLDAP Server</h2>
+
+<p>Before we can use LDAP authentication, we first need to set up our OpenLDAP Server. This is usually done on a server that is completely separate from the database server.</p>
+
+<h3>Installing the OpenLDAP Server and Client Components</h3>
+
+<p>On the server acting as the OpenLDAP Server, first, we need to install the OpenLDAP components.</p>
+
+<p>On RHEL, CentOS, and other similar Linux distributions that use <a href="https://mariadb.com/docs/server/server-management/install-and-upgrade-mariadb/installing-mariadb/binary-packages/rpm">RPM packages</a>, that would go like this:</p>
+
+<pre data-language="bash">sudo yum install openldap openldap-servers openldap-clients nss-pam-ldapd
+</pre>
+
+<h3>Configuring the OpenLDAP Server</h3>
+
+<p>Next, let's to configure the OpenLDAP Server. The easiest way to do that is to copy the template configuration file that is included with the installation. In many installations, that will be at <code>/usr/share/openldap-servers/DB_CONFIG.example</code>:</p>
+
+<pre data-language="bash">sudo cp /usr/share/openldap-servers/DB_CONFIG.example /var/lib/ldap/DB_CONFIG
+sudo chown ldap. /var/lib/ldap/DB_CONFIG
+</pre>
+
+<h4>Configuring the OpenLDAP Port</h4>
+
+<p>Sometimes it is useful to change the port used by OpenLDAP. For example, some cloud environments block well-known authentication services, so they block the default LDAP port.</p>
+
+<p>On some systems, the port can be changed by setting <code>SLAPD_URLS</code> in <code>/etc/sysconfig/slapd</code>:</p>
+
+<pre data-language="ini">SLAPD_URLS="ldapi:/// ldap://0.0.0.0:3306/"
+</pre>
+
+<p>I used <code>3306</code> because that is the port that is usually used by <code>mysqld</code>, so I know that it is not blocked.</p>
+
+<h3>Starting the OpenLDAP Server</h3>
+
+<p>Next, let's start the OpenLDAP Server and configure it to start on reboot. On <a href="https://mariadb.com/docs/server/server-management/starting-and-stopping-mariadb/systemd">systemd</a> systems, that would go like this:</p>
+
+<pre data-language="bash">sudo systemctl start slapd
+sudo systemctl enable slapd
+</pre>
+
+<h3>Installing the Standard LDAP objectClasses</h3>
+
+<p>In order to use LDAP for authentication, we also need to install some standard <code>objectClasses</code>, such as <code>posixAccount</code> and <code>posixGroup</code>. In LDAP, things like <code>objectClasses</code> are defined in <a href="https://www.digitalocean.com/community/tutorials/how-to-use-ldif-files-to-make-changes-to-an-openldap-system">LDIF</a> files. In many installations, these specific <code>objectClasses</code> are defined in <code>/etc/openldap/schema/nis.ldif</code>. <code>nis.ldif</code> also depends on <code>core.ldif</code> and <code>cosine.ldif</code>. However, <code>core.ldif</code> is usually installed by default.</p>
+
+<p>We can install them with <a href="https://www.openldap.org/software/man.cgi?query=ldapmodify&amp;sektion=1&amp;apropos=0&amp;manpath=OpenLDAP+2.4-Release">ldapmodify</a>:</p>
+
+<pre data-language="bash">sudo ldapmodify -a -Y EXTERNAL -H ldapi:/// -f /etc/openldap/schema/cosine.ldif
+sudo ldapmodify -a -Y EXTERNAL -H ldapi:/// -f /etc/openldap/schema/nis.ldif
+</pre>
+
+<h3>Creating the LDAP Directory Manager User</h3>
+
+<p>Next, let’s create a directory manager user. We can do this by using OpenLDAP's <a href="https://www.openldap.org/doc/admin24/slapdconf2.html">olc</a> configuration system to change the <a href="https://www.openldap.org/doc/admin24/slapdconf2.html#olcRootDN:%20%3CDN%3E">olcRootDN</a> directive to the DN of the directory manager user, which means that the user will be a privileged LDAP user that is not subject to access controls. We will also set the root password for the user by changing the <a href="https://www.openldap.org/doc/admin24/slapdconf2.html#olcRootPW:%20%3Cpassword%3E">olcRootPW</a> directive.</p>
+
+<p>We will also set the DN suffix for our backend LDAP database by changing the <a href="https://www.openldap.org/doc/admin24/slapdconf2.html#olcSuffix:%20%3Cdn%20suffix%3E">olcSuffix</a> directive.</p>
+
+<p>Let’s use the <a href="https://www.openldap.org/software/man.cgi?query=slappasswd&amp;apropos=0&amp;sektion=8&amp;manpath=OpenLDAP+2.4-Release&amp;format=html">slappasswd</a> utility to generate a password hash from a clear-text password. Simply execute:</p>
+
+<pre data-language="bash">slappasswd
+</pre>
+
+<p>This utility provides a password hash that looks like this: <code>{SSHA}AwT4jrvmokeCkbDrFAnGvzzjCMb7bvEl</code></p>
+
+<p>OpenLDAP's <a href="https://www.openldap.org/doc/admin24/slapdconf2.html">olc</a> configuration system also uses <a href="https://www.digitalocean.com/community/tutorials/how-to-use-ldif-files-to-make-changes-to-an-openldap-system">LDIF</a> files. Now that we have the password hash, let’s create an <code>LDIF</code> file to create the directory manager user:</p>
+
+<pre data-language="bash">tee ~/setupDirectoryManager.ldif &lt;&lt;EOF
+dn: olcDatabase={1}monitor,cn=config
+changetype: modify
+replace: olcAccess
+olcAccess: {0}to * 
+    by dn.base="gidNumber=0+uidNumber=0,cn=peercred,cn=external,cn=auth" read 
+    by dn.base="cn=Manager,dc=support,dc=mariadb,dc=com" read 
+    by * none
+
+dn: olcDatabase={2}hdb,cn=config
+changetype: modify
+replace: olcSuffix
+olcSuffix: dc=support,dc=mariadb,dc=com
+
+dn: olcDatabase={2}hdb,cn=config
+changetype: modify
+replace: olcRootDN
+olcRootDN: cn=Manager,dc=support,dc=mariadb,dc=com
+
+dn: olcDatabase={2}hdb,cn=config
+changetype: modify
+add: olcRootPW
+olcRootPW: {SSHA}AwT4jrvmokeCkbDrFAnGvzzjCMb7bvEl
+
+dn: olcDatabase={2}hdb,cn=config
+changetype: modify
+add: olcAccess
+olcAccess: {0}to attrs=userPassword,shadowLastChange 
+    by   dn="cn=Manager,dc=support,dc=mariadb,dc=com" write 
+    by anonymous auth 
+    by self write 
+    by * none
+olcAccess: {1}to dn.base="" 
+    by * read
+olcAccess: {2}to * 
+    by dn="cn=Manager,dc=support,dc=mariadb,dc=com" write 
+    by * read
+EOF
+</pre>
+
+<p>Note that this is using the <code>dc=support,dc=mariadb,dc=com</code> domain for the directory. You can change it to whatever is relevant to you.</p>
+
+<p>Now let’s run the <code>ldif</code> file with <a href="https://www.openldap.org/software/man.cgi?query=ldapmodify&amp;sektion=1&amp;apropos=0&amp;manpath=OpenLDAP+2.4-Release">ldapmodify</a>:</p>
+
+<pre data-language="bash">sudo ldapmodify -Y EXTERNAL -H ldapi:/// -f ~/setupDirectoryManager.ldif
+</pre>
+
+<p>We will use the new directory manager user to make changes to the LDAP directory after this step.</p>
+
+<h3>Creating the Structure of the Directory</h3>
+
+<p>Next, let's create the structure of the directory by creating parts of our tree.</p>
+
+<pre data-language="bash">tee ~/setupDirectoryStructure.ldif &lt;&lt;EOF
+dn: dc=support,dc=mariadb,dc=com
+objectClass: top
+objectClass: dcObject
+objectclass: organization
+o: MariaDB Support Team
+dc: support
+
+dn: cn=Manager,dc=support,dc=mariadb,dc=com
+objectClass: top
+objectClass: organizationalRole
+cn: Manager
+description: Directory Manager
+
+dn: ou=People,dc=support,dc=mariadb,dc=com
+objectClass: top
+objectClass: organizationalUnit
+ou: People
+
+dn: ou=Groups,dc=support,dc=mariadb,dc=com
+objectClass: top
+objectClass: organizationalUnit
+ou: Groups
+
+dn: ou=System Users,dc=support,dc=mariadb,dc=com
+objectClass: top
+objectClass: organizationalUnit
+ou: System Users
+EOF
+</pre>
+
+<p>Now, let’s use our new directory manager user and run the <a href="https://www.digitalocean.com/community/tutorials/how-to-use-ldif-files-to-make-changes-to-an-openldap-system">LDIF</a> file with <a href="https://www.openldap.org/software/man.cgi?query=ldapmodify&amp;sektion=1&amp;apropos=0&amp;manpath=OpenLDAP+2.4-Release">ldapmodify</a>:</p>
+
+<pre>ldapmodify -a -x -D cn=Manager,dc=support,dc=mariadb,dc=com -W -f ~/setupDirectoryStructure.ldif
+</pre>
+
+<h3>Creating the LDAP Users and Groups</h3>
+
+<p>Let's go ahead and create the LDAP users and groups that we are using for this scenario.</p>
+
+<p>First, let's create the <code>foo</code> user:</p>
+
+<pre data-language="bash">tee ~/createFooUser.ldif &lt;&lt;EOF
+dn: uid=foo,ou=People,dc=support,dc=mariadb,dc=com
+objectClass: top
+objectClass: account
+objectClass: posixAccount
+objectClass: shadowAccount
+cn: foo
+uid: foo
+uidNumber: 16859
+gidNumber: 100
+homeDirectory: /home/foo
+loginShell: /bin/bash
+gecos: foo
+userPassword: {crypt}x
+shadowLastChange: -1
+shadowMax: -1
+shadowWarning: 0
+EOF
+ldapmodify -a -x -D cn=Manager,dc=support,dc=mariadb,dc=com -W -f ~/createFooUser.ldif
+</pre>
+
+<p>Next, let's create a couple of users to go into the <code>dba</code> group:</p>
+
+<pre data-language="bash">tee ~/createDbaUsers.ldif &lt;&lt;EOF
+dn: uid=gmontee,ou=People,dc=support,dc=mariadb,dc=com
+objectClass: top
+objectClass: account
+objectClass: posixAccount
+objectClass: shadowAccount
+cn: gmontee
+uid: gmontee
+uidNumber: 16860
+gidNumber: 100
+homeDirectory: /home/gmontee
+loginShell: /bin/bash
+gecos: gmontee
+userPassword: {crypt}x
+shadowLastChange: -1
+shadowMax: -1
+shadowWarning: 0
+
+dn: uid=bstillman,ou=People,dc=support,dc=mariadb,dc=com
+objectClass: top
+objectClass: account
+objectClass: posixAccount
+objectClass: shadowAccount
+cn: bstillman
+uid: bstillman
+uidNumber: 16861
+gidNumber: 100
+homeDirectory: /home/bstillman
+loginShell: /bin/bash
+gecos: bstillman
+userPassword: {crypt}x
+shadowLastChange: -1
+shadowMax: -1
+shadowWarning: 0
+EOF
+ldapmodify -a -x -D cn=Manager,dc=support,dc=mariadb,dc=com -W -f ~/createDbaUsers.ldif
+</pre>
+
+<p>Note that each of these users needs a password, so we can set it for each user with <a href="https://www.openldap.org/software/man.cgi?query=ldappasswd&amp;apropos=0&amp;sektion=1&amp;manpath=OpenLDAP+2.4-Release&amp;format=html">ldappasswd</a>:</p>
+
+<pre>ldappasswd -x -D cn=Manager,dc=support,dc=mariadb,dc=com -W -S uid=foo,ou=People,dc=support,dc=mariadb,dc=com
+ldappasswd -x -D cn=Manager,dc=support,dc=mariadb,dc=com -W -S uid=gmontee,ou=People,dc=support,dc=mariadb,dc=com
+ldappasswd -x -D cn=Manager,dc=support,dc=mariadb,dc=com -W -S uid=bstillman,ou=People,dc=support,dc=mariadb,dc=com
+</pre>
+
+<p>Next, let's create our <code>dba</code> group:</p>
+
+<pre data-language="bash">tee ~/createDbaGroup.ldif &lt;&lt;EOF
+dn: cn=dba,ou=Groups,dc=support,dc=mariadb,dc=com
+objectClass: top
+objectClass: posixGroup
+gidNumber: 678
+EOF
+ldapmodify -a -x -D cn=Manager,dc=support,dc=mariadb,dc=com -W -f ~/createDbaGroup.ldif
+</pre>
+
+<p>Next, let's add our two users to it:</p>
+
+<pre data-language="bash">tee ~/addUsersToDbaGroup.ldif &lt;&lt;EOF
+dn: cn=dba,ou=Groups,dc=support,dc=mariadb,dc=com
+changetype: modify
+add: memberuid
+memberuid: gmontee
+
+dn: cn=dba,ou=Groups,dc=support,dc=mariadb,dc=com
+changetype: modify
+add: memberuid
+memberuid: bstillman
+EOF
+ldapmodify -a -x -D cn=Manager,dc=support,dc=mariadb,dc=com -W -f ~/addUsersToDbaGroup.ldif
+</pre>
+
+<p>We also need to create LDAP users with the same name as the <code>bar</code> and <code>dba</code> MariaDB users. See <a href="user-and-group-mapping-with-pam.html#pam-user-with-same-name-as-mapped-mariadb-user-must-exist">here</a> to read more about the reasons to do so. No one will be logging in as these users, so they do not need passwords. Instead of the <code>People</code> <code>organizationalUnit</code>, we create them in the <code>System Users</code> <code>organizationalUnit</code>.</p>
+
+<pre data-language="bash">tee ~/createSystemUsers.ldif &lt;&lt;EOF
+dn: uid=bar,ou=System Users,dc=support,dc=mariadb,dc=com
+objectClass: top
+objectClass: account
+objectClass: posixAccount
+objectClass: shadowAccount
+cn: bar
+uid: bar
+uidNumber: 16862
+gidNumber: 100
+homeDirectory: /home/bar
+loginShell: /bin/bash
+gecos: bar
+userPassword: {crypt}x
+shadowLastChange: -1
+shadowMax: -1
+shadowWarning: 0
+
+dn: uid=dba,ou=System Users,dc=support,dc=mariadb,dc=com
+objectClass: top
+objectClass: account
+objectClass: posixAccount
+objectClass: shadowAccount
+cn: dba
+uid: dba
+uidNumber: 16863
+gidNumber: 100
+homeDirectory: /home/dba
+loginShell: /bin/bash
+gecos: dba
+userPassword: {crypt}x
+shadowLastChange: -1
+shadowMax: -1
+shadowWarning: 0
+EOF
+ldapmodify -a -x -D cn=Manager,dc=support,dc=mariadb,dc=com -W -f ~/createSystemUsers.ldif
+</pre>
+
+<h2>Setting up the MariaDB Server</h2>
+
+<p>At this point, we can move on to setting up the MariaDB Server.</p>
+
+<h3>Installing LDAP and PAM Libraries</h3>
+
+<p>First, we need to make sure that the LDAP and PAM libraries are installed.</p>
+
+<p>On RHEL, CentOS, and other similar Linux distributions that use <a href="https://mariadb.com/docs/server/server-management/install-and-upgrade-mariadb/installing-mariadb/binary-packages/rpm">RPM packages</a>, we need to install the following packages:</p>
+
+<pre data-language="bash">sudo yum install openldap-clients nss-pam-ldapd pam pam-devel
+</pre>
+
+<h3>Configuring LDAP</h3>
+
+<p>Next, let's configure LDAP on the system. We can use <a href="https://linux.die.net/man/8/authconfig">authconfig</a> for this:</p>
+
+<pre data-language="bash">sudo authconfig --enableldap \
+   --enableldapauth \
+   --ldapserver="ldap://172.30.0.238:3306" \
+   --ldapbasedn="dc=support,dc=mariadb,dc=com" \
+   --enablemkhomedir \
+   --update
+</pre>
+
+<p>Be sure to replace <code>-–ldapserver</code> and <code>-–ldapbasedn</code> with values that are relevant for your environment.</p>
+
+<h3>Installing the pam<em>user</em>map PAM Module</h3>
+
+<p>The <code>pam_user_map</code> PAM module is included in the base install. No installation is needed.</p>
+
+<h3>Configuring the pam<em>user</em>map PAM Module</h3>
+
+<p>Next, let's <a href="user-and-group-mapping-with-pam.html#configuring-the-pam_user_map-pam-module">configure the pam<em>user</em>map PAM module</a> based on our hypothetical requirements.</p>
+
+<p>The configuration file for the <code>pam_user_map</code> PAM module is <code>/etc/security/user_map.conf</code>. Based on our requirements, ours would look like:</p>
+
+<pre>foo: bar
+@dba:dba
+</pre>
+
+<h3>Installing the PAM Authentication Plugin</h3>
+
+<p>Next, let's <a href="authentication-plugin-pam.html#installing-the-plugin">install the pam authentication plugin</a>.</p>
+
+<p>Log into the MariaDB Server and execute the following:</p>
+
+<pre data-language="sql">INSTALL SONAME 'auth_pam';
+</pre>
+
+<h3>Configuring the PAM Service</h3>
+
+<p>For modern Linux distributions (like RHEL 8 and newer) that use SSSD (System Security Services Daemon) to connect to an LDAP provider, the <code>pam_sss.so</code> module is the modern equivalent of <code>pam_ldap.so</code>. In such a configuration, <code>pam_sss.so</code> replaces <code>pam_ldap.so</code>. For more information, please see the <a href="https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/8/html/configuring_authentication_and_authorization_in_rhel/understanding-sssd-and-its-benefits_configuring-authentication-and-authorization-in-rhel#how-SSSD-works_understanding-SSSD-and-its-benefits">Red Hat Enterprise Linux documentation</a>.</p>
+
+<p>Next, let's <a href="authentication-plugin-pam.html#configuring-the-pam-service">configure the PAM service</a>. We will call our service <code>mariadb</code>, so our PAM service configuration file will be located at <code>/etc/pam.d/mariadb</code> on most systems.</p>
+
+<h4>Configuring PAM to Allow Only LDAP Authentication</h4>
+
+<p>Since we are only doing LDAP authentication with the <a href="https://linux.die.net/man/5/pam_ldap">pam_ldap</a> PAM module and group mapping with the <code>pam_user_map</code> PAM module, our configuration file would look like this:</p>
+
+<pre>auth required pam_ldap.so
+auth required pam_user_map.so
+account required pam_ldap.so
+</pre>
+
+<h4>Configuring PAM to Allow LDAP and Local Unix Authentication</h4>
+
+<p>If we want to allow authentication from LDAP users <strong>and</strong> from local Unix users through <a href="https://linux.die.net/man/8/pam_unix">pam_unix</a>, while giving priority to the local users, then we could do this instead:</p>
+
+<pre>auth [success=1 new_authtok_reqd=1 default=ignore] pam_unix.so audit
+auth required pam_ldap.so try_first_pass
+auth required pam_user_map.so
+account sufficient pam_unix.so audit
+account required pam_ldap.so
+</pre>
+
+<p><strong>Configuring the pam_unix PAM Module</strong></p>
+
+<p>If you also want to allow authentication from local Unix users, the <code>pam_unix</code> PAM module adds <a href="authentication-plugin-pam.html#configuring-the-pam-service">some additional configuration steps</a> on a lot of systems. We basically have to give the user that runs <code>mysqld</code> access to <code>/etc/shadow</code>.</p>
+
+<p>If the <code>mysql</code> user is running <code>mysqld</code>, then we can do that by executing the following:</p>
+
+<pre data-language="bash">sudo groupadd shadow
+sudo usermod -a -G shadow mysql
+sudo chown root:shadow /etc/shadow
+sudo chmod g+r /etc/shadow
+</pre>
+
+<p>The server needs to be restarted for this change to take affect.</p>
+
+<h2>Creating MariaDB Users</h2>
+
+<p>Next, let's <a href="authentication-plugin-pam.html#creating-users">create the MariaDB users</a>. Remember that our PAM service is called <code>mariadb</code>.</p>
+
+<p>First, let's create the MariaDB user for the user mapping: <code>foo: bar</code></p>
+
+<p>That means that we need to create a <code>bar</code> user:</p>
+
+<pre data-language="sql">CREATE USER 'bar'@'%' IDENTIFIED BY 'strongpassword';
+GRANT ALL PRIVILEGES ON *.* TO 'bar'@'%' ;
+</pre>
+
+<p>And then let's create the MariaDB user for the group mapping: <code>@dba: dba</code></p>
+
+<p>That means that we need to create a <code>dba</code> user:</p>
+
+<pre data-language="sql">CREATE USER 'dba'@'%' IDENTIFIED BY 'strongpassword';
+GRANT ALL PRIVILEGES ON *.* TO 'dba'@'%' ;
+</pre>
+
+<p>And then to allow for the user and group mapping, we need to <a href="user-and-group-mapping-with-pam.html#creating-users">create an anonymous user that authenticates with the pam authentication plugin</a> that is also able to <code>PROXY</code> as the <code>bar</code> and <code>dba</code> users. Before we can create the proxy user, we might need to <a href="../../../sql-statements/account-management-sql-statements/create-user.html#fixing-a-legacy-default-anonymous-account">clean up some defaults</a>:</p>
+
+<pre data-language="sql">DELETE FROM mysql.db WHERE User='' AND Host='%';
+FLUSH PRIVILEGES;
+</pre>
+
+<p>And then let's create the anonymous proxy user:</p>
+
+<pre data-language="sql">CREATE USER ''@'%' IDENTIFIED VIA pam USING 'mariadb';
+GRANT PROXY ON 'bar'@'%' TO ''@'%';
+GRANT PROXY ON 'dba'@'%' TO ''@'%';
+</pre>
+
+<h2>Testing our Configuration</h2>
+
+<p>Next, let's test our configuration by <a href="user-and-group-mapping-with-pam.html#verifying-that-mapping-is-occurring">verifying that mapping is occurring</a>. We can verify this by logging in as each of our users and comparing the return value of <a href="../../../sql-functions/secondary-functions/information-functions/user.html">USER()</a>, which is the original user name and the return value of <a href="../../../sql-functions/secondary-functions/information-functions/current_user.html">CURRENT_USER()</a>, which is the authenticated user name.</p>
+
+<h3>Testing LDAP Authentication</h3>
+
+<p>First, let's test our <code>foo</code> user:</p>
+
+<pre data-language="bash">$ mysql -u foo -h 172.30.0.198
+[mariadb] Password:
+Welcome to the MariaDB monitor.  Commands end with ; or \g.
+Your MariaDB connection id is 134
+Server version: 10.3.10-MariaDB MariaDB Server
+
+Copyright (c) 2000, 2018, Oracle, MariaDB Corporation Ab and others.
+
+Type 'help;' or '\h' for help. Type '\c' to clear the current input statement.
+
+MariaDB [(none)]&gt; SELECT USER(), CURRENT_USER();
++------------------------------------------------+----------------+
+| USER()                                         | CURRENT_USER() |
++------------------------------------------------+----------------+
+| foo@ip-172-30-0-198.us-west-2.compute.internal | bar@%          |
++------------------------------------------------+----------------+
+1 row in set (0.000 sec)
+</pre>
+
+<p>We can verify that our <code>foo</code> LDAP user was properly mapped to the <code>bar</code> MariaDB user by looking at the return value of <a href="../../../sql-functions/secondary-functions/information-functions/current_user.html">CURRENT_USER()</a>.</p>
+
+<p>Then let's test our <code>gmontee</code> user in the <code>dba</code> group:</p>
+
+<pre data-language="bash">$ mysql -u gmontee -h 172.30.0.198
+[mariadb] Password:
+Welcome to the MariaDB monitor.  Commands end with ; or \g.
+Your MariaDB connection id is 135
+Server version: 10.3.10-MariaDB MariaDB Server
+
+Copyright (c) 2000, 2018, Oracle, MariaDB Corporation Ab and others.
+
+Type 'help;' or '\h' for help. Type '\c' to clear the current input statement.
+
+MariaDB [(none)]&gt; SELECT USER(), CURRENT_USER();
++----------------------------------------------------+----------------+
+| USER()                                             | CURRENT_USER() |
++----------------------------------------------------+----------------+
+| gmontee@ip-172-30-0-198.us-west-2.compute.internal | dba@%          |
++----------------------------------------------------+----------------+
+1 row in set (0.000 sec)
+</pre>
+
+<p>And then let's test our <code>bstillman</code> user in the <code>dba</code> group:</p>
+
+<pre data-language="bash">$ mysql -u bstillman -h 172.30.0.198
+[mariadb] Password:
+Welcome to the MariaDB monitor.  Commands end with ; or \g.
+Your MariaDB connection id is 136
+Server version: 10.3.10-MariaDB MariaDB Server
+
+Copyright (c) 2000, 2018, Oracle, MariaDB Corporation Ab and others.
+
+Type 'help;' or '\h' for help. Type '\c' to clear the current input statement.
+
+MariaDB [(none)]&gt; SELECT USER(), CURRENT_USER();
++------------------------------------------------------+----------------+
+| USER()                                               | CURRENT_USER() |
++------------------------------------------------------+----------------+
+| bstillman@ip-172-30-0-198.us-west-2.compute.internal | dba@%          |
++------------------------------------------------------+----------------+
+1 row in set (0.000 sec)
+</pre>
+
+<p>We can verify that our <code>gmontee</code> and <code>bstillman</code> LDAP users in the <code>dba</code> LDAP group were properly mapped to the <code>dba</code> MariaDB user by looking at the return values of <code>CURRENT_USER()</code>.</p>
+
+<h3>Testing Local Unix Authentication</h3>
+
+<p>If you chose the option that also allowed local Unix authentication, then let's test that out. Let's create a Unix user and give the user a password real quick:</p>
+
+<pre data-language="bash">sudo useradd alice
+sudo passwd alice
+</pre>
+
+<p>And let's also map this user to <code>dba</code>:</p>
+
+<pre>@dba:dba
+foo: bar
+alice: dba
+</pre>
+
+<p>And we know that the existing anonymous user already has the <code>PROXY</code> privilege granted to the <code>dba</code> user, so this should just work without any other configuration. Let's test it out:</p>
+
+<pre data-language="bash">$ mysql -u alice -h 172.30.0.198
+[mariadb] Password:
+Welcome to the MariaDB monitor.  Commands end with ; or \g.
+Your MariaDB connection id is 141
+Server version: 10.3.10-MariaDB MariaDB Server
+
+Copyright (c) 2000, 2018, Oracle, MariaDB Corporation Ab and others.
+
+Type 'help;' or '\h' for help. Type '\c' to clear the current input statement.
+
+MariaDB [(none)]&gt; SELECT USER(), CURRENT_USER();
++--------------------------------------------------+----------------+
+| USER()                                           | CURRENT_USER() |
++--------------------------------------------------+----------------+
+| alice@ip-172-30-0-198.us-west-2.compute.internal | dba@%          |
++--------------------------------------------------+----------------+
+1 row in set (0.000 sec)
+</pre>
+
+<p>We can verify that our <code>alice</code> Unix user was properly mapped to the <code>dba</code> MariaDB user by looking at the return values of <a href="../../../sql-functions/secondary-functions/information-functions/current_user.html">CURRENT_USER()</a>.</p>
+
+<h2>Integrating with MariaDB MaxScale</h2>
+
+<p>If you are connecting to MariaDB Server through MariaDB MaxScale, it is also recommended to configure the proxy to authenticate users via <a href="https://mariadb.com/docs/maxscale/reference/maxscale-authenticators/maxscale-pam-authenticator">MaxScale PAM Authenticator</a>.</p>
+
+<p><sub><em>This page is licensed: CC BY-SA / Gnu FDL</em></sub></p>

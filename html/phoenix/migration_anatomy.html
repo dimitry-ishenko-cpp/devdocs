@@ -1,0 +1,299 @@
+<div id="top-content"> <div class="heading-with-actions top-heading"> <h1>Anatomy of a Migration</h1>  <a href="https://github.com/elixir-ecto/ecto_sql/blob/v3.15.0/guides/migration_anatomy.md#L1" title="View Source" class="source" rel="help nofollow">Source</a> </div> <p><a href="ecto.migration.html">Ecto migrations</a> are used to do the following:</p>
+<ul>
+<li>Change the structure of the database, such as adding fields, tables, or indexes to improve lookups (DDL).</li>
+<li>Populating fields with modified data or new data (DML).</li>
+</ul>
+<p>In order for us to create and run safe Ecto migrations on our database, it is helpful to understand what is actually happening with the database. To do that, we'll dig deeper into how Ecto migrations work by looking both at the code being executed and the Postgres logs.</p>
+<p>To generate a migration, we'll use run a mix task:</p>
+<pre data-language="elixir">mix ecto.gen.migration create_weather_table
+</pre>
+<section role="note" class="admonition tip"><h4 class="admonition-title tip">Tip</h4>
+<p>If you're using Phoenix, you might consider <code class="inline">mix phx.gen.schema</code> which will generate a migration and also allows you to pass in fields and types. See <code class="inline">mix help phx.gen.schema</code> for more information.</p></section><p>This command will generate a file in <code class="inline">priv/repo/migrations</code> given the repo name of <code class="inline">Repo</code>. If you named it <code class="inline">OtherRepo</code> the file would be <code class="inline">in priv/other_repo/migrations</code>.</p>
+<p>Let's look at that file:</p>
+<pre data-language="elixir">defmodule MyApp.Repo.Migrations.CreateWeatherTable do
+  use Ecto.Migration
+
+  def change do
+
+  end
+end</pre>
+<p>Let's make some changes; how about we create a table that tracks a city's climate?</p>
+<pre data-language="elixir">defmodule MyApp.Repo.Migrations.CreateWeatherTable do
+  use Ecto.Migration
+
+  def change do
+    create table("weather") do
+      add :city,    :string, size: 40
+      add :temp_lo, :integer
+      add :temp_hi, :integer
+      add :prcp,    :float
+
+      timestamps()
+    end
+  end
+end</pre>
+<p>Now that we have a migration, let's run it! Run <a href="mix.tasks.ecto.migrate.html"><code class="inline">mix ecto.migrate</code></a>:</p>
+<pre data-language="elixir">$ mix ecto.migrate
+21:26:18.992 [info]  == Running 20210702012346 MyApp.Repo.Migrations.CreateWeatherTable.change/0 forward
+21:26:18.994 [info]  create table weather
+21:26:19.004 [info]  == Migrated 20210702012346 in 0.0s
+</pre>
+<h2 id="inspect-sql" class="section-heading">
+<span class="text">Inspect SQL</span>
+</h2>
+<p>Understanding exactly what SQL commands are running is helpful to ensure safe migrations, so how do we see the SQL that is executed? By default, Ecto does not log the raw SQL. First, I'll rollback, and then re-migrate but with an additional flag <code class="inline">--log-migrations-sql</code> so we can see what actually runs.</p>
+<pre data-language="elixir">$ mix ecto.rollback
+== Running 20210702012346 MyApp.Repo.Migrations.CreateWeatherTable.change/0 backward
+drop table weather
+== Migrated 20210702012346 in 0.0s
+</pre>
+<pre data-language="elixir">$ mix ecto.migrate --log-migrations-sql
+== Running 20210702012346 MyApp.Repo.Migrations.CreateWeatherTable.change/0 forward
+create table weather
+QUERY OK db=3.2ms
+CREATE TABLE "weather" ("id" bigserial, "city" varchar(40), "temp_lo" integer, "temp_hi" integer, "prcp" float, "inserted_at" timestamp(0) NOT NULL, "updated_at" timestamp(0) NOT NULL, PRIMARY KEY ("id")) []
+21:29:36.467 [info]  == Migrated 20210702012346 in 0.0s
+</pre>
+<p>Ecto logged the SQL for our changes, but we're not seeing all the SQL that Ecto is running for the migration-- we're missing the Ecto.Migrator SQL that manages the migration. To get these missing logs, we'll also use another flag, <code class="inline">--log-migrator-sql</code>. Here I am tailing the PostgreSQL server logs:</p>
+<pre data-language="elixir">$ mix ecto.rollback
+$ mix ecto.migrate --log-migrator-sql --log-migrations-sql
+</pre>
+<pre data-language="elixir">begin []
+LOCK TABLE "schema_migrations" IN SHARE UPDATE EXCLUSIVE MODE []
+begin []
+== Running 20210702012346 MyApp.Repo.Migrations.CreateWeatherTable.change/0 forward
+create table weather
+QUERY OK db=14.8ms
+CREATE TABLE "weather" ("id" bigserial, "city" varchar(40), "temp_lo" integer, "temp_hi" integer, "prcp" float, "inserted_
+at" timestamp(0) NOT NULL, "updated_at" timestamp(0) NOT NULL, PRIMARY KEY ("id")) []
+== Migrated 20210702012346 in 0.0s
+QUERY OK source="schema_migrations" db=5.1ms
+INSERT INTO "schema_migrations" ("version","inserted_at") VALUES ($1,$2) [20210718204657, ~N[2021-07-18 18:20:46]]
+QUERY OK db=1.0ms
+commit []
+QUERY OK db=0.3ms
+commit []</pre>
+<p>Inside the transaction, the Ecto Postgres adapter obtains a <code class="inline">SHARE UPDATE EXCLUSIVE</code> lock of the "schema_migrations" table.</p>
+<p><strong>Why this lock is important</strong>: Systems at scale may have multiple instances of the application connected to the same database, and during a deployment all of the instances rolling out may try to migrate that database at the same time, Ecto leverages this <code class="inline">SHARE UPDATE EXCLUSIVE</code> lock as a way to ensure that only one instance is running a migration at a time and only once.</p>
+<p>This is what the migration actually looks like:</p>
+<pre data-language="elixir">BEGIN;
+LOCK TABLE "schema_migrations" IN SHARE UPDATE EXCLUSIVE MODE;
+BEGIN;
+CREATE TABLE "weather" ("id" bigserial, "city" varchar(40), "temp_lo" integer, "temp_hi" integer, "prcp" float, "inserted_at" timestamp(0) NOT NULL, "updated_at" timestamp(0) NOT NULL, PRIMARY KEY ("id"));
+INSERT INTO "schema_migrations" ("version","inserted_at") VALUES ('20210718204657','2021-07-18 20:53:49');
+COMMIT;
+COMMIT;</pre>
+<p>When a migration fails, the transaction is rolled back and no changes are kept in the database. In most situations, these are great defaults.</p>
+<p>Veteran database administrators may notice the database transactions (<code class="inline">BEGIN</code>/<code class="inline">COMMIT</code>) and wonder how to turn those off in situations where transactions could cause problems; such as when adding indexes concurrently; Ecto provides some options that can help with transactions and locks. Let's explore some of those options next.</p>
+<h2 id="migration-options" class="section-heading">
+<span class="text">Migration Options</span>
+</h2>
+<p>A typical migration has this structure (reminder: this guide is using Postgres; other adapters will vary):</p>
+<pre data-language="elixir">BEGIN;
+  LOCK TABLE "schema_migrations" IN SHARE UPDATE EXCLUSIVE MODE;
+  BEGIN;
+    -- after_begin callback
+    -- my_changes
+    -- before_commit callback
+    INSERT INTO "schema_migrations" ("version","inserted_at") VALUES ($1,$2);
+  COMMIT;
+COMMIT;</pre>
+<p><em><code class="inline">my_changes</code> refers to the changes you specify in each of your migrations.</em></p>
+<h3 id="disable_migration_lock" class="section-heading">
+<span class="text"><code class="inline">@disable_migration_lock</code></span>
+</h3>
+<p>By default, Ecto acquires a lock on the "schema_migrations" table during the migration transaction:</p>
+<pre data-language="elixir">BEGIN;
+  -- THIS LOCK
+  LOCK TABLE "schema_migrations" IN SHARE UPDATE EXCLUSIVE MODE
+  BEGIN;
+    -- after_begin callback
+    -- my_changes
+    -- before_commit callback
+    INSERT INTO "schema_migrations" ("version","inserted_at") VALUES ($1,$2);
+  COMMIT;
+COMMIT;</pre>
+<p>You want this lock for most migrations because running multiple migrations simultaneously without this lock could have unpredictable results. In database transactions, any locks obtained inside the transaction are released when the transaction is committed, which then unblocks other transactions that touch the same records to proceed.</p>
+<p>However, there are some scenarios where you don't want a lock. We'll explore these scenarios later on (for example, backfilling data and creating indexes).</p>
+<p>You can skip this lock in Ecto by setting the module attribute <code class="inline">@disable_migration_lock true</code> in your migration. When the migration lock is disabled, the migration looks like this:</p>
+<pre data-language="elixir">BEGIN;
+  -- after_begin callback
+  -- my changes
+  -- before_commit callback
+  INSERT INTO "schema_migrations" ("version","inserted_at") VALUES ($1,$2);
+COMMIT;</pre>
+<h3 id="disable_ddl_transaction" class="section-heading">
+<span class="text"><code class="inline">@disable_ddl_transaction</code></span>
+</h3>
+<p>By default, Ecto wraps your changes in a transaction:</p>
+<pre data-language="elixir">BEGIN;
+  LOCK TABLE "schema_migrations" IN SHARE UPDATE EXCLUSIVE MODE
+  -- THIS TRANSACTION
+  BEGIN;
+    -- after_begin callback
+    -- my changes
+    -- before_commit callback
+    INSERT INTO "schema_migrations" ("version","inserted_at") VALUES ($1,$2);
+  COMMIT;
+  -- THIS TRANSACTION
+COMMIT;</pre>
+<p>This ensures that when failures occur during a migration, your database is not left in an incomplete or mangled state.</p>
+<p>There are scenarios where you don't want a migration to run inside a transaction. Like when performing data migrations or when running commands such as <code class="inline">CREATE INDEX CONCURRENTLY</code> that can run in the background in the database after you issue the command and cannot be inside a transaction.</p>
+<p>You can disable this transaction by setting the module attribute <code class="inline">@disable_ddl_transaction true</code> in your migration. The migration then looks like this:</p>
+<pre data-language="elixir">BEGIN;
+  LOCK TABLE "schema_migrations" IN SHARE UPDATE EXCLUSIVE MODE
+  -- my_changes
+  INSERT INTO "schema_migrations" ("version","inserted_at") VALUES ($1,$2);
+COMMIT;</pre>
+<section role="note" class="admonition tip"><h4 class="admonition-title tip">Tip</h4>
+<p>For Postgres, when disabling transactions, you'll also want to disable the migration lock since that uses yet another transaction. When running these migrations in a multi-node environment, you'll need a process to ensure these migrations are only run once since there is no protection against multiple nodes running the same migration at the same exact time.</p></section><p>Disabling both the migration lock and the DDL transaction, your migration will be pretty simple:</p>
+<pre data-language="elixir">-- my_changes
+INSERT INTO "schema_migrations" ("version","inserted_at") VALUES ($1,$2);</pre>
+<h3 id="transaction-callbacks" class="section-heading">
+<span class="text">Transaction Callbacks</span>
+</h3>
+<p>In the examples above, you'll notice there are <code class="inline">after_begin</code> and <code class="inline">before_commit</code> hooks if the migration is occurring within a transaction:</p>
+<pre data-language="elixir">BEGIN;
+  -- after_begin hook
+  -- my_changes
+  -- before_commit hook
+  INSERT INTO "schema_migrations" ("version","inserted_at") VALUES ($1,$2);
+COMMIT;</pre>
+<p>You can use these hooks by defining <code class="inline">after_begin/0</code> and <code class="inline">before_commit/0</code> in your migration. A good use case for this is setting migration lock timeouts as safeguards (see later Safeguards section).</p>
+<pre data-language="elixir">defmodule MyApp.Repo.Migrations.CreateWeatherTable do
+  use Ecto.Migration
+
+  def change do
+    # ... my potentially long-locking migration
+  end
+
+  def after_begin do
+    execute "SET lock_timeout TO '5s'", "SET lock_timeout TO '10s'"
+  end
+end</pre>
+<section role="note" class="admonition warning"><h4 class="admonition-title warning">Caution</h4>
+<p>Be aware that these callbacks are not called when <code class="inline">@disable_ddl_transaction true</code> is configured because they rely on the transaction being present.</p></section><h2 id="safeguards-in-the-database" class="section-heading">
+<span class="text">Safeguards in the database</span>
+</h2>
+<p>It's a good idea to add safeguards so no developer on the team accidentally locks up the database for too long. Even if you know all about databases and locks, you might have a forgetful day and try to add an index non-concurrently and bring down production. Safeguards are good.</p>
+<p>We can add one or more safeguards:</p>
+<ol>
+<li>Automatically cancel a statement if the lock is held for too long. There are two ways to do this:</li>
+<li>Apply to migrations. This can be done with a lock_timeout inside a transaction.</li>
+<li>Apply to any statements. This can be done by setting a lock_timeout on a Postgres role.</li>
+<li>Automatically cancel statements that take too long. This is broader than #1 because it includes any statement, not just locks.</li>
+</ol>
+<p>Let's dive into these safeguards.</p>
+<h3 id="add-a-lock_timeout" class="section-heading">
+<span class="text">Add a <code class="inline">lock_timeout</code></span>
+</h3>
+<p>One safeguard we can add to migrations is a lock timeout. A lock timeout ensures a lock will not last more than n seconds. This way, when an unsafe migration sneaks in, it only locks tables to updates and writes (and possibly reads) for n seconds instead of indefinitely when the migration finishes.</p>
+<p>From the Postgres docs:</p>
+<blockquote>
+<p>Abort any statement that waits longer than the specified amount of time while attempting to acquire a lock on a table, index, row, or other database object. The time limit applies separately to each lock acquisition attempt. The limit applies both to explicit locking requests (such as LOCK TABLE, or SELECT FOR UPDATE without NOWAIT) and to implicitly-acquired locks. If this value is specified without units, it is taken as milliseconds. A value of zero (the default) disables the timeout.</p>
+<p>Unlike <code class="inline">statement_timeout</code>, this timeout can only occur while waiting for locks. Note that if <code class="inline">statement_timeout</code> is nonzero, it is rather pointless to set lock_timeout to the same or larger value, since the statement timeout would always trigger first. If <code class="inline">log_min_error_statement</code> is set to <code class="inline">ERROR</code> or lower, the statement that timed out will be logged.</p>
+</blockquote>
+<p>There are two ways to apply this lock:</p>
+<ol>
+<li>localized to the transaction</li>
+<li>default for the user/role</li>
+</ol>
+<p>Let's go through those options:</p>
+<h4>Transaction <code class="inline">lock_timeout</code>
+</h4>
+<p>In SQL:</p>
+<pre data-language="elixir">SET LOCAL lock_timeout TO '5s';</pre>
+<p>Let's move that to an Ecto migration transaction callback. Since this <code class="inline">lock_timeout</code> will be in a database transaction for Postgres, we will use <code class="inline">SET LOCAL lock_timeout</code> so that the <code class="inline">lock_timeout</code> only alters this database transaction and not the session.</p>
+<p>You can set a lock timeout in every migration:</p>
+<pre data-language="elixir">def after_begin do
+  # execute/2 can be ran in both migration directions, up/down.
+  # The first argument will be ran when migrating up.
+  # The second argument will be ran when migrating down. You might give yourself
+  # a couple extra seconds when rolling back.
+  execute("SET LOCAL lock_timeout TO '5s'", "SET LOCAL lock_timeout TO '10s'")
+end</pre>
+<p>But this can get tedious since you'll likely want this for every migration. Let's write a little macro to help with this boilerplate code.</p>
+<p>In every migration, you'll notice that we <code class="inline">use Ecto.Migration</code> which inserts some code into your migration. Let's use this same idea to inject a boilerplate of our own and leverage an option to set a lock timeout. We define the <code class="inline">after_begin/0</code> callback to set the lock timeout.</p>
+<pre data-language="elixir">defmodule MyApp.Migration do
+  defmacro __using__(opts) do
+    lock_timeout = Keyword.get(opts, :lock_timeout, [up: "5s", down: "10s"])
+
+    quote do
+      use Ecto.Migration
+
+      if unquote(lock_timeout) do
+        def after_begin do
+          execute(
+            "SET LOCAL lock_timeout TO '#{Keyword.fetch!(unquote(lock_timeout), :up)}'",
+            "SET LOCAL lock_timeout TO '#{Keyword.fetch!(unquote(lock_timeout), :down)}'"
+          )
+        end
+      end
+    end
+  end
+end</pre>
+<p>And adjust our migration:</p>
+<pre data-language="elixir">defmodule MyApp.Repo.Migrations.CreateWeatherTable do
+-  use Ecto.Migration
++  use MyApp.Migration
+
+  def change do
+    # my changes
+  end
+end</pre>
+<p>Now the migrations will only be allowed to acquire locks up to 5 seconds when migrating up and 10 seconds when rolling back. Remember, these callbacks are not called when <code class="inline">@disable_ddl_transaction true</code> is set.</p>
+<p>You can override the lock timeout if needed by passing in options:</p>
+<pre data-language="elixir"># disable the lock_timeout
+use MyApp.Migration, lock_timeout: false
+
+# or change the timeouts
+use MyApp.Migration, lock_timeout: [up: "10s", down: "20s"]</pre>
+<p>Let's now make Ecto use our custom Migration module by default when generating new migrations:</p>
+<pre data-language="elixir"># config/config.exs
+config :ecto_sql, migration_module: MyApp.Migration</pre>
+<h4>Role-level lock_timeout</h4>
+<p>Alternatively, you can set a lock timeout for the user in all commands:</p>
+<pre data-language="elixir">ALTER ROLE myuser SET lock_timeout = '10s';</pre>
+<p>If you have a different user that runs migrations, this could be a good option for that migration-specific Postgres user. The trade-off is that Elixir developers won't see this timeout as they write migrations and explore the call stack since database role settings are in the database which developers don't usually monitor.</p>
+<h3 id="statement-timeout" class="section-heading">
+<span class="text">Statement Timeout</span>
+</h3>
+<p>Another way to ensure safety is to configure your Postgres database with statement timeouts. These timeouts apply to all statements, including migrations and the locks they obtain.</p>
+<p>From Postgres docs:</p>
+<blockquote>
+<p>Abort any statement that takes more than the specified amount of time. If <code class="inline">log_min_error_statement</code> is set to <code class="inline">ERROR</code> or lower, the statement that timed out will also be logged. If this value is specified without units, it is taken as milliseconds. A value of zero (the default) disables the timeout.</p>
+<p>The timeout is measured from the time a command arrives at the server until it is completed by the server. If multiple SQL statements appear in a single simple-Query message, the timeout is applied to each statement separately. (PostgreSQL versions before 13 usually treated the timeout as applying to the whole query string.) In extended query protocol, the timeout starts running when any query-related message (Parse, Bind, Execute, Describe) arrives, and it is canceled by completion of an Execute or Sync message.</p>
+</blockquote>
+<p>You can specify this configuration for the Postgres user. For example:</p>
+<pre data-language="elixir">ALTER ROLE myuser SET statement_timeout = '10m';</pre>
+<p>Now any statement automatically times out if it runs for more than 10 minutes; opposed to running indefinitely. This can help if you accidentally run a query that runs the database CPU hot, slowing everything else down; now the unoptimized query will be limited to 10 minutes or else it will fail and be canceled.</p>
+<p>Setting this <code class="inline">statement_timeout</code> requires discipline from the team; if there are runaway queries that fail (for example) at 10 minutes, an exception will likely occur somewhere. You will want to equip your application with sufficient logging, tracing, and reporting so you can replicate the query and the parameters it took to hit the timeout, and ultimately optimize the query. Without this discipline, you risk creating a culture that ignores exceptions.</p>
+<h3 id="handling-failed-concurrent-operations" class="section-heading">
+<span class="text">Handling Failed Concurrent Operations</span>
+</h3>
+<p>When <code class="inline">CREATE INDEX CONCURRENTLY</code> fails (due to timeout, deadlock, or other errors), PostgreSQL leaves behind an <strong>invalid index</strong>. This index:</p>
+<ul>
+<li>Takes up disk space</li>
+<li>Slows down writes (PostgreSQL still updates it)</li>
+<li>Does not speed up queries (the planner ignores it)</li>
+</ul>
+<p>You can find invalid indexes with:</p>
+<pre data-language="elixir">SELECT indexrelid::regclass AS index_name, indrelid::regclass AS table_name
+FROM pg_index WHERE NOT indisvalid;</pre>
+<p>To clean up, drop the invalid index and retry:</p>
+<pre data-language="elixir">@disable_ddl_transaction true
+@disable_migration_lock true
+
+def change do
+  # Drop any invalid index from a previous failed attempt
+  execute "DROP INDEX CONCURRENTLY IF EXISTS posts_slug_index"
+  create index("posts", [:slug], concurrently: true)
+end</pre>
+<section role="note" class="admonition warning"><h4 class="admonition-title warning">Caution</h4>
+<p>Always check for invalid indexes after a failed concurrent migration. They won't go away on their own and can silently degrade write performance.</p></section><hr class="thin">
+<p>This guide was originally published on <a rel="nofollow" href="https://fly.io/phoenix-files/anatomy-of-an-ecto-migration/">Fly.io Phoenix Files</a>.</p> </div> <div class="bottom-actions" id="bottom-actions"> <div class="bottom-actions-item"> <a href="changelog.html" class="bottom-actions-button" rel="prev"> <span class="subheader"> ← Previous Page </span> <span class="title"> Changelog for v3.x </span> </a> </div> <div class="bottom-actions-item"> <a href="safe_migrations.html" class="bottom-actions-button" rel="next"> <span class="subheader"> Next Page → </span> <span class="title"> Safe Ecto Migrations </span> </a> </div> </div> <footer class="footer"> <p> <span class="line"> <a href="https://hex.pm/packages/ecto_sql/3.15.0">Hex Package</a> <a href="https://preview.hex.pm/preview/ecto_sql/3.15.0">Hex Preview</a> (<a href="https://preview.hex.pm/preview/ecto_sql/3.15.0/show/guides/migration_anatomy.md">current file</a>) </span> <span class="line"> <button class="a-main footer-button display-quick-switch" title="Go to package docs"> Go to package docs </button> <a href="llms.txt.html" target="_blank"> View llms.txt </a> <a href="ecto%20sql.epub.html"> Download ePub version </a> </span> </p> <p class="built-using"> Built using <a href="https://github.com/elixir-lang/ex_doc" title="ExDoc" target="_blank" rel="help noopener nofollow" translate="no">ExDoc</a> (v0.40.5) for the <a href="https://elixir-lang.org" title="Elixir" target="_blank" translate="no">Elixir programming language</a> </p> </footer><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; 2012 Plataformatec<br>&copy; 2020 Dashbit<br>Licensed under the Apache License, Version 2.0.<br>
+    <a href="https://ecto-sql.hexdocs.pm/migration_anatomy.html" class="_attribution-link">https://ecto-sql.hexdocs.pm/migration_anatomy.html</a>
+  </p>
+</div>

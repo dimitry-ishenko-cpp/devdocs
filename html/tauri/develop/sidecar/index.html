@@ -1,0 +1,121 @@
+<h1>Embedding External Binaries</h1>
+<p>You may need to embed external binaries to add additional functionality to your application or avoid having users install additional dependencies (e.g., Node.js or Python). We call this binary a <code>sidecar</code>.</p> <p>Binaries are executables written in any programming language. Common use cases are Python CLI applications or API servers bundled using <code>pyinstaller</code>.</p> <p>To bundle the binaries of your choice, you can add the <code>externalBin</code> property to the <code>bundle</code> object in your <code>tauri.conf.json</code>. The <code>externalBin</code> configuration expects a list of strings targeting binaries either with absolute or relative paths.</p> <p>Here is a Tauri configuration snippet to illustrate a sidecar configuration:</p> <pre data-language="javascript">{
+  "bundle": {
+    "externalBin": [
+      "/absolute/path/to/sidecar",
+      "../relative/path/to/binary",
+      "binaries/my-sidecar"
+    ]
+  }
+}</pre> <aside class="note"><div><p>The relative paths are relative to the <code>tauri.conf.json</code> file which is in the <code>src-tauri</code> directory. So <code>binaries/my-sidecar</code> would represent <code>&lt;PROJECT ROOT&gt;/src-tauri/binaries/my-sidecar</code>.</p></div></aside> <p>To make the external binary work on each supported architecture, a binary with the same name and a <code>-$TARGET_TRIPLE</code> suffix must exist on the specified path. For instance, <code>"externalBin": ["binaries/my-sidecar"]</code> requires a <code>src-tauri/binaries/my-sidecar-x86_64-unknown-linux-gnu</code> executable on Linux or <code>src-tauri/binaries/my-sidecar-aarch64-apple-darwin</code> on Mac OS with Apple Silicon.</p> <p>You can find your <strong>current</strong> platform’s <code>-$TARGET_TRIPLE</code> suffix by running the following command:</p> <pre data-language="bash">rustc --print host-tuple</pre> <p>This directly outputs your host’s target triple (e.g., <code>x86_64-unknown-linux-gnu</code> or <code>aarch64-apple-darwin</code>).</p> <aside class="note"><div>
+<p>The <code>--print host-tuple</code> flag was added in Rust 1.84.0. If you’re using an older version, you’ll need to parse the output of <code>rustc -Vv</code> instead:</p>
+<pre data-language="bash"># Unix (Linux/macOS)
+rustc -Vv | grep host | cut -f2 -d' '
+
+# Windows PowerShell
+rustc -Vv | Select-String "host:" | ForEach-Object {$_.Line.split(" ")[1]}</pre>
+</div></aside> <p>Here’s a Node.js script to append the target triple to a binary:</p> <pre data-language="javascript">import { execSync } from 'child_process';
+import fs from 'fs';
+
+const extension = process.platform === 'win32' ? '.exe' : '';
+
+const targetTriple = execSync('rustc --print host-tuple').toString().trim();
+if (!targetTriple) {
+  console.error('Failed to determine platform target triple');
+}
+fs.renameSync(
+  `src-tauri/binaries/sidecar${extension}`,
+  `src-tauri/binaries/sidecar-${targetTriple}${extension}`
+);</pre> <p>Note that this script will not work if you compile for a different architecture than the one its running on, so only use it as a starting point for your own build scripts.</p> <h2 id="running-it-from-rust">Running it from Rust</h2> <aside class="note"><div><p>Please follow the <a href="../../plugin/shell/index.html">shell plugin guide</a> first to set up and initialize the plugin correctly. Without the plugin being initialized and configured the example won’t work.</p></div></aside> <p>On the Rust side, import the <code>tauri_plugin_shell::ShellExt</code> trait and call the <code>shell().sidecar()</code> function on the AppHandle:</p> <pre data-language="rust">use tauri_plugin_shell::ShellExt;
+use tauri_plugin_shell::process::CommandEvent;
+use tauri::Emitter;
+
+let sidecar_command = app.shell().sidecar("my-sidecar").unwrap();
+let (mut rx, mut child) = sidecar_command
+  .spawn()
+  .expect("Failed to spawn sidecar");
+
+tauri::async_runtime::spawn(async move {
+  // read events such as stdout
+  while let Some(event) = rx.recv().await {
+    if let CommandEvent::Stdout(line_bytes) = event {
+      let line = String::from_utf8_lossy(&amp;line_bytes);
+      app
+        .emit("message", Some(format!("'{}'", line)))
+        .expect("failed to emit event");
+      // write to stdin
+      child.write("message from Rust\n".as_bytes()).unwrap();
+    }
+  }
+});</pre> <aside class="note"><div>
+<p>The <code>sidecar()</code> function expects just the filename, NOT the whole path configured in the <code>externalBin</code> array.</p>
+<p>Given the following configuration:</p>
+<pre data-language="javascript">{
+  "bundle": {
+    "externalBin": ["binaries/app", "my-sidecar", "../scripts/sidecar"]
+  }
+}</pre>
+<p>The appropriate way to execute the sidecar is by calling <code>app.shell().sidecar(name)</code> where <code>name</code> is either <code>"app"</code>, <code>"my-sidecar"</code> or <code>"sidecar"</code> instead of <code>"binaries/app"</code> for instance.</p>
+</div></aside> <p>You can place this code inside a Tauri command to easily pass the AppHandle or you can store a reference to the AppHandle in the builder script to access it elsewhere in your application.</p> <h2 id="running-it-from-javascript">Running it from JavaScript</h2> <p>When running the sidecar, Tauri requires you to give the sidecar permission to run the <code>execute</code> or <code>spawn</code> method on the child process. To grant this permission, go to the file <code>&lt;PROJECT ROOT&gt;/src-tauri/capabilities/default.json</code> and add the section below to the permissions array. Don’t forget to name your sidecar according to the relative path mentioned earlier.</p> <pre data-language="javascript">{
+  "permissions": [
+    "core:default",
+    {
+      "identifier": "shell:allow-execute",
+      "allow": [
+        {
+          "name": "binaries/app",
+          "sidecar": true
+        }
+      ]
+    }
+  ]
+}</pre> <aside class="note"><div><p>The <code>shell:allow-execute</code> identifier is used because the sidecar’s child process will be started using the <code>command.execute()</code> method. To run it with <code>command.spawn()</code>, you need to change the identifier to <code>shell:allow-spawn</code> or add another entry to the array with the same structure as the one above, but with the identifier set to <code>shell:allow-spawn</code>.</p></div></aside> <p>In the JavaScript code, import the <code>Command</code> class from the <code>@tauri-apps/plugin-shell</code> module and use the <code>sidecar</code> static method.</p> <pre data-language="javascript">import { Command } from '@tauri-apps/plugin-shell';
+const command = Command.sidecar('binaries/my-sidecar');
+const output = await command.execute();</pre> <aside class="note"><div><p>The string provided to <code>Command.sidecar</code> must match one of the strings defined in the <code>externalBin</code> configuration array.</p></div></aside> <h2 id="passing-arguments">Passing arguments</h2> <p>You can pass arguments to Sidecar commands just like you would for running normal <a href="https://doc.rust-lang.org/std/process/struct.Command.html">Command</a>.</p> <p>Arguments can be either <strong>static</strong> (e.g. <code>-o</code> or <code>serve</code>) or <strong>dynamic</strong> (e.g. <code>&lt;file_path&gt;</code> or <code>localhost:&lt;PORT&gt;</code>). A value of <code>true</code> will allow any arguments to be passed to the command. <code>false</code> will disable all arguments. If neither <code>true</code> or <code>false</code> is set, you define the arguments in the exact order in which you’d call them. Static arguments are defined as-is, while dynamic arguments can be defined using a regular expression.</p> <p>First, define the arguments that need to be passed to the sidecar command in <code>src-tauri/capabilities/default.json</code>:</p> <pre data-language="javascript">{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Capability for the main window",
+  "windows": ["main"],
+  "permissions": [
+    "core:default",
+    {
+      "identifier": "shell:allow-execute",
+      "allow": [
+        {
+          "args": [
+            "arg1",
+            "-a",
+            "--arg2",
+            {
+              "validator": "\\S+"
+            }
+          ],
+          "name": "binaries/my-sidecar",
+          "sidecar": true
+        }
+      ]
+    }
+  ]
+}</pre> <aside class="note"><div><p>If you are migrating from Tauri v1, the <code>migrate</code> command in Tauri v2 CLI should take care of this for you. Read <a href="../../start/migrate/from-tauri-1/index.html#automated-migration">Automated Migration</a> for more.</p></div></aside> <p>Then, to call the sidecar command, simply pass in <strong>all</strong> the arguments as an array.</p> <p>In Rust:</p> <pre data-language="rust">use tauri_plugin_shell::ShellExt;
+#[tauri::command]
+async fn call_my_sidecar(app: tauri::AppHandle) {
+  let sidecar_command = app
+    .shell()
+    .sidecar("my-sidecar")
+    .unwrap()
+    .args(["arg1", "-a", "--arg2", "any-string-that-matches-the-validator"]);
+  let (mut _rx, mut _child) = sidecar_command.spawn().unwrap();
+}</pre> <p>In JavaScript:</p> <pre data-language="javascript">import { Command } from '@tauri-apps/plugin-shell';
+// notice that the args array matches EXACTLY what is specified in `capabilities/default.json`.
+const command = Command.sidecar('binaries/my-sidecar', [
+  'arg1',
+  '-a',
+  '--arg2',
+  'any-string-that-matches-the-validator',
+]);
+const output = await command.execute();</pre><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; 2026 Tauri Programme within The Commons Conservancy<br>Licensed under the MIT License.<br>
+    <a href="https://v2.tauri.app/develop/sidecar/" class="_attribution-link">https://v2.tauri.app/develop/sidecar/</a>
+  </p>
+</div>

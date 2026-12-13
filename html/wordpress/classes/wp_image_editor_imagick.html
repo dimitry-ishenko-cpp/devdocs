@@ -109,6 +109,28 @@
 	 */
 	protected $image;
 
+	/**
+	 * Temporarily stores stream image data while processing internally.
+	 *
+	 * @see self::pdf_load_source()
+	 *
+	 * @since 7.0.4
+	 *
+	 * @var string|null
+	 */
+	private $stream_file_data = null;
+
+	/**
+	 * Temporarily stores the parsed given name for an image while processing internally.
+	 *
+	 * @see self::pdf_load_source()
+	 *
+	 * @since 7.0.4
+	 *
+	 * @var string|null
+	 */
+	private $image_given_name = null;
+
 	public function __destruct() {
 		if ( $this-&gt;image instanceof Imagick ) {
 			// We don't need the original in memory anymore.
@@ -218,9 +240,79 @@
 			return true;
 		}
 
-		if ( ! is_file( $this-&gt;file ) &amp;&amp; ! wp_is_stream( $this-&gt;file ) ) {
+		$is_stream = wp_is_stream( $this-&gt;file );
+		$is_file   = ! $is_stream &amp;&amp; is_file( $this-&gt;file );
+
+		// Only allow loading files or streams.
+		if ( ! $is_file &amp;&amp; ! $is_stream ) {
 			return new WP_Error( 'error_loading_image', __( 'File does not exist?' ), $this-&gt;file );
 		}
+
+		// Establish the provided filename based on the kind of resource being loaded.
+		$given_filename = $this-&gt;file;
+		if ( 0 === strncasecmp( $given_filename, 'file://', 7 ) ) {
+			$given_filename = basename( substr( $given_filename, 7 ) ); // 7 is the strlen of 'file://'.
+		} elseif ( 1 === preg_match( '~^https?://~i', $this-&gt;file ) ) {
+			/*
+			 * For URLs, it will be the final path segment.
+			 *
+			 * Example:
+			 *
+			 *     https://wordpress.org/i/happy.png?size=40px
+			 *                             ╰───────╯
+			 *                                this is the given filename
+			 *
+			 * If the stream returns a `Content-Disposition` header it would
+			 * provide an alternative name, but this is used as a reasonable
+			 * proxy to avoid adding the additional complexity of reading and
+			 * parsing the returned HTTP headers.
+			 */
+			$url_path = wp_parse_url( $this-&gt;file, PHP_URL_PATH );
+
+			// This URL can not be parsed, so it is not a valid image resource.
+			if ( false === $url_path ) {
+				return new WP_Error( 'error_loading_image', __( 'File is not an image.' ), $this-&gt;file );
+			}
+
+			/**
+			 * The URL has an empty path, so continue with an empty string.
+			 *
+			 * This is the case with a URL such as `https://example.com?file_id=123`
+			 */
+			if ( null === $url_path ) {
+				$url_path = '';
+			}
+
+			$last_path_at   = strrpos( $url_path, '/' );
+			$given_filename = is_int( $last_path_at ) ? substr( $url_path, $last_path_at + 1 ) : $url_path;
+			$given_filename = rawurldecode( $given_filename );
+		}
+
+		/*
+		 * Strip off any potential `Imagick` format specifiers.
+		 *
+		 * If a real file exists with the identified format specifier, then
+		 * `Imagick` may not treat it as a format, but WordPress will reject
+		 * it anyway to avoid adding more complexity into this detection.
+		 *
+		 * `Imagick` reads only the first `FORMAT:` specifier on a name, but
+		 * stripping a segment would promote a second specifier to the front
+		 * of the name handed to `Imagick`, which would then honor it.
+		 *
+		 * Loop to capture all format specifiers for comparison.
+		 *
+		 * Exclude Windows drive-letter prefixes from here.
+		 */
+		$imagick_formats = array();
+		while (
+			false !== ( $format_ends_at = strpos( $given_filename, ':' ) ) &amp;&amp;
+			1 !== preg_match( '~^[a-z]:~i', $given_filename )
+		) {
+			$imagick_formats[] = strtoupper( substr( $given_filename, 0, $format_ends_at ) );
+			$given_filename    = substr( $given_filename, $format_ends_at + 1 );
+		}
+
+		$file_extension = strtolower( pathinfo( $given_filename, PATHINFO_EXTENSION ) );
 
 		/*
 		 * Even though Imagick uses less PHP memory than GD, set higher limit
@@ -228,20 +320,128 @@
 		 */
 		wp_raise_memory_limit( 'image' );
 
+		/**
+		 * Read the resource header for MIME sniffing.
+		 *
+		 * For files, which will be passed into Imagick by their file names, avoid
+		 * eagerly loading the entire contents into PHP memory. For streams, however,
+		 * it’s more important to avoid validating a separate copy of the file data
+		 * than is later fetched by Imagick, so go ahead and load the entire payload,
+		 * then pass it to Imagick as the data blob itself.
+		 *
+		 * @link https://mimesniff.spec.whatwg.org/#reading-the-resource-header
+		 */
 		try {
-			$this-&gt;image    = new Imagick();
-			$file_extension = strtolower( pathinfo( $this-&gt;file, PATHINFO_EXTENSION ) );
+			if ( $is_file ) {
+				$file_data = file_get_contents( $this-&gt;file, false, null, 0, 1445 );
+			} else {
+				$file_data = file_get_contents( $this-&gt;file );
+			}
+		} catch ( Exception $e ) {
+			$file_data = false;
+		}
+		if ( false === $file_data ) {
+			return new WP_Error( 'error_loading_image', __( 'File does not exist?' ), $this-&gt;file );
+		}
 
-			if ( 'pdf' === $file_extension ) {
-				$pdf_loaded = $this-&gt;pdf_load_source();
+		$pdf_extensions = array(
+			'ai',
+			'epdf',
+			'pdf',
+			'pdfa',
+			'pocketmod',
+		);
+
+		// Reject files claiming to be PDFs which lack the required signature.
+		$has_pdf_extension = in_array( $file_extension, $pdf_extensions, true );
+		$has_pdf_signature = str_starts_with( $file_data, '%PDF-' );
+		if ( $has_pdf_extension &amp;&amp; ! $has_pdf_signature ) {
+			return new WP_Error( 'invalid_image', __( 'File is not an image.' ), $this-&gt;file );
+		}
+
+		$ps_formats = array(
+			'DPS',
+			'EPI',
+			'EPS',
+			'EPSF',
+			'EPSI',
+			'PS',
+			'WPG',
+		);
+
+		$ps_extensions = array(
+			'dps',
+			'epi',
+			'eps',
+			'eps2',
+			'eps3',
+			'epsf',
+			'epsi',
+			'ept',
+			'ept2',
+			'ept3',
+			'ps',
+			'ps2',
+			'ps3',
+			'wpg',
+		);
+
+		// Reject files which Imagick will parse as PostScript.
+		if (
+			array() !== array_intersect( $imagick_formats, $ps_formats ) ||
+			in_array( $file_extension, $ps_extensions, true ) ||
+			str_starts_with( $file_data, '%!' ) ||
+			str_starts_with( $file_data, "\x04%!" ) ||
+			str_starts_with( $file_data, "\xC5\xD0\xD3\xC6" ) ||
+			str_starts_with( $file_data, "\xFFWPC" )
+		) {
+			return new WP_Error( 'invalid_image', __( 'File is not an image.' ), $this-&gt;file );
+		}
+
+		$compressed_extensions = array(
+			'gz',
+			'bz2',
+			'svgz',
+			'z',
+			'wmz',
+		);
+
+		/*
+		 * Reject compressed archives that Imagick will transparently decompress.
+		 * Unfortunately this rejects `.svgz` because there’s no intermediate step
+		 * in the loading process. `Imagick` would decompress the file, then look
+		 * to see what kind of content was decompressed instead of asserting SVG.
+		 */
+		if (
+			in_array( $file_extension, $compressed_extensions, true ) ||
+			str_starts_with( $file_data, "\x1F\x8B\x08" ) || // gzip
+			str_starts_with( $file_data, 'BZh' ) || // bzip2
+			str_starts_with( $file_data, "\x1F\x9D" ) // compress
+		) {
+			return new WP_Error( 'invalid_image', __( 'File is not an image.' ), $this-&gt;file );
+		}
+
+		try {
+			$this-&gt;image = new Imagick();
+
+			if ( $has_pdf_signature ) {
+				/*
+				 * Load these values for use in the helper method without forcing a change
+				 * of its expected arguments, but then free them after calling to prevent
+				 * keeping them around in memory and bloating the app.
+				 */
+				$this-&gt;stream_file_data = $is_stream ? $file_data : null;
+				$this-&gt;image_given_name = $given_filename;
+				$pdf_loaded             = $this-&gt;pdf_load_source();
+				$this-&gt;stream_file_data = null;
+				$this-&gt;image_given_name = null;
 
 				if ( is_wp_error( $pdf_loaded ) ) {
 					return $pdf_loaded;
 				}
 			} else {
-				if ( wp_is_stream( $this-&gt;file ) ) {
-					// Due to reports of issues with streams with `Imagick::readImageFile()`, uses `Imagick::readImageBlob()` instead.
-					$this-&gt;image-&gt;readImageBlob( file_get_contents( $this-&gt;file ), $this-&gt;file );
+				if ( $is_stream ) {
+					$this-&gt;image-&gt;readImageBlob( $file_data, $given_filename );
 				} else {
 					$this-&gt;image-&gt;readImage( $this-&gt;file );
 				}
@@ -256,7 +456,7 @@
 				$this-&gt;image-&gt;setIteratorIndex( 0 );
 			}
 
-			if ( 'pdf' === $file_extension ) {
+			if ( $has_pdf_signature ) {
 				$this-&gt;remove_pdf_alpha_channel();
 			}
 
@@ -335,12 +535,13 @@
 	 *
 	 * @since 3.5.0
 	 *
-	 * @param int $width
-	 * @param int $height
+	 * @param int|null $width  Image width.
+	 * @param int|null $height Image height.
 	 * @return true|WP_Error
 	 */
 	protected function update_size( $width = null, $height = null ) {
 		$size = null;
+
 		if ( ! $width || ! $height ) {
 			try {
 				$size = $this-&gt;image-&gt;getImageGeometry();
@@ -418,6 +619,8 @@
 
 			return $limit;
 		}
+
+		return null;
 	}
 
 	/**
@@ -760,17 +963,9 @@
 		$orig_size  = $this-&gt;size;
 		$orig_image = $this-&gt;image-&gt;getImage();
 
-		if ( ! isset( $size_data['width'] ) ) {
-			$size_data['width'] = null;
-		}
-
-		if ( ! isset( $size_data['height'] ) ) {
-			$size_data['height'] = null;
-		}
-
-		if ( ! isset( $size_data['crop'] ) ) {
-			$size_data['crop'] = false;
-		}
+		$size_data['width']  ??= null;
+		$size_data['height'] ??= null;
+		$size_data['crop']   ??= false;
 
 		if ( ( $this-&gt;size['width'] === $size_data['width'] ) &amp;&amp; ( $this-&gt;size['height'] === $size_data['height'] ) ) {
 			return new WP_Error( 'image_subsize_create_error', __( 'The image already has the requested size.' ) );
@@ -972,6 +1167,8 @@
 	 * Removes PDF alpha after it's been read.
 	 *
 	 * @since 6.4.0
+	 *
+	 * @return null|WP_Error Null on success, WP_Error object if the alpha channel could not be removed.
 	 */
 	protected function remove_pdf_alpha_channel() {
 		$version = Imagick::getVersion();
@@ -984,6 +1181,8 @@
 				return new WP_Error( 'pdf_alpha_process_failed', $e-&gt;getMessage() );
 			}
 		}
+
+		return null;
 	}
 
 	/**
@@ -1246,30 +1445,40 @@
 			return $filename;
 		}
 
-		try {
-			/*
-			 * When generating thumbnails from cropped PDF pages, Imagemagick uses the uncropped
-			 * area (resulting in unnecessary whitespace) unless the following option is set.
-			 */
-			$this-&gt;image-&gt;setOption( 'pdf:use-cropbox', true );
+		foreach ( array( 'true', 'false' ) as $use_cropbox ) {
+			try {
+				/**
+				 * When generating thumbnails from cropped PDF pages, Imagemagick uses the uncropped
+				 * area (resulting in unnecessary whitespace) unless the following option is set.
+				 *
+				 * However, it sometimes fails, so if that happens, run it without the option.
+				 *
+				 * @ticket 48853
+				 */
+				$this-&gt;image-&gt;setOption( 'pdf:use-cropbox', $use_cropbox );
 
-			/*
-			 * Reading image after Imagick instantiation because `setResolution`
-			 * only applies correctly before the image is read.
-			 */
-			$this-&gt;image-&gt;readImage( $filename );
-		} catch ( Exception $e ) {
-			// Attempt to run `gs` without the `use-cropbox` option. See #48853.
-			$this-&gt;image-&gt;setOption( 'pdf:use-cropbox', false );
+				/*
+				 * Reading image after Imagick instantiation because `setResolution`
+				 * only applies correctly before the image is read.
+				 */
+				if ( is_string( $this-&gt;stream_file_data ) ) {
+					$this-&gt;image-&gt;setFilename( 'PDF:unknown.pdf[0]' );
+					$this-&gt;image-&gt;readImageBlob( $this-&gt;stream_file_data, $this-&gt;image_given_name );
+				} else {
+					$this-&gt;image-&gt;readImage( $filename );
+				}
 
-			$this-&gt;image-&gt;readImage( $filename );
+				return true;
+			} catch ( Exception $e ) {
+				continue;
+			}
 		}
 
-		return true;
+		return new WP_Error( 'invalid_image', __( 'File is not an image.' ), $this-&gt;file );
 	}
 }
 </code></pre>
-<p class="wporg-dot-link-list"><a href="https://developer.wordpress.org/reference/files/wp-includes/class-wp-image-editor-imagick.php/">View all references</a> <a href="https://core.trac.wordpress.org/browser/tags/7.0/src/wp-includes/class-wp-image-editor-imagick.php#L16">View on Trac</a> <a href="https://github.com/WordPress/wordpress-develop/blob/7.0/src/wp-includes/class-wp-image-editor-imagick.php#L16-L1182">View on GitHub</a></p></section>  <section><h2 id="changelog">Changelog</h2> <section style="margin-top:var(--wp--preset--spacing--20)"><figure class="wp-block-table "><table>
+<p class="wporg-dot-link-list"><a href="https://developer.wordpress.org/reference/file/wp-includes/class-wp-image-editor-imagick.php/">View all references</a> <a href="https://core.trac.wordpress.org/browser/tags/7.2/src/wp-includes/class-wp-image-editor-imagick.php#L16">View on Trac</a> <a href="https://github.com/WordPress/wordpress-develop/blob/7.2/src/wp-includes/class-wp-image-editor-imagick.php#L16-L1391">View on GitHub</a></p></section>  <section><h2 id="changelog">Changelog</h2> <section style="margin-top:var(--wp--preset--spacing--20)"><figure class="wp-block-table "><table>
 <thead><tr>
 <th scope="col">Version</th>
 <th scope="col">Description</th>

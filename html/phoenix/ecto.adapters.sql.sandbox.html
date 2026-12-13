@@ -1,0 +1,229 @@
+<div id="top-content"> <div class="heading-with-actions top-heading"> <h1> <span translate="no">Ecto.Adapters.SQL.Sandbox</span>  </h1>  <a href="https://github.com/elixir-ecto/ecto_sql/blob/v3.15.0/lib/ecto/adapters/sql/sandbox.ex#L1" title="View Source" class="source" rel="help nofollow">Source</a> </div> <section id="moduledoc"> <p>A pool for concurrent transactional tests.</p>
+<p>The sandbox pool is implemented on top of an ownership mechanism. When started, the pool is in automatic mode, which means the repository will automatically check connections out as with any other pool.</p>
+<p>The <a href="#mode/2"><code class="inline">mode/2</code></a> function can be used to change the pool mode from automatic to either manual or shared. In the latter two modes, the connection must be explicitly checked out before use. When explicit checkouts are made, the sandbox will wrap the connection in a transaction by default and control who has access to it. This means developers have a safe mechanism for running concurrent tests against the database.</p>
+<h2 id="module-database-support" class="section-heading">
+<span class="text">Database support</span>
+</h2>
+<p>While both PostgreSQL and MySQL support SQL Sandbox, only PostgreSQL supports concurrent tests while running the SQL Sandbox. Therefore, do not run concurrent tests with MySQL as you may run into deadlocks due to its transaction implementation.</p>
+<h2 id="module-example" class="section-heading">
+<span class="text">Example</span>
+</h2>
+<p>The first step is to configure your database to use the <a href="ecto.adapters.sql.sandbox.html"><code class="inline">Ecto.Adapters.SQL.Sandbox</code></a> pool. You set those options in your <code class="inline">config/config.exs</code> (or preferably <code class="inline">config/test.exs</code>) if you haven't yet:</p>
+<pre data-language="elixir">config :my_app, Repo,
+  pool: Ecto.Adapters.SQL.Sandbox</pre>
+<p>Now with the test database properly configured, you can write transactional tests:</p>
+<pre data-language="elixir"># At the end of your test_helper.exs
+# Set the pool mode to manual for explicit checkouts
+Ecto.Adapters.SQL.Sandbox.mode(Repo, :manual)
+
+defmodule PostTest do
+  # Once the mode is manual, tests can also be async
+  use ExUnit.Case, async: true
+
+  setup do
+    # Explicitly get a connection before each test
+    pid = Ecto.Adapters.SQL.Sandbox.start_owner!(Repo)
+    on_exit(fn -&gt; Ecto.Adapters.SQL.Sandbox.stop_owner(pid) end)
+    :ok
+  end
+
+  test "create post" do
+    # Use the repository as usual
+    assert %Post{} = Repo.insert!(%Post{})
+  end
+end</pre>
+<h2 id="module-collaborating-processes" class="section-heading">
+<span class="text">Collaborating processes</span>
+</h2>
+<p>The example above is straight-forward because we have only a single process using the database connection. However, sometimes a test may need to interact with multiple processes, all using the same connection so they all belong to the same transaction.</p>
+<p>Before we discuss solutions, let's see what happens if we try to use a connection from a new process without explicitly checking it out first:</p>
+<pre data-language="elixir">setup do
+  # Explicitly get a connection before each test
+  :ok = Ecto.Adapters.SQL.Sandbox.checkout(Repo)
+end
+
+test "calls worker that runs a query" do
+  GenServer.call(MyApp.Worker, :run_query)
+end</pre>
+<p>The test above will fail with an error similar to:</p>
+<pre data-language="elixir">** (DBConnection.OwnershipError) cannot find ownership process for #PID&lt;0.35.0&gt;</pre>
+<p>That's because the <code class="inline">setup</code> block is checking out the connection only for the test process. Once the worker attempts to perform a query, there is no connection assigned to it and it will fail.</p>
+<p>The sandbox module provides two ways of doing so, via allowances or by running in shared mode.</p>
+<h3 id="module-allowances" class="section-heading">
+<span class="text">Allowances</span>
+</h3>
+<p>The idea behind allowances is that you can explicitly tell a process which checked out connection it should use, allowing multiple processes to collaborate over the same connection. Let's give it a try:</p>
+<pre data-language="elixir">test "calls worker that runs a query" do
+  allow = Process.whereis(MyApp.Worker)
+  Ecto.Adapters.SQL.Sandbox.allow(Repo, self(), allow)
+  GenServer.call(MyApp.Worker, :run_query)
+end</pre>
+<p>And that's it, by calling <a href="#allow/3"><code class="inline">allow/3</code></a>, we are explicitly assigning the parent's connection (i.e. the test process' connection) to the task.</p>
+<p>Besides calling <a href="#allow/3"><code class="inline">allow/3</code></a> allowance can also be provided to processes via <a href="https://elixir.hexdocs.pm/Task.html#module-ancestor-and-caller-tracking">Caller Tracking</a>.</p>
+<p>Because allowances use an explicit mechanism, their advantage is that you can still run your tests in async mode. The downside is that you need to explicitly control and allow every single process. This is not always possible. In such cases, you will want to use shared mode.</p>
+<h3 id="module-shared-mode" class="section-heading">
+<span class="text">Shared mode</span>
+</h3>
+<p>Shared mode allows a process to share its connection with any other process automatically, without relying on explicit allowances. Let's change the example above to use shared mode:</p>
+<pre data-language="elixir">setup do
+  # Explicitly get a connection before each test
+  :ok = Ecto.Adapters.SQL.Sandbox.checkout(Repo)
+  # Setting the shared mode must be done only after checkout
+  Ecto.Adapters.SQL.Sandbox.mode(Repo, {:shared, self()})
+end
+
+test "calls worker that runs a query" do
+  GenServer.call(MyApp.Worker, :run_query)
+end</pre>
+<p>By calling <code class="inline">mode({:shared, self()})</code>, any process that needs to talk to the database will now use the same connection as the one checked out by the test process during the <code class="inline">setup</code> block.</p>
+<p>Make sure to always check a connection out before setting the mode to <code class="inline">{:shared, self()}</code>.</p>
+<p>The advantage of shared mode is that by calling a single function, you will ensure all upcoming processes and operations will use that shared connection, without a need to explicitly allow them. The downside is that tests can no longer run concurrently in shared mode.</p>
+<p>Also, beware that if the test process terminates while the worker is using the connection, the connection will be taken away from the worker, which will error. Therefore it is important to guarantee the work is done before the test concludes. In the example above, we are using a <code class="inline">call</code>, which is synchronous, avoiding the problem, but you may need to explicitly flush the worker or terminate it under such scenarios in your tests.</p>
+<h3 id="module-summing-up" class="section-heading">
+<span class="text">Summing up</span>
+</h3>
+<p>There are two mechanisms for explicit ownerships:</p>
+<ul>
+<li><p>Using allowances - requires explicit allowances. Tests may run concurrently.</p></li>
+<li><p>Using shared mode - does not require explicit allowances. Tests cannot run concurrently.</p></li>
+</ul>
+<h2 id="module-faq" class="section-heading">
+<span class="text">FAQ</span>
+</h2>
+<p>When running the sandbox mode concurrently, developers may run into issues we explore in the upcoming sections.</p>
+<h3 id="module-owner-exited" class="section-heading">
+<span class="text">"owner exited"</span>
+</h3>
+<p>In some situations, you may see error reports similar to the one below:</p>
+<pre data-language="elixir">23:59:59.999 [error] Postgrex.Protocol (#PID&lt;&gt;) disconnected:
+    ** (DBConnection.Error) owner #PID&lt;&gt; exited
+Client #PID&lt;&gt; is still using a connection from owner</pre>
+<p>Such errors are usually followed by another error report from another process that failed while executing a database query.</p>
+<p>To understand the failure, we need to answer the question: who are the owner and client processes? The owner process is the one that checks out the connection, which, in the majority of cases, is the test process, the one running your tests. In other words, the error happens because the test process has finished, either because the test succeeded or because it failed, while the client process was trying to get information from the database. Since the owner process, the one that owns the connection, no longer exists, Ecto will check the connection back in and notify the client process using the connection that the connection owner is no longer available.</p>
+<p>This can happen in different situations. For example, imagine you query a GenServer in your test that is using a database connection:</p>
+<pre data-language="elixir">test "gets results from GenServer" do
+  {:ok, pid} = MyAppServer.start_link()
+  Ecto.Adapters.SQL.Sandbox.allow(Repo, self(), pid)
+  assert MyAppServer.get_my_data_fast(timeout: 1000) == [...]
+end</pre>
+<p>In the test above, we spawn the server and allow it to perform database queries using the connection owned by the test process. Since we gave a timeout of 1 second, in case the database takes longer than one second to reply, the test process will fail, due to the timeout, making the "owner down" message to be printed because the server process is still waiting on a connection reply.</p>
+<p>In some situations, such failures may be intermittent. Imagine that you allow a process that queries the database every half second:</p>
+<pre data-language="elixir">test "queries periodically" do
+  {:ok, pid} = PeriodicServer.start_link()
+  Ecto.Adapters.SQL.Sandbox.allow(Repo, self(), pid)
+  # assertions
+end</pre>
+<p>Because the server is querying the database from time to time, there is a chance that, when the test exits, the periodic process may be querying the database, regardless of test success or failure.</p>
+<p>To address this, you can tell ExUnit to manage your processes:</p>
+<pre data-language="elixir">test "queries periodically" do
+  pid = start_supervised!(PeriodicServer)
+  Ecto.Adapters.SQL.Sandbox.allow(Repo, self(), pid)
+  # assertions
+end</pre>
+<p>By using <code class="inline">start_supervised!/1</code>, ExUnit guarantees the process finishes before your test (the connection owner).</p>
+<p>In some situations, however, the dynamic processes are directly started inside a <a href="https://elixir.hexdocs.pm/DynamicSupervisor.html"><code class="inline">DynamicSupervisor</code></a> or a <a href="https://elixir.hexdocs.pm/Task.Supervisor.html"><code class="inline">Task.Supervisor</code></a>. You can guarantee proper termination in such scenarios by adding an <code class="inline">on_exit</code> callback that waits until all supervised children terminate:</p>
+<pre data-language="elixir">on_exit(fn -&gt;
+  for {_, pid, _, _} &lt;- DynamicSupervisor.which_children(MyApp.DynamicSupervisor) do
+    ref = Process.monitor(pid)
+    assert_receive {:DOWN, ^ref, _, _, _}, :infinity
+  end
+end)</pre>
+<h3 id="module-owner-timed-out-because-it-owned-the-connection-for-longer-than-nms" class="section-heading">
+<span class="text">"owner timed out because it owned the connection for longer than Nms"</span>
+</h3>
+<p>In some situations, you may see error reports similar to the one below:</p>
+<pre data-language="elixir">09:56:43.081 [error] Postgrex.Protocol (#PID&lt;&gt;) disconnected:
+    ** (DBConnection.ConnectionError) owner #PID&lt;&gt; timed out
+    because it owned the connection for longer than 120000ms</pre>
+<p>If you have a long running test (or you're debugging with IEx.pry), the timeout for the connection ownership may be too short. You can increase the timeout by setting the <code class="inline">:ownership_timeout</code> options for your repo config in <code class="inline">config/config.exs</code> (or preferably in <code class="inline">config/test.exs</code>):</p>
+<pre data-language="elixir">config :my_app, MyApp.Repo,
+  ownership_timeout: NEW_TIMEOUT_IN_MILLISECONDS</pre>
+<p>The <code class="inline">:ownership_timeout</code> option is part of <a href="https://hexdocs.pm/db_connection/2.10.1/DBConnection.Ownership.html"><code class="inline">DBConnection.Ownership</code></a> and defaults to 120000ms. Timeouts are given as integers in milliseconds.</p>
+<p>Alternately, if this is an issue for only a handful of long-running tests, you can pass an <code class="inline">:ownership_timeout</code> option when calling <a href="#checkout/2"><code class="inline">Ecto.Adapters.SQL.Sandbox.checkout/2</code></a> instead of setting a longer timeout globally in your config.</p>
+<h3 id="module-deferred-constraints" class="section-heading">
+<span class="text">Deferred constraints</span>
+</h3>
+<p>Some databases allow to defer constraint validation to the transaction commit time, instead of the particular statement execution time. This feature, for instance, allows for a cyclic foreign key referencing. Since the SQL Sandbox mode rolls back transactions, tests might report false positives because deferred constraints are never checked by the database. To manually force deferred constraints validation when using PostgreSQL use the following line right at the end of your test case:</p>
+<pre data-language="elixir">Repo.query!("SET CONSTRAINTS ALL IMMEDIATE")</pre>
+<h3 id="module-database-locks-and-deadlocks" class="section-heading">
+<span class="text">Database locks and deadlocks</span>
+</h3>
+<p>Since the sandbox relies on concurrent transactional tests, there is a chance your tests may trigger deadlocks in your database. This is specially true with MySQL, where the solutions presented here are not enough to avoid deadlocks and therefore making the use of concurrent tests with MySQL prohibited.</p>
+<p>However, even on databases like PostgreSQL, performance degradations or deadlocks may still occur. For example, imagine a "users" table with a unique index on the "email" column. Now consider multiple tests are trying to insert the same user email to the database. They will attempt to retrieve the same database lock, causing only one test to succeed and run while all other tests wait for the lock.</p>
+<p>In other situations, two different tests may proceed in a way that each test retrieves locks desired by the other, leading to a situation that cannot be resolved, a deadlock. For instance:</p>
+<pre data-language="elixir">Transaction 1:                Transaction 2:
+begin
+                              begin
+update posts where id = 1
+                              update posts where id = 2
+                              update posts where id = 1
+update posts where id = 2
+                      **deadlock**</pre>
+<p>There are different ways to avoid such problems. One of them is to make sure your tests work on distinct data. Regardless of your choice between using fixtures or factories for test data, make sure you get a new set of data per test. This is specially important for data that is meant to be unique like user emails.</p>
+<p>For example, instead of:</p>
+<pre data-language="elixir">def insert_user do
+  Repo.insert!(%User{email: "sample@example.com"})
+end</pre>
+<p>prefer:</p>
+<pre data-language="elixir">def insert_user do
+  Repo.insert!(%User{email: "sample-#{counter()}@example.com"})
+end
+
+defp counter do
+  System.unique_integer([:positive])
+end</pre>
+<p>In fact, avoiding unique emails like above can also have a positive impact on the test suite performance, as it reduces contention and wait between concurrent tests. We have heard reports where using dynamic values for uniquely indexed columns, as we did for email above, made a test suite run between 2x to 3x faster.</p>
+<p>Deadlocks may happen in other circumstances. If you believe you are hitting a scenario that has not been described here, please report an issue so we can improve our examples. As a last resort, you can always disable the test triggering the deadlock from running asynchronously by setting "async: false".</p> </section> </div> <section id="summary" class="details-list"> <h2 class="section-heading">  <span class="text">Summary</span> </h2> <dl class="summary-functions summary"> <h3> <a href="#functions">Functions</a> </h3> <div class="summary-row"> <dt class="summary-signature"> <a href="#allow/4" data-no-tooltip="" translate="no">allow(repo, parent, allow, opts \\ [])</a> </dt> <dd class="summary-synopsis"><p>Allows the <code class="inline">allow</code> process to use the same connection as <code class="inline">parent</code>.</p></dd> </div> <div class="summary-row"> <dt class="summary-signature"> <a href="#checkin/2" data-no-tooltip="" translate="no">checkin(repo, opts \\ [])</a> </dt> <dd class="summary-synopsis"><p>Checks in the connection back into the sandbox pool.</p></dd> </div> <div class="summary-row"> <dt class="summary-signature"> <a href="#checkout/2" data-no-tooltip="" translate="no">checkout(repo, opts \\ [])</a> </dt> <dd class="summary-synopsis"><p>Checks a connection out for the given <code class="inline">repo</code>.</p></dd> </div> <div class="summary-row"> <dt class="summary-signature"> <a href="#mode/2" data-no-tooltip="" translate="no">mode(repo, mode)</a> </dt> <dd class="summary-synopsis"><p>Sets the mode for the <code class="inline">repo</code> pool.</p></dd> </div> <div class="summary-row"> <dt class="summary-signature"> <a href="#start_owner!/2" data-no-tooltip="" translate="no">start_owner!(repo, opts \\ [])</a> </dt> <dd class="summary-synopsis"><p>Starts a process that will check out and own a connection, then returns that process's pid.</p></dd> </div> <div class="summary-row"> <dt class="summary-signature"> <a href="#stop_owner/1" data-no-tooltip="" translate="no">stop_owner(pid)</a> </dt> <dd class="summary-synopsis"><p>Stops an owner process started by <a href="#start_owner!/2"><code class="inline">start_owner!/2</code></a>.</p></dd> </div> <div class="summary-row"> <dt class="summary-signature"> <a href="#unboxed_run/2" data-no-tooltip="" translate="no">unboxed_run(repo, fun)</a> </dt> <dd class="summary-synopsis"><p>Runs a function outside of the sandbox.</p></dd> </div> </dl> </section> <section id="functions" class="details-list"> <h2 class="section-heading">  <span class="text">Functions</span> </h2> <div class="functions-list"> <section class="detail">  <h3 class="detail-header" id="allow/4">allow(repo, parent, allow, opts \\ [])<a href="https://github.com/elixir-ecto/ecto_sql/blob/v3.15.0/lib/ecto/adapters/sql/sandbox.ex#L604" class="source">Source</a>
+</h3> <section class="docstring"> <p>Allows the <code class="inline">allow</code> process to use the same connection as <code class="inline">parent</code>.</p>
+<p><code class="inline">allow</code> may be a PID or a locally registered name.</p>
+<p>If the allowance is successful, this function returns <code class="inline">:ok</code>. If <code class="inline">allow</code> is already an owner or already allowed, it returns <code class="inline">{:already, :owner | :allowed}</code>. If <code class="inline">parent</code> has not checked out a connection from the repo, it returns <code class="inline">:not_found</code>.</p> </section> </section> <section class="detail">  <h3 class="detail-header" id="checkin/2">checkin(repo, opts \\ [])<a href="https://github.com/elixir-ecto/ecto_sql/blob/v3.15.0/lib/ecto/adapters/sql/sandbox.ex#L588" class="source">Source</a>
+</h3> <section class="docstring"> <p>Checks in the connection back into the sandbox pool.</p> </section> </section> <section class="detail">  <h3 class="detail-header" id="checkout/2">checkout(repo, opts \\ [])<a href="https://github.com/elixir-ecto/ecto_sql/blob/v3.15.0/lib/ecto/adapters/sql/sandbox.ex#L542" class="source">Source</a>
+</h3> <section class="docstring"> <div class="specs"> <pre translate="no" data-language="elixir">@spec checkout(Ecto.Repo.t() | pid(), keyword()) ::
+  :ok | {:already, :owner | :allowed}</pre> </div> <p>Checks a connection out for the given <code class="inline">repo</code>.</p>
+<p>The process calling <a href="#checkout/2"><code class="inline">checkout/2</code></a> will own the connection until it calls <a href="#checkin/2"><code class="inline">checkin/2</code></a> or until it crashes in which case the connection will be automatically reclaimed by the pool.</p>
+<p>If successful, returns <code class="inline">:ok</code>. If the caller already has a connection, it returns <code class="inline">{:already, :owner | :allowed}</code>.</p>
+<h4 id="checkout/2-options" class="section-heading">
+<span class="text">Options</span>
+</h4>
+<ul>
+<li><p><code class="inline">:sandbox</code> - when true the connection is wrapped in a transaction. Defaults to true.</p></li>
+<li><p><code class="inline">:isolation</code> - set the query to the given isolation level.</p></li>
+<li><p><code class="inline">:ownership_timeout</code> - limits how long the connection can be owned. Defaults to the value in your repo config in <code class="inline">config/config.exs</code> (or preferably in <code class="inline">config/test.exs</code>), or 120000 ms if not set. The timeout exists for sanity checking purposes, to ensure there is no connection leakage, and can be bumped whenever necessary.</p></li>
+</ul> </section> </section> <section class="detail"> <h3 class="detail-header" id="mode/2">mode(repo, mode)<a href="https://github.com/elixir-ecto/ecto_sql/blob/v3.15.0/lib/ecto/adapters/sql/sandbox.ex#L509" class="source">Source</a>
+</h3> <section class="docstring"> <div class="specs"> <pre translate="no" data-language="elixir">@spec mode(Ecto.Repo.t() | pid(), :auto | :manual | {:shared, pid()}) ::
+  :ok | :already_shared | :not_owner | :not_found</pre> </div> <p>Sets the mode for the <code class="inline">repo</code> pool.</p>
+<p>The modes can be:</p>
+<ul>
+<li><p><code class="inline">:auto</code> - this is the default mode. When trying to use the repository, processes can automatically checkout a connection without calling <a href="#checkout/2"><code class="inline">checkout/2</code></a> or <code class="inline">start_owner/2</code> before. This is the mode you will run on before your test suite starts</p></li>
+<li><p><code class="inline">:manual</code> - in this mode, the connection always has to be explicitly checked before used. Other processes are allowed to use the same connection if they are explicitly allowed via <a href="#allow/4"><code class="inline">allow/4</code></a>. You usually set the mode to manual at the end of your <code class="inline">test/test_helper.exs</code> file. This is also the mode you will run your async tests in</p></li>
+<li><p><code class="inline">{:shared, pid}</code> - after checking out a connection in manual mode, you can change the mode to <code class="inline">{:shared, pid}</code>, where pid is the process that owns the connection, most often <code class="inline">{:shared, self()}</code>. This makes it so all processes can use the same connection as the one owned by the current process. This is the mode you will run your sync tests in</p></li>
+</ul>
+<p>Whenever you change the mode to <code class="inline">:manual</code> or <code class="inline">:auto</code>, all existing connections are checked in. Therefore, it is recommend to set those modes before your test suite starts, as otherwise you will check in connections being used in any other test running concurrently.</p>
+<p>If successful, returns <code class="inline">:ok</code> (this is always successful for <code class="inline">:auto</code> and <code class="inline">:manual</code> modes). It may return <code class="inline">:not_owner</code> or <code class="inline">:not_found</code> when setting <code class="inline">{:shared, pid}</code> and the given <code class="inline">pid</code> does not own any connection for the repo. May return <code class="inline">:already_shared</code> if another process set the ownership mode to <code class="inline">{:shared, _}</code> and is still alive.</p> </section> </section> <section class="detail">  <h3 class="detail-header" id="start_owner!/2">start_owner!(repo, opts \\ [])<a href="https://github.com/elixir-ecto/ecto_sql/blob/v3.15.0/lib/ecto/adapters/sql/sandbox.ex#L446" class="source">Source</a>
+</h3> <section class="docstring"> <div class="specs"> <pre translate="no" data-language="elixir">@spec start_owner!(Ecto.Repo.t() | pid(), keyword()) :: pid()</pre> </div> <p>Starts a process that will check out and own a connection, then returns that process's pid.</p>
+<p>The process is not linked to the caller, so it is your responsibility to ensure that it will be stopped with <a href="#stop_owner/1"><code class="inline">stop_owner/1</code></a>. In tests, this is done in an <a href="https://ex-unit.hexdocs.pm/ExUnit.Callbacks.html#on_exit/2"><code class="inline">ExUnit.Callbacks.on_exit/2</code></a> callback:</p>
+<pre data-language="elixir">setup tags do
+  pid = Ecto.Adapters.SQL.Sandbox.start_owner!(MyApp.Repo, shared: not tags[:async])
+  on_exit(fn -&gt; Ecto.Adapters.SQL.Sandbox.stop_owner(pid) end)
+  :ok
+end</pre>
+<h4 id="start_owner!/2-start_owner-2-vs-checkout-2" class="section-heading">
+<span class="text"><a href="#start_owner!/2"><code class="inline">start_owner!/2</code></a> vs <a href="#checkout/2"><code class="inline">checkout/2</code></a></span>
+</h4>
+<p><a href="#start_owner!/2"><code class="inline">start_owner!/2</code></a> should be used in place of <a href="#checkout/2"><code class="inline">checkout/2</code></a>.</p>
+<p><a href="#start_owner!/2"><code class="inline">start_owner!/2</code></a> solves the problem of unlinked processes started in a test outliving the test process and causing ownership errors. For example, <code class="inline">LiveView</code>'s <code class="inline">live(...)</code> test helper starts a process linked to the LiveView supervisor, not the test process. These errors can be eliminated by having the owner of the connection be a separate process from the test process.</p>
+<p>Outside of that scenario, <a href="#checkout/2"><code class="inline">checkout/2</code></a> involves less overhead than this function and so can be preferable.</p>
+<h4 id="start_owner!/2-options" class="section-heading">
+<span class="text">Options</span>
+</h4>
+<ul><li>
+<code class="inline">:shared</code> - if <code class="inline">true</code>, the pool runs in the shared mode. Defaults to <code class="inline">false</code>
+</li></ul>
+<p>The remaining options are passed to <a href="#checkout/2"><code class="inline">checkout/2</code></a>.</p> </section> </section> <section class="detail"> <h3 class="detail-header" id="stop_owner/1">stop_owner(pid)<a href="https://github.com/elixir-ecto/ecto_sql/blob/v3.15.0/lib/ecto/adapters/sql/sandbox.ex#L470" class="source">Source</a>
+</h3> <section class="docstring"> <div class="specs"> <pre translate="no" data-language="elixir">@spec stop_owner(pid()) :: :ok</pre> </div> <p>Stops an owner process started by <a href="#start_owner!/2"><code class="inline">start_owner!/2</code></a>.</p> </section> </section> <section class="detail"> <h3 class="detail-header" id="unboxed_run/2">unboxed_run(repo, fun)<a href="https://github.com/elixir-ecto/ecto_sql/blob/v3.15.0/lib/ecto/adapters/sql/sandbox.ex#L623" class="source">Source</a>
+</h3> <section class="docstring"> <div class="specs"> <pre translate="no" data-language="elixir">@spec unboxed_run(Ecto.Repo.t() | pid(), (-&gt; result)) :: result when result: var</pre> </div> <p>Runs a function outside of the sandbox.</p> </section> </section> </div> </section> <footer class="footer"> <p> <span class="line"> <a href="https://hex.pm/packages/ecto_sql/3.15.0">Hex Package</a> <a href="https://preview.hex.pm/preview/ecto_sql/3.15.0">Hex Preview</a> </span> <span class="line"> <button class="a-main footer-button display-quick-switch" title="Go to package docs"> Go to package docs </button> <a href="llms.txt.html" target="_blank"> View llms.txt </a> <a href="ecto%20sql.epub.html"> Download ePub version </a> </span> </p> <p class="built-using"> Built using <a href="https://github.com/elixir-lang/ex_doc" title="ExDoc" target="_blank" rel="help noopener nofollow" translate="no">ExDoc</a> (v0.40.5) for the <a href="https://elixir-lang.org" title="Elixir" target="_blank" translate="no">Elixir programming language</a> </p> </footer><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; 2012 Plataformatec<br>&copy; 2020 Dashbit<br>Licensed under the Apache License, Version 2.0.<br>
+    <a href="https://ecto-sql.hexdocs.pm/Ecto.Adapters.SQL.Sandbox.html" class="_attribution-link">https://ecto-sql.hexdocs.pm/Ecto.Adapters.SQL.Sandbox.html</a>
+  </p>
+</div>

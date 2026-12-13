@@ -1,6 +1,6 @@
 <h1 class="wp-block-wporg-code-reference-title">WP_REST_Attachments_Controller::register_routes()</h1> <section><p>Registers the routes for attachments.</p> </section> <section><h2 id="description">Description</h2> <h3 id="see-also">See also</h3>
 <ul>
-<li><a href="../../functions/register_rest_route.html">register_rest_route()</a></li> </ul></section> <section><h2 id="source">Source</h2> <pre class="wp-block-code" data-start="34" aria-label="Function source code" data-language="php"><code id="wporg-source-code" lang="php" class="language-php line-numbers">public function register_routes() {
+<li><a href="../../functions/register_rest_route.html">register_rest_route()</a></li> </ul></section> <section><h2 id="source">Source</h2> <pre class="wp-block-code" data-start="82" aria-label="Function source code" data-language="php"><code id="wporg-source-code" lang="php" class="language-php line-numbers">public function register_routes() {
 	parent::register_routes();
 	register_rest_route(
 		$this-&gt;namespace,
@@ -32,9 +32,173 @@
 			'args'                =&gt; $this-&gt;get_edit_media_item_args(),
 		)
 	);
+
+	if ( wp_is_client_side_media_processing_enabled() ) {
+		register_rest_route(
+			$this-&gt;namespace,
+			'/' . $this-&gt;rest_base . '/(?P&lt;id&gt;[\d]+)/sideload',
+			array(
+				array(
+					'methods'             =&gt; WP_REST_Server::CREATABLE,
+					'callback'            =&gt; array( $this, 'sideload_item' ),
+					'permission_callback' =&gt; array( $this, 'sideload_item_permissions_check' ),
+					'args'                =&gt; array(
+						'id'             =&gt; array(
+							'description' =&gt; __( 'Unique identifier for the attachment.' ),
+							'type'        =&gt; 'integer',
+						),
+						'image_size'     =&gt; array(
+							'description'       =&gt; __( 'Image size. Can be a single size name or an array of size names to register the same file under multiple sizes.' ),
+							'type'              =&gt; array( 'string', 'array' ),
+							'items'             =&gt; array(
+								'type'      =&gt; 'string',
+								'minLength' =&gt; 1,
+							),
+							'minItems'          =&gt; 1,
+							'minLength'         =&gt; 1,
+							'required'          =&gt; true,
+							/*
+							 * A custom callback is used instead of the default enum validation
+							 * because rest_is_array() treats scalar strings as single-element
+							 * lists (via wp_parse_list()), so a [ 'string', 'array' ] type alone
+							 * cannot enforce the enum. The callback validates each item against
+							 * the current list of registered sizes, which reflects sizes added
+							 * after route registration (e.g. via add_image_size()).
+							 */
+							'validate_callback' =&gt; static function ( $value, WP_REST_Request $request, string $param ) {
+								/*
+								 * Providing a custom callback replaces the default schema
+								 * validation, so apply the declared schema (type, minLength,
+								 * minItems) before the enum check below.
+								 */
+								$schema_validity = rest_validate_request_arg( $value, $request, $param );
+								if ( is_wp_error( $schema_validity ) ) {
+									return $schema_validity;
+								}
+
+								return self::validate_image_size_names( $value, $param );
+							},
+						),
+						'convert_format' =&gt; array(
+							'type'        =&gt; 'boolean',
+							'default'     =&gt; true,
+							'description' =&gt; __( 'Whether to convert image formats.' ),
+						),
+					),
+				),
+				'allow_batch' =&gt; $this-&gt;allow_batch,
+				'schema'      =&gt; array( $this, 'get_public_item_schema' ),
+			)
+		);
+
+		register_rest_route(
+			$this-&gt;namespace,
+			'/' . $this-&gt;rest_base . '/(?P&lt;id&gt;[\d]+)/finalize',
+			array(
+				array(
+					'methods'             =&gt; WP_REST_Server::CREATABLE,
+					'callback'            =&gt; array( $this, 'finalize_item' ),
+					'permission_callback' =&gt; array( $this, 'edit_media_item_permissions_check' ),
+					'args'                =&gt; array(
+						'id'        =&gt; array(
+							'description' =&gt; __( 'Unique identifier for the attachment.' ),
+							'type'        =&gt; 'integer',
+						),
+						'sub_sizes' =&gt; array(
+							'description'       =&gt; __( 'Array of sub-size metadata collected from sideload responses.' ),
+							'type'              =&gt; 'array',
+							'default'           =&gt; array(),
+							/*
+							 * A finalize request sends one entry per sideloaded sub-size, so
+							 * the ceiling only needs to clear the number of sizes a site can
+							 * register. Bounding it keeps a request from repeating a name
+							 * across an arbitrary number of entries.
+							 */
+							'maxItems'          =&gt; 100,
+							/*
+							 * As on the sideload endpoint, the size names are checked in a
+							 * callback rather than an enum, so the set reflects the sizes
+							 * registered when the request runs. The callback sits on
+							 * sub_sizes because a nested property cannot carry one.
+							 */
+							'validate_callback' =&gt; static function ( $value, WP_REST_Request $request, string $param ) {
+								/*
+								 * Providing a custom callback replaces the default schema
+								 * validation, so apply the declared schema first. That is what
+								 * guarantees each entry is an object carrying an image_size of
+								 * the declared type.
+								 */
+								$schema_validity = rest_validate_request_arg( $value, $request, $param );
+								if ( is_wp_error( $schema_validity ) ) {
+									return $schema_validity;
+								}
+
+								foreach ( (array) $value as $index =&gt; $sub_size ) {
+									$sub_size = (array) $sub_size;
+
+									$validity = self::validate_image_size_names(
+										$sub_size['image_size'] ?? null,
+										sprintf( '%s[%s][image_size]', $param, $index )
+									);
+
+									if ( is_wp_error( $validity ) ) {
+										return $validity;
+									}
+								}
+
+								return true;
+							},
+							'items'             =&gt; array(
+								'type'       =&gt; 'object',
+								'properties' =&gt; array(
+									'image_size'     =&gt; array(
+										'description' =&gt; __( 'Size name, or an array of size names when a single file is registered under multiple sizes with matching dimensions.' ),
+										'type'        =&gt; array( 'string', 'array' ),
+										'items'       =&gt; array(
+											'type' =&gt; 'string',
+											'minLength' =&gt; 1,
+										),
+										'minItems'    =&gt; 1,
+										'minLength'   =&gt; 1,
+										'required'    =&gt; true,
+									),
+									'width'          =&gt; array(
+										'type'    =&gt; 'integer',
+										'minimum' =&gt; 1,
+									),
+									'height'         =&gt; array(
+										'type'    =&gt; 'integer',
+										'minimum' =&gt; 1,
+									),
+									'file'           =&gt; array(
+										'type'      =&gt; 'string',
+										'minLength' =&gt; 1,
+									),
+									'mime_type'      =&gt; array(
+										'type'    =&gt; 'string',
+										'pattern' =&gt; '^image/.*',
+									),
+									'filesize'       =&gt; array(
+										'type'    =&gt; 'integer',
+										'minimum' =&gt; 1,
+									),
+									'original_image' =&gt; array(
+										'type'      =&gt; 'string',
+										'minLength' =&gt; 1,
+									),
+								),
+							),
+						),
+					),
+				),
+				'allow_batch' =&gt; $this-&gt;allow_batch,
+				'schema'      =&gt; array( $this, 'get_public_item_schema' ),
+			)
+		);
+	}
 }
 </code></pre>
-<p class="wporg-dot-link-list"><a href="https://developer.wordpress.org/reference/files/wp-includes/rest-api/endpoints/class-wp-rest-attachments-controller.php/">View all references</a> <a href="https://core.trac.wordpress.org/browser/tags/7.0/src/wp-includes/rest-api/endpoints/class-wp-rest-attachments-controller.php#L34">View on Trac</a> <a href="https://github.com/WordPress/wordpress-develop/blob/7.0/src/wp-includes/rest-api/endpoints/class-wp-rest-attachments-controller.php#L34-L66">View on GitHub</a></p></section>  <section><h2 id="changelog">Changelog</h2> <section style="margin-top:var(--wp--preset--spacing--20)"><figure class="wp-block-table "><table>
+<p class="wporg-dot-link-list"><a href="https://developer.wordpress.org/reference/file/wp-includes/rest-api/endpoints/class-wp-rest-attachments-controller.php/">View all references</a> <a href="https://core.trac.wordpress.org/browser/tags/7.2/src/wp-includes/rest-api/endpoints/class-wp-rest-attachments-controller.php#L82">View on Trac</a> <a href="https://github.com/WordPress/wordpress-develop/blob/7.2/src/wp-includes/rest-api/endpoints/class-wp-rest-attachments-controller.php#L82-L278">View on GitHub</a></p></section>  <section><h2 id="changelog">Changelog</h2> <section style="margin-top:var(--wp--preset--spacing--20)"><figure class="wp-block-table "><table>
 <thead><tr>
 <th scope="col">Version</th>
 <th scope="col">Description</th>

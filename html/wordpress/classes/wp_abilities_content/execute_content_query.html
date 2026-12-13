@@ -1,0 +1,323 @@
+<h1 class="wp-block-wporg-code-reference-title">WP_Abilities_Content::execute_content_query( <span class="arg-type">mixed</span> <span class="arg-name">$input</span> = <code class="arg-default">array()</code> ): <span class="return-type">array&lt;string,</span>
+</h1> <section><p>Executes the <code>core/content-query</code> ability.</p> </section> <section><h2 id="description">Description</h2> <p><a href="../wp_ability/execute.html">WP_Ability::execute()</a> always runs <a href="check_permission.html">WP_Abilities_Content::check_permission()</a> first, which gates the request as a whole. The query still filters every row by read permission, because the gate cannot know the rows before the query runs.</p></section> <section><h2 id="parameters">Parameters</h2> <dl>
+<dt>
+<code>$input</code><span class="type">mixed</span><span class="required">optional</span>
+</dt>
+<dd>
+<div class="desc"><span class="description">The ability input. </span></div>
+<p class="default">Default:<code>array()</code></p>
+</dd>
+</dl></section> <section><h2 id="return">Return</h2> <span class="return-type">array&lt;string,</span> mixed&gt;|<a href="../wp_error.html" rel="class">WP_Error</a> A page of posts, or a <a href="../wp_error.html" rel="class">WP_Error</a> on failure.</section> <section><h2 id="source">Source</h2> <pre class="wp-block-code" data-start="401" aria-label="Function source code" data-language="php"><code id="wporg-source-code" lang="php" class="language-php line-numbers">private function execute_content_query( $input = array() ) {
+	$input  = rest_sanitize_object( $input );
+	$fields = $this-&gt;normalize_fields( $input );
+
+	// The author visibility memo is per query; see get_visible_author().
+	$this-&gt;visible_authors = array();
+
+	/*
+	 * A `where` that is not an object cannot be honored. Reject it rather than reading it
+	 * as no filter at all.
+	 */
+	$where = $this-&gt;get_input_object( $input, 'where' );
+	if ( null === $where ) {
+		return $this-&gt;invalid_filter_error( 'where', __( 'The where filter must be an object.' ) );
+	}
+
+	// Pagination that is not an object falls back to the defaults, like page values that cannot be parsed.
+	$pagination = $this-&gt;get_input_object( $input, 'pagination' ) ?? array();
+	$page       = $this-&gt;parse_filter_int( $pagination['page'] ?? 1, 1 ) ?? 1;
+
+	/*
+	 * Unreachable through gated transports, which run check_permission() first and deny a
+	 * request without a post type exposed to abilities. A direct call to the execute
+	 * callback still fails closed here, but it bypasses the checks of the request as a
+	 * whole that the permission callback performed, such as the status capabilities, so
+	 * only invoke the callback through WP_Ability::execute().
+	 */
+	$post_type_object = $this-&gt;get_exposed_post_type( $where['type'] ?? null );
+	if ( ! $post_type_object ) {
+		return new WP_Error(
+			'content_not_found',
+			__( 'The requested content was not found.' ),
+			array( 'status' =&gt; 404 )
+		);
+	}
+
+	$post_type = $post_type_object-&gt;name;
+
+	/*
+	 * REST only registers the equivalent collection filters for post types that
+	 * support them; a shared input schema cannot express that per post type. On
+	 * transports that skip schema validation a malformed value would otherwise
+	 * coerce to a benign default and silently *widen* the query (`author =&gt; 0`
+	 * drops the author filter, an empty `post__in` or `post_name__in` is ignored,
+	 * `post_parent =&gt; 0` becomes a top-level query). Reject unsupported filters and
+	 * invalid filter values loudly so a filter that cannot be honored fails closed
+	 * instead.
+	 */
+	$parent = null;
+	if ( isset( $where['parent'] ) ) {
+		if ( ! is_post_type_hierarchical( $post_type ) ) {
+			return $this-&gt;invalid_filter_error( 'where[parent]', __( 'The parent filter is only supported for hierarchical post types.' ) );
+		}
+
+		$parent = $this-&gt;parse_filter_int( $where['parent'], 0 );
+		if ( null === $parent ) {
+			return $this-&gt;invalid_filter_error( 'where[parent]', __( 'The parent filter must be a non-negative integer.' ) );
+		}
+	}
+
+	/*
+	 * The author filter is an object with an `id` or a `slug`, the keys the `author`
+	 * field returns. Null, int, or false: no filter, the user ID to query, or a filter
+	 * that names no user, which matches no post (see below).
+	 */
+	$author_id = null;
+	if ( array_key_exists( 'author', $where ) ) {
+		if ( ! post_type_supports( $post_type, 'author' ) ) {
+			return $this-&gt;invalid_filter_error(
+				'where[author]',
+				/* translators: %s: Parameter. */
+				sprintf( __( 'The %s filter is only supported for post types that support authors.' ), 'author' )
+			);
+		}
+
+		/*
+		 * An object without `id` or `slug`, such as `{}` or an empty string, and one with
+		 * an unknown key, such as a list or a misspelled property, name no user and must not
+		 * fall through to an unrestricted query, like an empty `ids` filter.
+		 */
+		$author_filter = $this-&gt;get_input_object( $where, 'author' );
+		if ( empty( $author_filter ) || ! empty( array_diff_key( $author_filter, array_flip( array( 'id', 'slug' ) ) ) ) ) {
+			return $this-&gt;invalid_filter_error(
+				'where[author]',
+				/* translators: %s: Parameter. */
+				sprintf( __( 'The %s filter must be an object with an id or a slug.' ), 'author' )
+			);
+		}
+
+		/*
+		 * An `id` of 0 must not reach the query: WP_Query reads `author =&gt; 0` as no author
+		 * filter, which would return every post of the type.
+		 */
+		if ( array_key_exists( 'id', $author_filter ) ) {
+			$author_id = $this-&gt;parse_filter_int( $author_filter['id'], 1 );
+			if ( null === $author_id ) {
+				return $this-&gt;invalid_filter_error(
+					'where[author][id]',
+					/* translators: %s: Parameter. */
+					sprintf( __( 'The %s ID must be a positive integer.' ), 'author' )
+				);
+			}
+		}
+
+		if ( array_key_exists( 'slug', $author_filter ) ) {
+			if ( ! is_string( $author_filter['slug'] ) || '' === $author_filter['slug'] ) {
+				return $this-&gt;invalid_filter_error(
+					'where[author][slug]',
+					/* translators: %s: Parameter. */
+					sprintf( __( 'The %s slug must be a non-empty string.' ), 'author' )
+				);
+			}
+
+			/*
+			 * The slug is looked up as given, like the `slug` of the users endpoint: the
+			 * collation of the users table decides whether the case matters. A slug that
+			 * names no user, or a user the current user may not see, or names another user
+			 * than `id`, matches no post, as a post must match every given filter. The
+			 * visibility rule is the one the `author` field follows, so a slug the field
+			 * withholds cannot be confirmed through the filter.
+			 */
+			$user = get_user_by( 'slug', $author_filter['slug'] );
+			$user = $user ? $this-&gt;get_visible_author( $user-&gt;ID ) : null;
+			if ( ! $user || ( null !== $author_id &amp;&amp; $user-&gt;ID !== $author_id ) ) {
+				$author_id = false;
+			} else {
+				$author_id = $user-&gt;ID;
+			}
+		}
+	}
+
+	/*
+	 * An `ids` or `slugs` filter that was given but kept no valid entry must not fall
+	 * through to an unrestricted query: WP_Query ignores an empty `post__in` or
+	 * `post_name__in`, which would return every post of the type, the opposite of the
+	 * caller's intent.
+	 */
+	$ids = null;
+	if ( isset( $where['ids'] ) ) {
+		$ids = $this-&gt;normalize_ids( $where );
+		if ( empty( $ids ) ) {
+			return $this-&gt;invalid_filter_error(
+				'where[ids]',
+				/* translators: %s: Parameter. */
+				sprintf( __( 'The %s filter must list one or more valid post IDs.' ), 'ids' )
+			);
+		}
+	}
+
+	$slugs = null;
+	if ( isset( $where['slugs'] ) ) {
+		$slugs = $this-&gt;normalize_slugs( $where );
+		if ( empty( $slugs ) ) {
+			return $this-&gt;invalid_filter_error(
+				'where[slugs]',
+				/* translators: %s: Parameter. */
+				sprintf( __( 'The %s filter must list one or more valid post slugs.' ), 'slugs' )
+			);
+		}
+	}
+
+	/*
+	 * A `status` filter that was given but kept no status must not fall through to the
+	 * default statuses, which with `ids` or `slugs` cover every status the current user may
+	 * query, wider than the caller asked for.
+	 */
+	$statuses = $this-&gt;get_requested_statuses( $where );
+	if ( isset( $where['status'] ) &amp;&amp; empty( $statuses ) ) {
+		return $this-&gt;invalid_filter_error(
+			'where[status]',
+			/* translators: %s: Parameter. */
+			sprintf( __( 'The %s filter must list one or more post statuses.' ), 'status' )
+		);
+	}
+
+	/*
+	 * The input schema lists the statuses registered when the ability was, so check them
+	 * again: WP_Query ignores a status that is not registered, and drops the status clause
+	 * when none is left, which would cover every status, including internal ones such as
+	 * `trash`.
+	 */
+	if ( ! empty( array_diff( $statuses, get_post_stati( array( 'internal' =&gt; false ) ) ) ) ) {
+		return $this-&gt;invalid_filter_error(
+			'where[status]',
+			/* translators: %s: Parameter. */
+			sprintf( __( 'The %s filter must list valid post statuses.' ), 'status' )
+		);
+	}
+
+	$lists_posts = null !== $ids || null !== $slugs;
+	$per_page    = $this-&gt;normalize_per_page( $pagination, $lists_posts );
+
+	$prime_post_caches = $this-&gt;should_prime_post_caches( $fields );
+
+	/*
+	 * `orderby` is left unset, which orders by `post_date` descending, matching the
+	 * default of the REST posts controller.
+	 *
+	 * `perm` leaves out the other users' private posts for a user who cannot read them,
+	 * so the totals do not count them. It is not set for a user who can: when a query
+	 * filter adds post types, WP_Query checks `read_private_multiple_post_types`
+	 * instead, which no role has, and would leave the posts out too.
+	 */
+	$query_args = array(
+		'post_type'              =&gt; $post_type,
+		'post_status'            =&gt; $this-&gt;normalize_statuses( $statuses, $post_type_object, $lists_posts ),
+		'posts_per_page'         =&gt; $per_page,
+		'paged'                  =&gt; $page,
+		'perm'                   =&gt; current_user_can( $post_type_object-&gt;cap-&gt;read_private_posts ) ? '' : 'readable',
+		'ignore_sticky_posts'    =&gt; true,
+		'update_post_meta_cache' =&gt; $prime_post_caches,
+		'update_post_term_cache' =&gt; $prime_post_caches,
+	);
+
+	if ( null !== $ids ) {
+		$query_args['post__in'] = $ids;
+	}
+
+	if ( null !== $slugs ) {
+		$query_args['post_name__in'] = $slugs;
+	}
+
+	if ( is_int( $author_id ) ) {
+		$query_args['author'] = $author_id;
+	}
+
+	if ( null !== $parent ) {
+		$query_args['post_parent'] = $parent;
+	}
+
+	/*
+	 * A slug that names no user or a user the current user may not see, or an ID and a slug
+	 * that name different users, match no post, like IDs and slugs that name no post, rather
+	 * than failing the query. An `id` is not looked up: the query matches the stored author
+	 * ID, so the posts of a deleted user still match it.
+	 */
+	if ( false === $author_id ) {
+		return $this-&gt;prepare_output( array(), 0, 0 );
+	}
+
+	$query = new WP_Query( $query_args );
+	$total = $this-&gt;get_query_total( $query, $query_args, $page );
+
+	/*
+	 * Count the pages with the page size the query ran with, as the REST posts controller
+	 * does, since query filters such as `pre_get_posts` callbacks can change it. Without
+	 * paging, the query returns every post on one page.
+	 */
+	$query_per_page = (int) $query-&gt;get( 'posts_per_page' );
+	if ( $query-&gt;get( 'nopaging' ) || $query_per_page &lt; 1 ) {
+		$total_pages = $total &gt; 0 ? 1 : 0;
+	} else {
+		$total_pages = (int) ceil( $total / $query_per_page );
+	}
+
+	/*
+	 * A page past the last one does not exist, so report it as not found instead of
+	 * returning a bare empty list. A genuinely empty result set still returns zero
+	 * totals and no error.
+	 */
+	if ( $total &gt; 0 &amp;&amp; $page &gt; $total_pages ) {
+		return $this-&gt;invalid_page_number_error();
+	}
+
+	/*
+	 * Prime the parent and author caches with a single query each instead of one
+	 * lookup per post, as the REST posts controller does. Hierarchical permalinks and
+	 * inherited read permissions read the parent, and format_post() sets up every post
+	 * with setup_postdata(), which reads the author.
+	 */
+	update_post_parent_caches( $query-&gt;posts );
+	update_post_author_caches( $query-&gt;posts );
+
+	$posts = array();
+	foreach ( $query-&gt;posts as $post ) {
+		/*
+		 * Skip posts of other post types, which query filters can add, such as a
+		 * `pre_get_posts` callback that adds post types to the blog home without an
+		 * is_main_query() check.
+		 */
+		if ( ! $post instanceof WP_Post || $post_type !== $post-&gt;post_type ) {
+			continue;
+		}
+		if ( ! $this-&gt;check_read_permission( $post ) ) {
+			continue;
+		}
+		$posts[] = $this-&gt;format_post( $post, $fields );
+	}
+
+	/*
+	 * Mirror the REST posts controller: totals come from the underlying WP_Query,
+	 * while the row-level checks above may withhold individual returned rows. The
+	 * totals can therefore count posts the current user cannot read, such as another
+	 * author's draft listed in `ids`. This is deliberate: it only reveals that such a
+	 * post exists, as a REST collection request with `include` and `status` does.
+	 */
+	return $this-&gt;prepare_output( $posts, $total, $total_pages );
+}
+</code></pre>
+<p class="wporg-dot-link-list"><a href="https://developer.wordpress.org/reference/file/wp-includes/abilities/class-wp-abilities-content.php/">View all references</a> <a href="https://core.trac.wordpress.org/browser/tags/7.2/src/wp-includes/abilities/class-wp-abilities-content.php#L401">View on Trac</a> <a href="https://github.com/WordPress/wordpress-develop/blob/7.2/src/wp-includes/abilities/class-wp-abilities-content.php#L401-L698">View on GitHub</a></p></section>  <section><h2 id="changelog">Changelog</h2> <section style="margin-top:var(--wp--preset--spacing--20)"><figure class="wp-block-table "><table>
+<thead><tr>
+<th scope="col">Version</th>
+<th scope="col">Description</th>
+</tr></thead>
+<tbody><tr class="">
+<td><a href="https://developer.wordpress.org/reference/since/7.2.0/">7.2.0</a></td>
+<td>Introduced.</td>
+</tr></tbody>
+</table></figure></section> </section><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; 2003&ndash;2026 WordPress Foundation<br>Licensed under the GNU GPLv2+ License.<br>
+    <a href="https://developer.wordpress.org/reference/classes/wp_abilities_content/execute_content_query" class="_attribution-link">https://developer.wordpress.org/reference/classes/wp_abilities_content/execute_content_query</a>
+  </p>
+</div>

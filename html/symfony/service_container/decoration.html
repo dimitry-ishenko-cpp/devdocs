@@ -1,0 +1,449 @@
+<h1 id="service-decoration">Service Decoration</h1>     <p>Sometimes you need to change the behavior of an existing service without modifying its original class; for example, because the class belongs to Symfony or to a third-party package, or because you don't want to mix unrelated features in the same class. <strong>Service decoration</strong> solves this problem: it wraps the existing service inside a new service that adds the new behavior and calls the original service when needed. This is an implementation of the <a href="https://en.wikipedia.org/wiki/Decorator_pattern" rel="external noopener noreferrer" target="_blank">Decorator pattern</a>.</p> <p>Decoration is different from redefining a service. When you redefine an existing service definition, the original service is lost and you can't call it anymore. When you decorate a service, the container replaces it with your own service but keeps the original one available, so your decorator can still use it.</p>  <h2 id="decorating-services">Decorating Services</h2> <p>Suppose you need to log every email sent by the <code>App\Mailer</code> service. Adding the logging code to the <code>Mailer</code> class is not always possible (e.g. when the class belongs to a third-party package) or desirable (e.g. to keep the class focused on sending emails). Instead, create an <code>App\LoggingMailer</code> service that decorates it:</p>   <p><strong>Attributes</strong></p> <pre data-language="php">// src/LoggingMailer.php
+namespace App;
+
+// ...
+use Symfony\Component\DependencyInjection\Attribute\AsDecorator;
+
+#[AsDecorator(decorates: Mailer::class)]
+class LoggingMailer
+{
+    // ...
+}</pre>  <p><strong>YAML</strong></p> <pre data-language="yaml"># config/services.yaml
+services:
+    App\Mailer: ~
+
+    App\LoggingMailer:
+        # overrides the App\Mailer service
+        decorates: App\Mailer</pre>  <p><strong>PHP</strong></p> <pre data-language="php">// config/services.php
+namespace Symfony\Component\DependencyInjection\Loader\Configurator;
+
+use App\LoggingMailer;
+use App\Mailer;
+
+return App::config([
+    'services' =&gt; [
+        Mailer::class =&gt; null,
+
+        LoggingMailer::class =&gt; [
+            // overrides the App\Mailer service
+            'decorates' =&gt; Mailer::class,
+        ],
+    ],
+]);</pre>   <p>From now on, any service that asks for <code>App\Mailer</code> receives an instance of <code>App\LoggingMailer</code> instead. You don't have to change anything in the services that inject <code>App\Mailer</code>: the container turns its ID into an alias of the decorating service, and that alias keeps the same visibility (<a href="../service_container.html#container-public">public or private</a>) as the original <code>App\Mailer</code> service. The original service is not lost: it's still available so the decorating service can inject and call it, as explained in the next section.</p> <div class="note"> <p>Tip</p>
+<p>You can apply multiple <code>#[AsDecorator]</code> attributes to the same class to decorate multiple services with it.</p> </div> <div class="note"> <p>Note</p>
+<p>All custom <a href="tags.html">service tags</a> from the decorated service are removed and added to the new service. Only certain built-in service tags defined by Symfony are kept: <code>container.service_locator</code>, <code>container.service_subscriber</code>, <code>kernel.event_subscriber</code>, <code>kernel.event_listener</code>, <code>kernel.locale_aware</code>, and <code>kernel.reset</code>.</p> </div>   <h2 id="accessing-the-decorated-service">Accessing the Decorated Service</h2> <p>Most decorators need to call the service they decorate to do their work. In this example, <code>LoggingMailer</code> logs a message and then calls the original <code>Mailer</code> service to actually send the email. If you're using the <a href="../service_container.html#service-container-services-load-example">default services.yaml configuration</a>, the decorated service is injected automatically when the constructor of the decorating service has one argument type-hinted with the decorated service class.</p> <p>If you are not using autowiring, or the decorating service has more than one constructor argument type-hinted with the decorated service class, inject the decorated service explicitly. Its ID is <code>'.inner'</code> in configuration files, whereas in PHP classes you use the <code>#[AutowireDecorated]</code> attribute:</p>   <p><strong>Attributes</strong></p> <pre data-language="php">// src/LoggingMailer.php
+namespace App;
+
+// ...
+use Psr\Log\LoggerInterface;
+use Symfony\Component\DependencyInjection\Attribute\AsDecorator;
+use Symfony\Component\DependencyInjection\Attribute\AutowireDecorated;
+
+#[AsDecorator(decorates: Mailer::class)]
+class LoggingMailer
+{
+    public function __construct(
+        // unlike other configuration formats (that must use $inner as the name of the
+        // decorated service), when using attributes you can choose any variable name
+        #[AutowireDecorated] private Mailer $mailer,
+        private LoggerInterface $logger,
+    ) {
+    }
+
+    public function send(string $to, string $subject, string $body): void
+    {
+        $this-&gt;logger-&gt;info('Sending email to '.$to);
+
+        $this-&gt;mailer-&gt;send($to, $subject, $body);
+    }
+}</pre>  <p><strong>YAML</strong></p> <pre data-language="yaml"># config/services.yaml
+services:
+    App\Mailer: ~
+
+    App\LoggingMailer:
+        decorates: App\Mailer
+        # pass the old service as an argument
+        arguments: ['@.inner']</pre>  <p><strong>PHP</strong></p> <pre data-language="php">// config/services.php
+namespace Symfony\Component\DependencyInjection\Loader\Configurator;
+
+use App\LoggingMailer;
+use App\Mailer;
+
+return App::config([
+    'services' =&gt; [
+        Mailer::class =&gt; null,
+
+        LoggingMailer::class =&gt; [
+            'decorates' =&gt; Mailer::class,
+            // pass the old service as an argument
+            'arguments' =&gt; [service('.inner')],
+        ],
+    ],
+]);</pre>   <p>Internally, the original service keeps a real ID built as the decorating service ID plus the <code>.inner</code> suffix (e.g. <code>'App\LoggingMailer.inner'</code>). In configuration files you can change that ID with the <code>decoration_inner_name</code> option:</p>   <p><strong>YAML</strong></p> <pre data-language="yaml"># config/services.yaml
+services:
+    App\LoggingMailer:
+        # ...
+        # you can use any name here; if you decorate a lot of services,
+        # consider adding the full original service ID as part of the new ID
+        decoration_inner_name: 'App\Mailer.original'
+        arguments: ['@App\Mailer.original']</pre>  <p><strong>PHP</strong></p> <pre data-language="php">// config/services.php
+namespace Symfony\Component\DependencyInjection\Loader\Configurator;
+
+use App\LoggingMailer;
+use App\Mailer;
+
+return App::config([
+    'services' =&gt; [
+        LoggingMailer::class =&gt; [
+            // ...
+            // you can use any name here; if you decorate a lot of services,
+            // consider adding the full original service ID as part of the new ID
+            'decoration_inner_name' =&gt; Mailer::class.'.original',
+            'arguments' =&gt; [service(Mailer::class.'.original')],
+        ],
+    ],
+]);</pre>   <p>When using the <code>#[AutowireDecorated]</code> attribute you don't need this option, because you can name the constructor argument that holds the decorated service however you like.</p>   <h2 id="decoration-priority">Decoration Priority</h2> <p>You can apply several decorators to the same service. For example, in addition to logging all emails with <code>App\LoggingMailer</code>, you may need an <code>App\RateLimitingMailer</code> decorator that only sends emails while the sending quota of your email provider is not exceeded. Use the <code>decoration_priority</code> option to control the order in which decorators are applied. Its value is an integer that defaults to <code>0</code> and higher priorities mean that decorators will be applied earlier.</p>   <p><strong>Attributes</strong></p> <pre data-language="php">namespace App;
+
+// ...
+use Symfony\Component\DependencyInjection\Attribute\AsDecorator;
+use Symfony\Component\DependencyInjection\Attribute\AutowireDecorated;
+
+#[AsDecorator(decorates: Mailer::class, priority: 5)]
+class LoggingMailer
+{
+    public function __construct(
+        #[AutowireDecorated] private Mailer $mailer,
+    ) {
+    }
+
+    // ...
+}
+
+#[AsDecorator(decorates: Mailer::class, priority: 1)]
+class RateLimitingMailer
+{
+    public function __construct(
+        // don't add the Mailer type to this argument: the injected service
+        // is the next decorator in the chain (LoggingMailer in this example),
+        // not the original Mailer; add a type only when the original service
+        // and all its decorators implement the same interface
+        #[AutowireDecorated] private $mailer,
+    ) {
+    }
+
+    // ...
+}</pre>  <p><strong>YAML</strong></p> <pre data-language="yaml"># config/services.yaml
+services:
+    App\Mailer: ~
+
+    App\LoggingMailer:
+        decorates: App\Mailer
+        decoration_priority: 5
+        arguments: ['@.inner']
+
+    App\RateLimitingMailer:
+        decorates: App\Mailer
+        decoration_priority: 1
+        arguments: ['@.inner']</pre>  <p><strong>PHP</strong></p> <pre data-language="php">// config/services.php
+namespace Symfony\Component\DependencyInjection\Loader\Configurator;
+
+use App\LoggingMailer;
+use App\Mailer;
+use App\RateLimitingMailer;
+
+return App::config([
+    'services' =&gt; [
+        Mailer::class =&gt; null,
+
+        LoggingMailer::class =&gt; [
+            'decorates' =&gt; Mailer::class,
+            'decoration_priority' =&gt; 5,
+            'arguments' =&gt; [service('.inner')],
+        ],
+
+        RateLimitingMailer::class =&gt; [
+            'decorates' =&gt; Mailer::class,
+            'decoration_priority' =&gt; 1,
+            'arguments' =&gt; [service('.inner')],
+        ],
+    ],
+]);</pre>   <p>In practice, the container now creates the <code>App\Mailer</code> service like this (shown as simplified PHP code):</p> <pre data-language="php">$mailer = new RateLimitingMailer(new LoggingMailer(new Mailer()));</pre> <p>Since higher priority decorators are applied earlier, they are placed closer to the original service. When using the decorated service, the outermost decorator (i.e. the one with the lowest priority) runs first. In this example, <code>RateLimitingMailer</code> checks the sending quota before <code>LoggingMailer</code> logs anything, so no email is logged unless it's actually sent.</p>  <h3 id="placing-decorators-relative-to-each-other">Placing Decorators Relative to Each Other</h3> <div class="note"> <p>8.2</p>
+<p>The <code>within</code> and <code>around</code> arguments and the <code>decoration_within</code> and <code>decoration_around</code> options were introduced in Symfony 8.2.</p> </div> <p>Priorities only order decorators correctly if you know the priorities of the other decorators and update yours every time they change. Instead of a priority, a decorator can list the other decorators of the same service that wrap it (<code>within</code>) or that it wraps (<code>around</code>):</p>   <p><strong>Attributes</strong></p> <pre data-language="php">// src/RateLimitingMailer.php
+namespace App;
+
+// ...
+use Symfony\Component\DependencyInjection\Attribute\AsDecorator;
+
+// wraps LoggingMailer, whatever priority LoggingMailer has
+#[AsDecorator(decorates: Mailer::class, around: LoggingMailer::class)]
+class RateLimitingMailer
+{
+    // ...
+}</pre>  <p><strong>YAML</strong></p> <pre data-language="yaml"># config/services.yaml
+services:
+    # ...
+
+    App\RateLimitingMailer:
+        decorates: App\Mailer
+        # wraps LoggingMailer, whatever priority LoggingMailer has
+        decoration_around: App\LoggingMailer
+        arguments: ['@.inner']</pre>  <p><strong>PHP</strong></p> <pre data-language="php">// config/services.php
+namespace Symfony\Component\DependencyInjection\Loader\Configurator;
+
+use App\LoggingMailer;
+use App\Mailer;
+use App\RateLimitingMailer;
+
+return App::config([
+    'services' =&gt; [
+        // ...
+
+        RateLimitingMailer::class =&gt; [
+            'decorates' =&gt; Mailer::class,
+            // wraps LoggingMailer, whatever priority LoggingMailer has
+            'decoration_around' =&gt; LoggingMailer::class,
+            'arguments' =&gt; [service('.inner')],
+        ],
+    ],
+]);</pre>   <p>Both options accept a service ID or a class name, or a list of them. They also work when <a href="decoration.html#decoration-tagged-services">decorating all services with a tag</a>. Symfony ignores the names that don't match any other decorator of the same service, so you can refer to decorators defined by optional packages.</p> <p>When a decorator uses these options without a priority, Symfony gives it the priority required by its position (<code>0</code> when possible). When it also defines a priority, the options only order it among the decorators with that same priority, and the container fails to compile if the options contradict it.</p>     <h2 id="decorating-all-services-with-a-tag">Decorating All Services with a Tag</h2> <div class="note"> <p>8.1</p>
+<p>The <code>#[AsTagDecorator]</code> attribute and the <code>decorates_tag</code> option were introduced in Symfony 8.1.</p> </div> <p>Instead of decorating a single service, you can decorate every service that has a given tag. Symfony creates one decorator per tagged service, and each one wraps its original service as <code>.inner</code>.</p> <p>For example, if your application defines several mailer services and all of them are tagged with <code>app.mailer</code>, you can log the emails sent by all of them with a single decorator:</p>   <p><strong>Attributes</strong></p> <pre data-language="php">// src/LoggingMailer.php
+namespace App;
+
+// ...
+use Symfony\Component\DependencyInjection\Attribute\AsTagDecorator;
+
+#[AsTagDecorator(tag: 'app.mailer')]
+class LoggingMailer
+{
+    // ...
+}</pre>  <p><strong>YAML</strong></p> <pre data-language="yaml"># config/services.yaml
+services:
+    App\LoggingMailer:
+        decorates_tag: app.mailer</pre>  <p><strong>PHP</strong></p> <pre data-language="php">// config/services.php
+namespace Symfony\Component\DependencyInjection\Loader\Configurator;
+
+use App\LoggingMailer;
+
+return App::config([
+    'services' =&gt; [
+        LoggingMailer::class =&gt; [
+            'decorates_tag' =&gt; 'app.mailer',
+        ],
+    ],
+]);</pre>     <h2 id="stacking-decorators">Stacking Decorators</h2> <p>An alternative to decoration priorities is to define a <strong>stack</strong>: a list of ordered services where each one decorates the next one. Both approaches create the same nested objects, but they work differently:</p> <ul> <li>When using <code>decorates</code>, the container replaces the original service everywhere it's injected. By default, a <code>stack</code> doesn't replace any service: it defines a new service (<code>mailer_stack</code> in this example) and only the services injecting it explicitly get the decorated behavior (although stacks can also decorate existing services, as explained later in this section);</li> <li>When using priorities, each decorator is defined independently, maybe even in different files or bundles, and the final order depends on all the priority values. In a <code>stack</code>, you define the whole chain in a single place, in the exact order in which decorators are applied;</li> <li>The same classes can be included in different stacks, allowing you to create several variants of the same decorated service.</li> </ul> <p>This is how the example of the previous section looks when defined as a <code>stack</code>:</p>   <p><strong>YAML</strong></p> <pre data-language="yaml"># config/services.yaml
+services:
+    mailer_stack:
+        stack:
+            - class: App\RateLimitingMailer
+              arguments: ['@.inner']
+            - class: App\LoggingMailer
+              arguments: ['@.inner']
+            - class: App\Mailer
+
+    # alternatively, use this short syntax, where each frame is a class
+    # name followed by its arguments; thanks to autowiring, you can even
+    # omit the arguments:
+    # mailer_stack:
+    #     stack:
+    #         - App\RateLimitingMailer: ~
+    #         - App\LoggingMailer: ~
+    #         - App\Mailer: ~</pre>  <p><strong>PHP</strong></p> <pre data-language="php">// config/services.php
+namespace Symfony\Component\DependencyInjection\Loader\Configurator;
+
+use App\LoggingMailer;
+use App\Mailer;
+use App\RateLimitingMailer;
+
+return App::config([
+    'services' =&gt; [
+        'mailer_stack' =&gt; [
+            'stack' =&gt; [
+                ['class' =&gt; RateLimitingMailer::class, 'arguments' =&gt; [service('.inner')]],
+                ['class' =&gt; LoggingMailer::class, 'arguments' =&gt; [service('.inner')]],
+                ['class' =&gt; Mailer::class],
+            ],
+        ],
+
+        // alternatively, use this short syntax, where each frame is a class
+        // name followed by its arguments; thanks to autowiring, you can even
+        // omit the arguments:
+        // 'mailer_stack' =&gt; [
+        //     'stack' =&gt; [
+        //         [RateLimitingMailer::class =&gt; null],
+        //         [LoggingMailer::class =&gt; null],
+        //         [Mailer::class =&gt; null],
+        //     ],
+        // ],
+    ],
+]);</pre>   <p>The <code>mailer_stack</code> service created by the container is the same nested object as in the previous section:</p> <pre data-language="php">$mailer = new RateLimitingMailer(new LoggingMailer(new Mailer()));</pre> <p>Each frame of the <code>stack</code> can be either an <a href="advanced_definitions.html#anonymous-services">inlined service</a>, a <a href="../service_container.html#services-constructor-injection">reference to an existing service</a> or a <a href="advanced_definitions.html#parent-services">child definition</a>. The latter allows embedding <code>stack</code> definitions into each other.</p> <p>For example, imagine that legal regulations require your application to audit all sent emails and to add a legal disclaimer to their contents. You can define that compliance behavior as its own stack and embed it into the mailer stack:</p>   <p><strong>YAML</strong></p> <pre data-language="yaml"># config/services.yaml
+services:
+    audit_mailer:
+        class: App\AuditMailer
+
+    mailer_compliance_stack:
+        stack:
+            - alias: audit_mailer
+            - App\DisclaimerMailer: ~
+
+    mailer_stack:
+        stack:
+            - parent: mailer_compliance_stack
+            - App\RateLimitingMailer: ~
+            - App\LoggingMailer: ~
+            - App\Mailer: ~</pre>  <p><strong>PHP</strong></p> <pre data-language="php">// config/services.php
+namespace Symfony\Component\DependencyInjection\Loader\Configurator;
+
+use App\AuditMailer;
+use App\DisclaimerMailer;
+use App\LoggingMailer;
+use App\Mailer;
+use App\RateLimitingMailer;
+
+return App::config([
+    'services' =&gt; [
+        'audit_mailer' =&gt; [
+            'class' =&gt; AuditMailer::class,
+        ],
+
+        'mailer_compliance_stack' =&gt; [
+            'stack' =&gt; [
+                ['alias' =&gt; 'audit_mailer'],
+                [DisclaimerMailer::class =&gt; null],
+            ],
+        ],
+
+        'mailer_stack' =&gt; [
+            'stack' =&gt; [
+                ['parent' =&gt; 'mailer_compliance_stack'],
+                [RateLimitingMailer::class =&gt; null],
+                [LoggingMailer::class =&gt; null],
+                [Mailer::class =&gt; null],
+            ],
+        ],
+    ],
+]);</pre>   <p>The result will be:</p> <pre data-language="php">$mailer = new AuditMailer(new DisclaimerMailer(
+    new RateLimitingMailer(new LoggingMailer(new Mailer()))
+));</pre> <div class="note"> <p>Note</p>
+<p>To change existing stacks (e.g. from a <a href="compiler_passes.html">compiler pass</a>), you can access each frame by its generated id with the following structure: <code>.stack_id.frame_key</code>. From the example above, <code>.mailer_stack.1</code> would be a reference to the inlined <code>App\RateLimitingMailer</code> service and <code>.mailer_stack.0</code> to the embedded stack. To get more explicit ids, you can give a name to each frame:</p>   <p><strong>YAML</strong></p> <pre data-language="yaml"># ...
+mailer_stack:
+    stack:
+        first:
+            parent: mailer_compliance_stack
+        second:
+            App\RateLimitingMailer: ~
+        # ...</pre>  <p><strong>PHP</strong></p> <pre data-language="php">// config/services.php
+namespace Symfony\Component\DependencyInjection\Loader\Configurator;
+
+use App\RateLimitingMailer;
+
+return App::config([
+    'services' =&gt; [
+        'mailer_stack' =&gt; [
+            'stack' =&gt; [
+                'first' =&gt; ['parent' =&gt; 'mailer_compliance_stack'],
+                'second' =&gt; [RateLimitingMailer::class =&gt; null],
+                // ...
+            ],
+        ],
+    ],
+]);</pre>   </div> <p>The <code>App\RateLimitingMailer</code> frame id will now be <code>.mailer_stack.second</code>.</p>  <h3 id="using-stacks-to-decorate-existing-services">Using Stacks to Decorate Existing Services</h3> <div class="note"> <p>8.1</p>
+<p>The <code>decorates</code> and <code>decorates_tag</code> options on stacks were introduced in Symfony 8.1.</p> </div> <p>By default, stacks define a self-contained chain of services. But you can also use a stack to decorate an existing service by adding the <code>decorates</code> option. The innermost frame of the stack wraps the original service:</p>   <p><strong>YAML</strong></p> <pre data-language="yaml"># config/services.yaml
+services:
+    mailer_stack:
+        decorates: App\Mailer
+        stack:
+            - class: App\RateLimitingMailer
+              arguments: ['@.inner']
+            - class: App\LoggingMailer
+              arguments: ['@.inner']</pre>  <p><strong>PHP</strong></p> <pre data-language="php">// config/services.php
+namespace Symfony\Component\DependencyInjection\Loader\Configurator;
+
+use App\LoggingMailer;
+use App\Mailer;
+use App\RateLimitingMailer;
+
+return App::config([
+    'services' =&gt; [
+        'mailer_stack' =&gt; [
+            'decorates' =&gt; Mailer::class,
+            'stack' =&gt; [
+                ['class' =&gt; RateLimitingMailer::class, 'arguments' =&gt; [service('.inner')]],
+                ['class' =&gt; LoggingMailer::class, 'arguments' =&gt; [service('.inner')]],
+            ],
+        ],
+    ],
+]);</pre>   <p>Unlike the previous examples, the stack doesn't define the <code>App\Mailer</code> frame itself. The container injects the original service instead:</p> <pre data-language="php">$mailer = new RateLimitingMailer(new LoggingMailer($originalMailer));</pre> <p>You can also use the <code>decorates_tag</code> option to decorate all the services tagged with a specific tag. The stack is cloned once per tagged service and each clone decorates one of the tagged services:</p>   <p><strong>YAML</strong></p> <pre data-language="yaml"># config/services.yaml
+services:
+    mailer_stack:
+        decorates_tag: app.mailer
+        stack:
+            - class: App\RateLimitingMailer
+              arguments: ['@.inner']
+            - class: App\LoggingMailer
+              arguments: ['@.inner']</pre>  <p><strong>PHP</strong></p> <pre data-language="php">// config/services.php
+namespace Symfony\Component\DependencyInjection\Loader\Configurator;
+
+use App\LoggingMailer;
+use App\RateLimitingMailer;
+
+return App::config([
+    'services' =&gt; [
+        'mailer_stack' =&gt; [
+            'decorates_tag' =&gt; 'app.mailer',
+            'stack' =&gt; [
+                ['class' =&gt; RateLimitingMailer::class, 'arguments' =&gt; [service('.inner')]],
+                ['class' =&gt; LoggingMailer::class, 'arguments' =&gt; [service('.inner')]],
+            ],
+        ],
+    ],
+]);</pre>   <div class="note"> <p>Note</p>
+<p>The <code>decoration_inner_name</code>, <code>decoration_priority</code> and <code>decoration_on_invalid</code> options can also be used on stacks, as with regular decorated services.</p> </div>    <h2 id="control-the-behavior-when-the-decorated-service-does-not-exist">Control the Behavior When the Decorated Service Does Not Exist</h2> <p>When you decorate a service that doesn't exist, the <code>decoration_on_invalid</code> option allows you to choose the behavior to adopt.</p> <p>Three different behaviors are available:</p> <ul> <li>
+<code>exception</code>: (default) A <code>ServiceNotFoundException</code> will be thrown telling that the decorator's dependency is missing.</li> <li>
+<code>ignore</code>: The container will remove the decorator.</li> <li>
+<code>null</code>: The container will keep the decorator service and will set the decorated one to <code>null</code>; declare the constructor argument that receives the decorated service as nullable (e.g. <code>private ?Mailer $mailer</code>) and check for <code>null</code> before calling it.</li> </ul>   <p><strong>Attributes</strong></p> <pre data-language="php">// src/LoggingMailer.php
+namespace App;
+
+// ...
+use Symfony\Component\DependencyInjection\Attribute\AsDecorator;
+use Symfony\Component\DependencyInjection\Attribute\AutowireDecorated;
+use Symfony\Component\DependencyInjection\ContainerInterface;
+
+#[AsDecorator(decorates: Mailer::class, onInvalid: ContainerInterface::IGNORE_ON_INVALID_REFERENCE)]
+class LoggingMailer
+{
+    public function __construct(
+        #[AutowireDecorated] private $mailer,
+    ) {
+    }
+
+    // ...
+}</pre>  <p><strong>YAML</strong></p> <pre data-language="yaml"># config/services.yaml
+services:
+    App\Mailer: ~
+
+    App\LoggingMailer:
+        decorates: App\Mailer
+        decoration_on_invalid: ignore
+        arguments: ['@.inner']</pre>  <p><strong>PHP</strong></p> <pre data-language="php">// config/services.php
+namespace Symfony\Component\DependencyInjection\Loader\Configurator;
+
+use App\LoggingMailer;
+use App\Mailer;
+
+return App::config([
+    'services' =&gt; [
+        Mailer::class =&gt; null,
+
+        LoggingMailer::class =&gt; [
+            'decorates' =&gt; Mailer::class,
+            'decoration_on_invalid' =&gt; 'ignore',
+            'arguments' =&gt; [service('.inner')],
+        ],
+    ],
+]);</pre>   <div class="note"> <p>Note</p>
+<p>Sometimes, you may want to add a compiler pass that creates service definitions dynamically. If you want to decorate such a service, be sure that your compiler pass is registered with <code>PassConfig::TYPE_BEFORE_OPTIMIZATION</code> type so that the decoration pass will be able to find the created services.</p> </div>     <div> This work, including the code samples, is licensed under a <a rel="license" href="https://creativecommons.org/licenses/by-sa/3.0/">Creative Commons BY-SA 3.0</a> license. </div><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; 2004&ndash;2026 Fabien Potencier<br>Licensed under the Creative Commons Attribution-ShareAlike 3.0 Unported License.<br>
+    <a href="https://symfony.com/doc/current/service_container/decoration.html" class="_attribution-link">https://symfony.com/doc/current/service_container/decoration.html</a>
+  </p>
+</div>

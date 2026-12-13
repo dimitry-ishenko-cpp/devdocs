@@ -8,22 +8,22 @@
 <p>To enable it for a project:</p>
 <div data-lang="toml">
 <div><span translate="no">bunfig.toml</span></div>
-<div><div><div><div data-h="0"><pre>[install]
+<div><div><div><div><div data-h="0"><pre>[install]
 linker = "isolated"
-globalStore = true</pre></div></div></div></div>
+globalStore = true</pre></div></div></div></div></div>
 </div>
 <p>Or per invocation, through the environment:</p>
 <div data-lang="bash">
 <div><span translate="no">terminal</span></div>
-<div><div><div><div data-h="1"><pre data-language="bash">BUN_INSTALL_GLOBAL_STORE=1 bun install --linker isolated</pre></div></div></div></div>
+<div><div><div><div><div data-h="1"><pre data-language="bash">BUN_INSTALL_GLOBAL_STORE=1 bun install --linker isolated</pre></div></div></div></div></div>
 </div>
 <p>To explicitly opt out (the default), set <code>globalStore = false</code> or <code>BUN_INSTALL_GLOBAL_STORE=0</code>.</p>
 <h2 id="why-it-s-fast">Why it's fast</h2>
 <p>Without the global store, the isolated linker calls <code>clonefileat()</code> (macOS) or <code>link()</code>/<code>copyfile()</code> (other platforms) for every package on every install, even when the package cache is warm and <code>node_modules</code> is the only thing missing. Profiling a warm install of a 1,400-package fixture on macOS showed the main thread spending <strong>95.4 % of its time inside <code>clonefileat</code></strong>:</p>
-<div data-lang="txt"><div><div><div><div data-h="2"><pre>Sort by top of stack (bun install --linker isolated, warm cache):
+<div data-lang="txt"><div><div><div><div><div data-h="2"><pre>Sort by top of stack (bun install --linker isolated, warm cache):
     clonefileat        891 / 934 samples
     __openat            15
-    __read_nocancel     10</pre></div></div></div></div></div>
+    __read_nocancel     10</pre></div></div></div></div></div></div>
 <p><code>clonefileat</code> on APFS holds a volume-wide kernel lock, so spreading the work across more threads barely helps. Eight threads only improved a 2,830-directory clone from 959 ms to 743 ms. The fix is to not call it at all on the warm path.</p>
 <p>With the global store, the warm path is one <code>access()</code> (does the global entry exist?) plus one <code>symlink()</code> (point the project at it) per package.</p>
 <h2 id="benchmarks">Benchmarks</h2>
@@ -140,7 +140,7 @@ globalStore = true</pre></div></div></div></div>
 <p>The on-disk layout adds one level of indirection compared to <a href="isolated-installs.html#directory-structure">isolated installs</a>:</p>
 <div data-lang="bash">
 <div><span translate="no">tree layout</span></div>
-<div><div><div><div data-h="3"><pre data-language="bash">~/.bun/install/cache/
+<div><div><div><div><div data-h="3"><pre data-language="bash">~/.bun/install/cache/
 ├── react@18.3.1@@@1/                     # Package cache (unchanged)
 │   └── ...package files...
 └── links/                                # Global virtual store
@@ -156,15 +156,19 @@ project/node_modules/
 │   ├── node_modules/                     # Hidden hoisted layer (per project)
 │   │   └── react -&gt; ../react@18.3.1/node_modules/react
 │   └── react@18.3.1 -&gt; ~/.bun/install/cache/links/react@18.3.1-5664d3cd670b3205
-└── react -&gt; .bun/react@18.3.1/node_modules/react</pre></div></div></div></div>
+└── react -&gt; .bun/react@18.3.1/node_modules/react</pre></div></div></div></div></div>
 </div>
-<p>The 16-hex <code>entry_hash</code> suffix encodes the entry's <strong>resolved dependency closure</strong>: the package's own store path and tarball integrity, plus the hash of every dependency it links to. Two projects that resolve <code>react@18.3.1</code> to the same set of transitive versions share one global directory. A project that resolves a transitive dependency to a different version gets a separate global entry whose dep symlinks point at the right siblings. Packages that participate in a dependency cycle share one hash computed over the whole strongly-connected component. The key is therefore independent of which member a given project's dependency graph happened to reach first.</p>
+<p>The 16-hex <code>entry_hash</code> suffix encodes the entry's <strong>resolved dependency closure</strong>: the package's own store path and tarball integrity, plus the hash of every dependency it links to. Two projects that resolve <code>react@18.3.1</code> to the same set of transitive versions share one global directory. A project that resolves a transitive dependency to a different version gets a separate global entry whose dep symlinks point at the right siblings. Packages that participate in a dependency cycle share one hash computed over the whole strongly-connected component: every member and the dependencies each of them links to. The key is therefore independent of which member a given project's dependency graph happened to reach first.</p>
+<p>The hash also covers a version number of the entry layout. A Bun release that changes what an entry contains builds new entries and leaves the ones an older release made unused.</p>
 <h2 id="what-stays-project-local">What stays project-local</h2>
 <p>An entry only lives in the global store when it can be safely shared. Entries fall back to a per-project <code>node_modules/.bun/&lt;storepath&gt;/</code> directory when:</p>
 <ul>
 <li>the package has a <strong>patch</strong> applied via <code>bun patch</code> — the patched contents are project-specific;</li>
 <li>the package is listed in <strong><code>trustedDependencies</code></strong> (or trusted via <code>bun add --trust</code>) — its lifecycle script may mutate the install directory, and a script running through the project symlink would mutate the shared copy;</li>
-<li>the package, or <strong>any</strong> dependency it links to, is a <code>workspace:</code>, <code>file:</code>, or <code>link:</code> dependency — those resolve to project-local paths that other projects can't see.</li>
+<li>the package is a direct or transitive <strong>dependency of a trusted package</strong> — the script can write through the trusted package's dependency symlinks;</li>
+<li>the package, or <strong>any</strong> dependency it links to, is a <code>workspace:</code>, <code>file:</code>, or <code>link:</code> dependency — those resolve to project-local paths that other projects can't see;</li>
+<li>the package has a <strong>peer dependency typed by an <code>@types/*</code> package of the project</strong> (a library that peers on <code>react</code> in a project with <code>@types/react</code>) — TypeScript resolves a declaration file's imports from its real path, and from <code>&lt;cache&gt;/links/</code> it cannot reach the project's <code>@types</code>. A package that depends on the <code>@types/*</code> package itself is still shared;</li>
+<li>the path of the <strong>cache contains a backslash</strong> (macOS and Linux) — Node.js can't <code>import</code> from such a path.</li>
 </ul>
 <p>Ineligibility propagates: if <code>your-app</code> depends on <code>internal-utils</code> which is a workspace package, <code>internal-utils</code> is project-local, and so is every entry that links to it. When an entry loses eligibility between installs (newly patched, newly trusted), Bun detaches it from the global store and rebuilds it project-locally on the next install. The shared entry stays untouched.</p>
 <h2 id="peer-dependencies">Peer dependencies</h2>
@@ -178,7 +182,10 @@ project/node_modules/
 <code>node_modules</code> is mostly symlinks</h3>
 <p>Tools that scan <code>node_modules</code> without following symlinks, or that compare file paths by string equality, may behave differently. This is the same caveat as any pnpm-style layout.</p>
 <h3 id="disk-usage">Disk usage</h3>
-<p>Each unique <code>(package, version, resolved-dependency-set)</code> triple gets one directory in <code>&lt;cache&gt;/links/</code>. Across many projects that's a large net win: one copy on disk instead of one per checkout. But the store does grow over time as new versions and new peer-dependency combinations land. Run <code>bun pm cache rm</code> to clear the cache including the global store; the next install repopulates only what that project needs.</p>
+<p>Each unique <code>(package, version, resolved-dependency-set)</code> triple gets one directory in <code>&lt;cache&gt;/links/</code>. Across many projects that's a large net win: one copy on disk instead of one per checkout. But the store does grow over time as new versions and new peer-dependency combinations land. Run <code>bun pm cache rm</code> to clear the cache including the global store; the next install repopulates only what that project needs. <a href="cli/pm.html#cache"><code>bun pm cache prune</code></a> removes old downloaded packages but leaves the global store alone.</p>
+<div data-callout="warning">
+<div><p><code>bun pm cache rm</code> deletes <code>&lt;cache&gt;/links/</code>. Every project that uses the global store symlinks into that directory, so each of them breaks until you run <code>bun install</code> in it again. Do not run <code>bun pm cache rm</code> to refresh stale registry metadata. Use <code>bun add &lt;pkg&gt; --force</code> or <code>bun update &lt;pkg&gt;</code> instead. See <a href="cli/install.html#cache">Cache</a>.</p></div>
+</div>
 <h3 id="concurrency">Concurrency</h3>
 <p>Multiple <code>bun install</code> processes (parallel CI jobs, concurrent workspace builds) may race to populate the same global entry. Each process builds the entire entry (package files, dependency symlinks, bin links) under a private <code>&lt;entry&gt;.tmp-&lt;random&gt;/</code> staging directory. As the final step, it renames that directory into place. The loser of the rename sees <code>EEXIST</code> and discards its identical staging tree. A writer that crashes mid-build leaves only an unreferenced staging directory that the next install ignores. A published entry is therefore always complete; there is no separate completeness sentinel.</p>
 <h2 id="related-documentation">Related documentation</h2>

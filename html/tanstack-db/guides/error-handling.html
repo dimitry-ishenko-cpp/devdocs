@@ -1,0 +1,1054 @@
+<h1>Error Handling</h1>
+<p>TanStack DB provides comprehensive error handling capabilities to ensure robust data synchronization and state management. This guide covers the built-in error handling mechanisms and how to work with them effectively.</p>
+<h2 id="error-types">Error Types</h2>
+<p>TanStack DB provides named error classes for better error handling and type safety. All error classes can be imported from <code>@tanstack/db</code> (or more commonly, the framework-specific package e.g. <code>@tanstack/react-db</code>):</p>
+<pre data-language="typescript">import {
+  SchemaValidationError,
+  CollectionInErrorStateError,
+  DuplicateKeyError,
+  MissingHandlerError,
+  TransactionError,
+  // ... and many more
+} from "@tanstack/db"</pre>
+<h3 id="schemavalidationerror">SchemaValidationError</h3>
+<p>Thrown when data doesn't match the collection's schema during insert or update operations:</p>
+<pre data-language="typescript">import { SchemaValidationError } from "@tanstack/db"
+
+try {
+  todoCollection.insert({ text: 123 }) // Invalid type
+} catch (error) {
+  if (error instanceof SchemaValidationError) {
+    console.log(error.type) // 'insert' or 'update'
+    console.log(error.issues) // Array of validation issues
+    // Example issue: { message: "Expected string, received number", path: ["text"] }
+  }
+}</pre>
+<p>The error includes:</p>
+<ul>
+<li>
+<code>type</code>: Whether it was an 'insert' or 'update' operation</li>
+<li>
+<code>issues</code>: Array of validation issues with messages and paths</li>
+<li>
+<code>message</code>: A formatted error message listing all issues</li>
+</ul>
+<p><strong>When schema validation occurs:</strong></p>
+<p>Schema validation happens only for <strong>client mutations</strong> - when you explicitly insert or update data:</p>
+<ol>
+<li>
+<strong>During inserts</strong> - When <code>collection.insert()</code> is called</li>
+<li>
+<strong>During updates</strong> - When <code>collection.update()</code> is called</li>
+</ol>
+<p>Schemas do <strong>not</strong> validate data coming from your server or sync layer. That data is assumed to already be valid.</p>
+<pre data-language="typescript">const schema = z.object({
+  id: z.string(),
+  created_at: z.string().transform(val =&gt; new Date(val))
+  // TInput: string, TOutput: Date
+})
+
+// Validation happens here ✓
+collection.insert({
+  id: "1",
+  created_at: "2024-01-01"  // TInput: string
+})
+// If successful, stores: { created_at: Date }  // TOutput: Date</pre>
+<p>For more details on schema validation and type transformations, see the <a href="schemas.html">Schemas guide</a>.</p>
+<h2 id="query-collection-error-tracking">Query Collection Error Tracking</h2>
+<p>Query Collections report failures through the health tree, like every other Collection. A <code>queryFn</code> failure before the first successful result fails the first load: the status is <code>error</code>, and <code>preload()</code> rejects with the cause. Set <code>retry</code> so that a short outage is retried inside that first load. After the first result, a failed refetch sets the source node's <code>failureReason</code>, because TanStack Query fetches again. The rows stay, and the next successful result clears it:</p>
+<pre data-language="jsx">import { createCollection } from "@tanstack/db"
+import { queryCollectionOptions } from "@tanstack/query-db-collection"
+import { useLiveQuery } from "@tanstack/react-db"
+
+const syncedCollection = createCollection(
+  queryCollectionOptions({
+    queryClient,
+    queryKey: ["synced-data"],
+    queryFn: fetchData,
+    getKey: (item: Item) =&gt; item.id,
+    retry: 3,
+  })
+)
+
+function DataList() {
+  const { data, isSyncError } = useLiveQuery((q) =&gt;
+    q.from({ item: syncedCollection })
+  )
+
+  return (
+    &lt;&gt;
+      {isSyncError &amp;&amp; (
+        &lt;Alert&gt;
+          Unable to sync. Showing cached data.
+          &lt;button
+            onClick={() =&gt; syncedCollection.utils.refetch({ throwOnError: true })}
+          &gt;
+            Retry
+          &lt;/button&gt;
+        &lt;/Alert&gt;
+      )}
+      {/* Render data */}
+    &lt;/&gt;
+  )
+}</pre>
+<p><code>utils.refetch({ throwOnError: true })</code> retries and rejects when the retry fails. The <code>failureReason</code> stays visible while the retry is pending. During a mutation handler, the promise can resolve at the fetch boundary before the result applies and clears it.</p>
+<h2 id="incremental-subset-load-errors">Incremental Subset Load Errors</h2>
+<p>An incremental <code>loadSubset</code> failure does not discard rows that are already available or put the shared source collection into <code>error</code>. A <code>loadSubset</code> that throws synchronously fails the same way as one that rejects: neither <code>requestSnapshot()</code> nor <code>setWindow()</code> throws, and the error arrives as a rejection. The failure belongs to the subscription that requested that subset:</p>
+<pre data-language="typescript">const subscription = todoCollection.subscribeChanges(handleChanges, {
+  includeInitialState: false,
+})
+
+subscription.on('loadSubset:error', ({ error, options }) =&gt; {
+  console.error('Subset failed', options, error)
+})
+
+subscription.requestSnapshot()
+
+// The most recent failure remains available for diagnostics.
+console.log(subscription.lastError)</pre>
+<p>For ordered live queries, <code>utils.setWindow()</code> rejects with the same error. The last failure is also available as <code>utils.lastSubsetError</code>, while the last successful snapshot remains readable:</p>
+<pre data-language="typescript">try {
+  await liveTodos.utils.setWindow({ offset: 0, limit: 100 })
+} catch (error) {
+  console.error(liveTodos.utils.lastSubsetError)
+}</pre>
+<p>Effects report subset failures through <code>onSourceError</code> and dispose because their incremental result can no longer be kept complete.</p>
+<p>A sync adapter's <code>unloadSubset</code> must not throw. If it does, TanStack DB reports the error as an uncaught error and continues as if the release had succeeded. The error is not a subset failure: it does not set <code>lastSubsetError</code>, reject <code>setWindow()</code>, dispose an Effect, or make <code>dispose()</code> or <code>cleanup()</code> reject.</p>
+<p>When a source change invalidates an ordered window, automatic full-source repair keeps the last complete snapshot visible. A failed repair exposes <code>utils.lastSubsetError</code> and retries at most twice, after 250 ms and 500 ms. Exhausting those retries does not put an already-ready query into a terminal error state or clear its rows. The app can show the error and explicitly retry with <code>setWindow()</code>. Cleanup or truncate cancels the old repair timer. Failed imperative window moves and initial loads do not use this background retry.</p>
+<p>For SQLite-persisted on-demand collections, a failed upstream <code>loadSubset</code> rejects even when hydration succeeded. Cached rows remain readable; their availability does not mean the remote request succeeded. Background coordinator retry, where supported, does not change the failed caller's outcome.</p>
+<p>When a must-refetch truncate cannot reload every active subset, a subscription keeps its last successful snapshot and reports the subset error. A live query shows it as an <code>error</code> on its own node until a later replay succeeds. It discards the incomplete replay batch and keeps later source changes private because they cannot prove a complete replacement. The next truncate retries every active subset. Overlapping truncates form one atomic replay: a newer truncate aborts the older attempt's requests, and an aborted request is over, so the replay does not wait for it. The newest attempt decides the result, and subscribers receive the replacement only when that attempt succeeds. Cleanup rejects window moves that are waiting for replay with <code>AbortError</code>.</p>
+<h2 id="loading-and-sync-errors">Loading and Sync Errors</h2>
+<p>An app that shows synced data asks two questions:</p>
+<ol>
+<li>
+<strong>Can I show the data?</strong> Read <code>status</code>.</li>
+<li>
+<strong>Is the data on screen still being kept up to date?</strong> Read <code>isSyncError</code> and <code>health</code>.</li>
+</ol>
+<p>TanStack DB answers them separately. Once a query has shown data, a network or backend failure never takes the data off the screen. It shows up in <code>health</code>, and the rows stay.</p>
+<pre data-language="jsx">import { eq, findProblems } from "@tanstack/db"
+import { useLiveQuery } from "@tanstack/react-db"
+
+function TaskList() {
+  const {
+    data,
+    isLoading,
+    isLoadingError,
+    isCrashed,
+    isSyncError,
+    health,
+    collection,
+  } = useLiveQuery((q) =&gt;
+    q
+      .from({ task: taskCollection })
+      .join({ user: userCollection }, ({ task, user }) =&gt;
+        eq(task.assigneeId, user.id)
+      )
+  )
+
+  if (isLoading) return &lt;Spinner /&gt;
+  if (isLoadingError) return &lt;LoadFailed onRetry={() =&gt; collection.reload()} /&gt;
+  if (isCrashed) return &lt;StorageBroken /&gt;
+
+  return (
+    &lt;&gt;
+      {isSyncError &amp;&amp; (
+        &lt;SyncBanner health={health} onReload={() =&gt; collection.reload()} /&gt;
+      )}
+      {data.map((row) =&gt; (
+        &lt;TaskRow key={row.task.id} {...row} /&gt;
+      ))}
+    &lt;/&gt;
+  )
+}</pre>
+<h3 id="status">Status</h3>
+<table>
+<thead><tr>
+<th><code>status</code></th>
+<th>Flag</th>
+<th>Meaning</th>
+<th>What the app does</th>
+</tr></thead>
+<tbody>
+<tr>
+<td><code>idle</code></td>
+<td><code>isIdle</code></td>
+<td>Sync has not started.</td>
+<td>Nothing yet.</td>
+</tr>
+<tr>
+<td><code>loading</code></td>
+<td><code>isLoading</code></td>
+<td>The first data is on its way.</td>
+<td>Show a placeholder.</td>
+</tr>
+<tr>
+<td><code>ready</code></td>
+<td><code>isReady</code></td>
+<td>The data can be shown.</td>
+<td>Show it. Check <code>isSyncError</code> for a banner.</td>
+</tr>
+<tr>
+<td><code>error</code></td>
+<td><code>isLoadingError</code></td>
+<td>The first load failed. There is nothing to show.</td>
+<td>Show a failure screen and offer <code>reload()</code>.</td>
+</tr>
+<tr>
+<td><code>crashed</code></td>
+<td><code>isCrashed</code></td>
+<td>Local storage broke. Nothing recovers it in place.</td>
+<td>Clean it up with its dependents and start it again (see <a href="#when-a-collection-crashes">When a Collection crashes</a>).</td>
+</tr>
+<tr>
+<td><code>cleaned-up</code></td>
+<td><code>isCleanedUp</code></td>
+<td>The Collection was cleaned up.</td>
+<td>Nothing.</td>
+</tr>
+</tbody>
+</table>
+<p>Two rules make <code>status</code> predictable:</p>
+<ul>
+<li>
+<strong>After a query has shown data, only a crash changes its status.</strong> A dropped connection, a failed refetch, or a backend that stops answering appears in <code>health</code>. <code>isLoadingError</code> therefore always means "nothing to show yet".</li>
+<li>
+<strong>A query takes the worst status of its sources until it is ready.</strong> If any source fails its first load, the query's status is <code>error</code>, and <code>preload()</code> rejects with the cause.</li>
+</ul>
+<p><code>isError</code> is removed. Use <code>isLoadingError</code> and <code>isCrashed</code>, which need different handling.</p>
+<h3 id="sync-errors-the-health-tree">Sync errors: the <code>health</code> tree</h3>
+<p><code>health</code> has one node for the query itself and one for each source in the query, in query order. The tree's shape is fixed by the query, so you can render, log, or send it to monitoring. A disabled query has no query definition, so its <code>health</code> is <code>undefined</code>.</p>
+<pre data-language="typescript">{
+  alias: "root", kind: "live-query", status: "ready", hasErrors: true,
+  failureReason: null, error: null, reloading: false,
+  sources: [
+    { alias: "task", kind: "source", status: "ready", hasErrors: false,
+      failureReason: null, error: null, reloading: false, sources: [] },
+    { alias: "user", kind: "source", status: "ready", hasErrors: true,
+      failureReason: { name: "FetchError", message: "Network request failed", at: 1760342400000,
+        errors: [{ name: "FetchError", message: "Network request failed", at: 1760342400000 }] },
+      error: null, reloading: false, sources: [] },
+  ],
+}</pre>
+<p>A node can show one of two problems. They follow TanStack Query's <code>failureReason</code> and <code>error</code>:</p>
+<table>
+<thead><tr>
+<th>Field</th>
+<th>Meaning</th>
+<th>What the app does</th>
+</tr></thead>
+<tbody>
+<tr>
+<td><code>failureReason</code></td>
+<td>Something went wrong, and the sync adapter is still trying. It clears by itself when sync works again.</td>
+<td>Show "Reconnecting…" or nothing. Wait.</td>
+</tr>
+<tr>
+<td><code>error</code></td>
+<td>The sync adapter stopped, or the first load failed. The rows from this source stay but no longer update.</td>
+<td>Show "Updates stopped" and offer <code>reload()</code>.</td>
+</tr>
+</tbody>
+</table>
+<p><code>isSyncError</code> is <code>true</code> when the query is <code>ready</code> and any node has a <code>failureReason</code> or an <code>error</code>. <code>hasErrors</code> on a node says whether that node or any node below it has one.</p>
+<p>Each problem is <code>{ name, message, code?, at, cause, errors }</code>. <code>cause</code> holds the exact value the adapter reported, for example the <code>Response</code> or the error your <code>queryFn</code> threw. Every other field is plain JSON. The problem's own fields are its newest failure; <code>errors</code> lists every failure of the problem, oldest first (see <a href="#every-failure-of-a-problem">Every failure of a problem</a>). A node keeps its object identity until something in its part of the tree changes, so <code>===</code> and <code>useMemo</code> work on it. Server-side rendering does not transfer <code>health</code>; the client builds its own tree from its own sync.</p>
+<p><code>failureReason</code> says that the adapter is trying, not that trying will help. An expired token gives a <code>failureReason</code> on every refetch until the user signs in. Use <code>code</code> or <code>cause</code> for cases like this:</p>
+<pre data-language="jsx">import { findProblems, type HealthNode } from "@tanstack/db"
+
+function SyncBanner({
+  health,
+  onReload,
+}: {
+  health: HealthNode
+  onReload: () =&gt; void
+}) {
+  const [first] = findProblems(health) // nodes with a problem, in query order
+  if (first?.failureReason?.code === "401") return &lt;SignInAgain /&gt;
+  if (first?.error) return &lt;UpdatesStopped onReload={onReload} /&gt;
+  return &lt;Reconnecting /&gt;
+}</pre>
+<p><code>findProblems(health)</code> walks the tree and returns every node that has a problem of its own, in query order. Use it for the message on a failure screen too: when <code>isLoadingError</code> is true, the first node it returns holds the first load failure in its <code>error</code>.</p>
+<p>A Collection used twice in one query, for example in a self-join, has one node per alias. An include has one node, which shows the include's source; its per-row child Collections are not in the tree. A nested live query's node carries its own sources.</p>
+<h4 id="every-failure-of-a-problem">Every failure of a problem</h4>
+<p>A problem can have more than one failure. Its <code>message</code>, <code>cause</code>, and <code>at</code> are the newest failure's, so code that reads only those keeps working. <code>errors</code> lists each failure, oldest first, as <code>{ name, message, code?, at, cause }</code>:</p>
+<ul>
+<li>A source's <code>failureReason</code> lists each <code>reportError()</code> of the sync run since it began, for example each failed refetch of a query Collection. One error value is one failure: a value that is already listed keeps its place and its <code>at</code>. <code>reportHealthy(error)</code> removes that value's failure, for example when one of several failing queries recovers, and the other failures stay. <code>reportHealthy()</code> ends the list, and a <code>reload()</code> whose new sync run reports starts a new list.</li>
+<li>An <code>error</code> from <code>fail()</code>, a failed first load, or a crash has one failure.</li>
+<li>A query's own <code>error</code> lists every failed request for more data that is still failing. A request that loads, or that the query no longer needs, leaves the list. Two requests that fail with the same error are one entry. When a source's reload cannot load the query's data again, the list has every load that failed.</li>
+</ul>
+<p>Adding or removing a failure is a change: the node is a new object and <code>health:change</code> fires.</p>
+<pre data-language="jsx">function RetryLog({ health }: { health: HealthNode }) {
+  const problem = health.sources[0]?.failureReason
+  if (!problem) return null
+  return (
+    &lt;details&gt;
+      &lt;summary&gt;
+        Reconnecting: {problem.message} ({problem.errors.length} failures)
+      &lt;/summary&gt;
+      &lt;ul&gt;
+        {problem.errors.map((failure, index) =&gt; (
+          &lt;li key={index}&gt;{failure.message}&lt;/li&gt;
+        ))}
+      &lt;/ul&gt;
+    &lt;/details&gt;
+  )
+}</pre>
+<h3 id="collections-without-a-live-query">Collections without a live query</h3>
+<p>Every Collection has the same surface, so code that uses a Collection directly does not need a live query:</p>
+<pre data-language="typescript">todos.status // 'loading' | 'ready' | 'error' | 'crashed' | ...
+todos.health // one node: { status, failureReason, error, reloading, ... }
+todos.on("health:change", ({ collection }) =&gt; report(collection.health))
+await todos.reload()</pre>
+<p>A live query is a Collection too; its <code>health</code> is the whole tree.</p>
+<h3 id="failed-requests-for-more-data">Failed requests for more data</h3>
+<p>After a query is ready it can ask for more data: the next page of an infinite query, or rows for a newly joined key. When that request fails, the query's own node (<code>root</code>) shows an <code>error</code>. The sources stay healthy and the rows already shown stay. The error clears when the data loads, or when the query no longer needs it, for example after the user scrolls back. When several requests fail, the node shows the newest, and its <code>errors</code> lists every request still failing. A request that TanStack DB cancels, for example because the window moved on, is over: its late result changes nothing. When a source's reload or truncate loads the query's data again, that replay decides the query's failed requests: its success clears them all, and its failure replaces them with the replay's own failures.</p>
+<pre data-language="jsx">const { data, health, fetchNextPage } = useLiveInfiniteQuery(
+  (q) =&gt;
+    q
+      .from({ post: postCollection })
+      .orderBy(({ post }) =&gt; post.createdAt, "desc"),
+  { pageSize: 20 }
+)
+
+{
+  health?.error &amp;&amp; (
+    &lt;button onClick={() =&gt; fetchNextPage()}&gt;Retry loading more&lt;/button&gt;
+  )
+}</pre>
+<h3 id="reloading">Reloading</h3>
+<p><code>collection.reload()</code> starts a new sync run for a Collection. Nothing visible changes until the reload completes.</p>
+<ul>
+<li>The current rows, <code>status</code>, and any <code>error</code> stay on screen. The node shows <code>reloading: true</code>.</li>
+<li>The new run's writes apply on the rows the Collection keeps. The new run replaces every row only with a snapshot, a transaction its sync adapter begins with <code>begin({ snapshot: true })</code>, or with the adapter's own <code>truncate()</code>. Then the new rows replace the old rows in one change.</li>
+<li>The reload completes when that replacement applies, or when the new run calls <code>markReady()</code>. A reload without a snapshot keeps the rows. At completion the node drops the old run's problems. A Collection in <code>error</code> becomes <code>ready</code> when the new run calls <code>markReady()</code>.</li>
+<li>If the new run fails, the old rows and status stay, the node shows the new <code>error</code>, and the <code>reload()</code> promise rejects.</li>
+<li>A reload keeps every row its new run does not rewrite. Core never deletes rows on its own after a reload: a row the backend deleted goes when the sync adapter sends a snapshot, a <code>delete</code>, or its own cleanup of that row (<a href="https://github.com/TanStack/db/issues/2269" target="_blank" rel="noopener">#2269</a>).</li>
+<li>A live query's own reload keeps its rows and its window (the offset and limit it settled on) until its new run has a complete result, then shows that result in one change.</li>
+<li>During a reload, <code>health</code> shows the new run's own problems as they happen: a failure it reports shows at once, and its recovery clears the old failure reason.</li>
+</ul>
+<p>On a live query, <code>reload()</code> reloads each of its sources that has an <code>error</code>, then the query itself if its own node has an <code>error</code>: its first load failed, or a request for more data failed. To reload one source instead, call <code>reload()</code> on that source's Collection; a query in <code>error</code> stays there until its own <code>reload()</code>. A source's reload also loads the query's data again, so it clears all of the query's failed requests when that replay succeeds.</p>
+<pre data-language="typescript">// Retry a failed first load every 30 seconds until the backend is back.
+useEffect(() =&gt; {
+  if (!isLoadingError) return
+  const id = setInterval(() =&gt; collection.reload().catch(() =&gt; {}), 30_000)
+  return () =&gt; clearInterval(id)
+}, [isLoadingError, collection])</pre>
+<p>Calling <code>reload()</code> while a reload is in flight returns the same promise. On a <code>crashed</code> Collection it rejects with <code>CollectionReloadCrashedError</code>.</p>
+<p>Use <code>reload()</code> for retries the user or the app decides on. Retries inside one attempt belong to the sync adapter: for example, set <code>retry</code> on a Query Collection, so a short outage never reaches <code>isLoadingError</code>.</p>
+<h3 id="when-a-collection-crashes">When a Collection crashes</h3>
+<p>A Collection crashes when its local storage can no longer serve reads or accept writes:</p>
+<ul>
+<li>its IndexedDB connection closed (for example after a <code>versionchange</code> from another tab);</li>
+<li>a local SQLite persistence write or restore failed;</li>
+<li>its sync function threw, or an internal invariant failed.</li>
+</ul>
+<p>The Collection moves to <code>crashed</code>, and so does every live query and Effect over it, even after they were ready. A crash cannot be recovered in place: nothing restarts it, and <code>reload()</code> rejects. To recover, clean up the Collection together with everything that reads from it. Cleanup discards all of its state, so the next <code>preload()</code> or subscriber starts it fresh, as a new Collection would. If the cause remains, for example a bug in the sync function, the fresh start crashes again.</p>
+<pre data-language="typescript">console.log(todos.subscribers) // live queries, Effects, and raw subscriptions
+await todos.cleanup({ dependents: true })
+await todos.preload() // a fresh start; mount the queries again</pre>
+<h3 id="cleaning-up-a-collection">Cleaning up a Collection</h3>
+<p><code>cleanup()</code> rejects with <code>CollectionHasSubscribersError</code> while a live query with subscribers or an Effect still reads the Collection, because those readers would lose their data. Unmount the components that read it first, or pass <code>{ dependents: true }</code> to end its live queries and Effects first. Raw <code>subscribeChanges()</code> subscriptions do not block cleanup and are not ended by it. <code>collection.subscribers</code> lists every dependent with its <code>kind</code>. Collections that nothing reads are cleaned up automatically after <code>gcTime</code>.</p>
+<h3 id="persisted-collections">Persisted Collections</h3>
+<p>A persisted Collection restores its rows from local storage before the remote syncs. By default it becomes <code>ready</code> only through its sync adapter. With <code>initialRender: { strategy: "network-first", networkTimeoutMs }</code>, restored rows make it <code>ready</code> once the deadline passes or the remote fails its first load. An empty restore keeps it <code>loading</code>, and a failed restore crashes it. See <a href="sqlite-persistence.html#render-after-sqlite-restore">Render after SQLite restore</a>.</p>
+<p>Only a local storage failure crashes a persisted Collection. A remote subset request that the persistence layer makes for the sync adapter can also fail: acquiring, releasing, refreshing, or reacquiring a subset through the coordinator. The source keeps syncing, so on a <code>ready</code> Collection the failure shows as <code>health.failureReason</code>, and the status and rows do not change. The next remote request that succeeds clears those failures. Before the first ready it is only logged, and a load that waited on the request rejects with its error. An <code>unloadSubset</code> that throws or rejects is reported uncaught, as it is without persistence. After <code>reload()</code>, a late failure of the retired sync run's requests does not reach the new run.</p>
+<h3 id="effects">Effects</h3>
+<p>An Effect ends when a source it reads fails its first load or crashes, or when a load it needs fails; it calls <code>onSourceError(error)</code>. After its initial load, a sync problem on a source calls <code>onHealthChange(health)</code> with the same tree a live query returns, and the Effect keeps running.</p>
+<pre data-language="typescript">createEffect({
+  query: (q) =&gt; q.from({ order: orders }),
+  onBatch: (events) =&gt; {
+    /* ... */
+  },
+  onHealthChange: (health) =&gt; {
+    if (health.hasErrors) pauseAutomations()
+    else resumeAutomations()
+  },
+})</pre>
+<h3 id="using-suspense-and-error-boundaries-react">Using Suspense and Error Boundaries (React)</h3>
+<p><code>useLiveSuspenseQuery</code> suspends while <code>loading</code> and throws an Error to the nearest error boundary for <code>error</code>. The Error is the first load's cause when that cause is an Error. Otherwise it is an Error with the problem's message (<code>health.error.message</code>) whose <code>cause</code> holds the value the sync adapter reported. It throws for <code>crashed</code> at any time, by the same rule. Sync problems after the first data never reach the boundary; read <code>health</code> from the hook, as in TanStack Query.</p>
+<pre data-language="jsx">import { useLiveSuspenseQuery } from "@tanstack/react-db"
+import { Suspense } from "react"
+import { ErrorBoundary } from "react-error-boundary"
+
+const TodoList = () =&gt; {
+  const { data, health } = useLiveSuspenseQuery((query) =&gt;
+    query.from({ todos: todoCollection })
+  )
+
+  // data is always defined here, so any problem in the tree is a sync problem
+  return (
+    &lt;&gt;
+      {health?.hasErrors &amp;&amp; &lt;div&gt;Todos may be out of date.&lt;/div&gt;}
+      {data.map((todo) =&gt; (
+        &lt;div key={todo.id}&gt;{todo.text}&lt;/div&gt;
+      ))}
+    &lt;/&gt;
+  )
+}
+
+const App = () =&gt; (
+  &lt;ErrorBoundary fallback={&lt;div&gt;Failed to load todos&lt;/div&gt;}&gt;
+    &lt;Suspense fallback={&lt;div&gt;Loading...&lt;/div&gt;}&gt;
+      &lt;TodoList /&gt;
+    &lt;/Suspense&gt;
+  &lt;/ErrorBoundary&gt;
+)</pre>
+<p>See the <a href="live-queries.html#using-with-react-suspense">React Suspense section in Live Queries</a> for more details.</p>
+<h3 id="for-sync-adapter-authors">For sync adapter authors</h3>
+<p>A sync adapter reports failures with three calls:</p>
+<table>
+<thead><tr>
+<th>Call</th>
+<th>Meaning</th>
+<th>Effect</th>
+</tr></thead>
+<tbody>
+<tr>
+<td><code>reportError(error)</code></td>
+<td>Something went wrong; I am still trying.</td>
+<td>Sets <code>failureReason</code> and adds the failure to its <code>errors</code>. An <code>error</code> value that is already listed changes nothing. Only after the first ready.</td>
+</tr>
+<tr>
+<td><code>fail(error)</code></td>
+<td>I stopped.</td>
+<td>Before the first ready: <code>status: 'error'</code>. After: the node's <code>error</code>; the rows stay.</td>
+</tr>
+<tr>
+<td><code>reportHealthy()</code></td>
+<td>Sync works again.</td>
+<td>Clears <code>failureReason</code>. Only after the first ready.</td>
+</tr>
+<tr>
+<td><code>reportHealthy(error)</code></td>
+<td>This part works again.</td>
+<td>Removes the failure whose cause is <code>error</code> from <code>errors</code>. <code>failureReason</code> clears when no failure is left. Only after the first ready.</td>
+</tr>
+</tbody>
+</table>
+<pre data-language="typescript">sync: ({ begin, write, commit, markReady, reportError, fail, reportHealthy }) =&gt; {
+  let ready = false
+  const stream = connect({
+    onData: (changes) =&gt; {
+      // The run's first batch is all of its rows: a snapshot replaces
+      // the rows that a reload keeps. Each later batch carries the
+      // stream's own change types, so a held row gets an update.
+      begin(ready ? undefined : { snapshot: true })
+      changes.forEach(({ type, value }) =&gt; write({ type, value }))
+      commit()
+      if (ready) reportHealthy()
+      else markReady()
+      ready = true
+    },
+    onError: (error, { willRetry }) =&gt; {
+      if (!willRetry) fail(error)
+      else if (ready) reportError(error)
+    },
+  })
+  return () =&gt; stream.close()
+}</pre>
+<ul>
+<li>Retry inside the first load before calling <code>fail</code>. While you retry before the first ready, call nothing; the Collection stays <code>loading</code>.</li>
+<li>These calls follow the Collection's state machine, and a call that does not fit it throws: <code>reportError</code> or <code>reportHealthy</code> before the first ready, or after <code>fail</code>. <code>markReady</code> after the run is ready, or after its <code>fail</code>, does nothing. Calls after a crash do nothing. <code>reportHealthy</code> when nothing is wrong changes nothing, so you can call it after every commit.</li>
+<li>When several parts of your source can fail at the same time, such as separate requests, report each part's own error and call <code>reportHealthy(error)</code> with that error when the part recovers. The other failures stay listed. <code>reportHealthy(error)</code> for an error that is not listed changes nothing.</li>
+<li>An <code>error</code> from <code>fail</code> clears only through <code>reload()</code>, which calls your <code>sync</code> function again for a new run.</li>
+<li>Keep the run's readiness in your <code>sync</code> function, as <code>ready</code> above does. Do not read <code>collection.status</code> to learn whether this run is ready: during a reload it still shows the previous run's status.</li>
+<li>During a reload, your <code>sync</code> function runs again while the Collection still holds the previous run's rows. Send the new run's full state as one snapshot (<code>begin({ snapshot: true })</code>), or write against the kept rows: <code>update</code> a row the Collection holds, <code>delete</code> a row that is gone, then call <code>markReady()</code>. Your adapter has four obligations during a reload (<a href="https://github.com/TanStack/db/issues/2269" target="_blank" rel="noopener">#2269</a>):<ul>
+<li>Never <code>insert</code> a key the Collection holds: write <code>update</code> for it. An <code>insert</code> of a held key with a different value throws <code>DuplicateKeySyncError</code>, during a reload as at any time, also for a replayed <code>loadSubset</code> that lands after the reload completed.</li>
+<li>Remove the rows the backend deleted yourself. Core does not delete kept rows after a reload. An on-demand Collection's <code>loadSubset</code> result is partial, so never mark it as a snapshot; delete a row from your stream, or through the row ownership your adapter keeps.</li>
+<li>Honor the <code>loadSubset</code> signal. When it aborts, the load is over for core: stop the fetch and write no rows for it. Core ignores a later resolve or reject of that load.</li>
+<li>A <code>loadSubset</code> that throws synchronously fails the load exactly as one that returns a rejected promise.</li>
+</ul>
+</li>
+</ul>
+<h3 id="migrating">Migrating</h3>
+<p>If you're upgrading from 0.9.2 to the 1.0 RC, update your error handling as shown below. For the other breaking changes, see <a href="migrate-to-1-0-rc.html">Migrating to the 1.0 RC</a>.</p>
+<table>
+<thead><tr>
+<th>Before</th>
+<th>After</th>
+</tr></thead>
+<tbody>
+<tr>
+<td><code>isError</code></td>
+<td>
+<code>isLoadingError</code> (first load failed) or <code>isCrashed</code> (storage broke)</td>
+</tr>
+<tr>
+<td>
+<code>status: 'error'</code> after a crash</td>
+<td><code>status: 'crashed'</code></td>
+</tr>
+<tr>
+<td><code>markError(error)</code></td>
+<td><code>fail(error)</code></td>
+</tr>
+<tr>
+<td>
+<code>cleanup()</code> then <code>preload()</code> to recover</td>
+<td><code>reload()</code></td>
+</tr>
+<tr>
+<td>
+<code>cleanup()</code> with live queries mounted</td>
+<td>rejects; unmount first or <code>cleanup({ dependents: true })</code>
+</td>
+</tr>
+<tr>
+<td>query-db <code>utils.lastError</code>, <code>isError</code>, <code>errorCount</code>, <code>clearError()</code>
+</td>
+<td>
+<code>health</code>, <code>reload()</code>
+</td>
+</tr>
+</tbody>
+</table>
+<h2 id="transaction-error-handling">Transaction Error Handling</h2>
+<p>When mutations fail, TanStack DB automatically rolls back optimistic updates:</p>
+<pre data-language="typescript">const todoCollection = createCollection(
+  queryCollectionOptions&lt;{ id: string; text: string; completed: boolean }&gt;({
+  queryKey: ["todos"],
+  queryClient,
+  queryFn: fetchTodos,
+  getKey: (todo) =&gt; todo.id,
+  id: "todos",
+  onInsert: async ({ transaction, collection }) =&gt; {
+    const response = await fetch("/api/todos", {
+      method: "POST",
+      body: JSON.stringify(transaction.mutations[0].modified),
+    })
+    
+    if (!response.ok) {
+      // Throwing an error will rollback the optimistic state
+      throw new Error(`HTTP Error: ${response.status}`)
+    }
+
+    await collection.utils.refetch()
+  },
+}))
+
+// Usage - optimistic update will be rolled back if the mutation fails
+try {
+  const tx = todoCollection.insert({
+    id: "1",
+    text: "New todo",
+    completed: false,
+  })
+  
+  await tx.when('settled')
+} catch (error) {
+  // The optimistic update has been automatically rolled back
+  console.error("Failed to create todo:", error)
+}</pre>
+<h3 id="transaction-states-and-error-information">Transaction States and Error Information</h3>
+<p>Transactions have the following states:</p>
+<ul>
+<li>
+<code>pending</code> - Transaction is being processed</li>
+<li>
+<code>persisting</code> - Currently executing the mutation function</li>
+<li>
+<code>completed</code> - Transaction completed successfully</li>
+<li>
+<code>failed</code> - Transaction failed and was rolled back</li>
+</ul>
+<p>Access transaction error information from collection operations:</p>
+<pre data-language="typescript">const todoCollection = createCollection({
+  id: "todos",
+  onUpdate: async ({ transaction }) =&gt; {
+    const response = await fetch(`/api/todos/${transaction.mutations[0].key}`, {
+      method: "PUT",
+      body: JSON.stringify(transaction.mutations[0].modified),
+    })
+    
+    if (!response.ok) {
+      throw new Error(`Update failed: ${response.status}`)
+    }
+  },
+})
+
+try {
+  const tx = await todoCollection.update("todo-1", (draft) =&gt; {
+    draft.completed = true
+  })
+  
+  await tx.when('settled')
+} catch (error) {
+  // Transaction has been rolled back
+  console.log(tx.state) // "failed"
+  console.log(tx.error) // { message: "Update failed: 500", error: Error }
+}</pre>
+<p>Or with manual transaction creation:</p>
+<pre data-language="typescript">const tx = createTransaction({
+  mutationFn: async ({ transaction }) =&gt; {
+    throw new Error("API failed")
+  }
+})
+
+tx.mutate(() =&gt; {
+  collection.insert({ id: "1", text: "Item" })
+})
+
+try {
+  await tx.commit()
+} catch (error) {
+  // Transaction has been rolled back
+  console.log(tx.state) // "failed"
+  console.log(tx.error) // { message: "API failed", error: Error }
+}</pre>
+<p>Explicit cancellation is different from a mutation failure. If you call <code>tx.rollback()</code> while <code>mutationFn</code> is pending, the rollback settles <code>tx.when('settled')</code> as rejected. A later result or rejection from that mutation function is ignored: the outstanding <code>commit()</code> call resolves and <code>tx.error</code> is not populated by that late rejection. Observe <code>tx.when('settled')</code> when you need the transaction's outcome, including explicit cancellation.</p>
+<p>After the mutation function succeeds, a publication listener can still throw while the completed transaction updates its collections. In that case <code>commit()</code> rejects with the listener error, but <code>tx.when('settled')</code> resolves and the transaction remains completed. This is not a persistence failure.</p>
+<h2 id="collection-operation-errors">Collection Operation Errors</h2>
+<h3 id="invalid-collection-state">Invalid Collection State</h3>
+<p>A Collection whose first load failed (status <code>error</code>) or that crashed (status <code>crashed</code>) rejects writes with <code>CollectionInErrorStateError</code>. Recover by status:</p>
+<ul>
+<li>
+<code>error</code>: call <code>reload()</code>. It starts a new sync run, and live queries over the Collection follow it. See <a href="#reloading">Reloading</a>.</li>
+<li>
+<code>crashed</code>: a crash cannot be recovered in place, and <code>reload()</code> rejects. Clean up the Collection together with everything that reads from it, then start it again. Plain <code>cleanup()</code> rejects with <code>CollectionHasSubscribersError</code> while a live query or an Effect reads the Collection. See <a href="#when-a-collection-crashes">When a Collection crashes</a>.</li>
+</ul>
+<pre data-language="typescript">import { CollectionInErrorStateError } from "@tanstack/db"
+
+try {
+  todoCollection.insert(newTodo)
+} catch (error) {
+  if (error instanceof CollectionInErrorStateError) {
+    if (todoCollection.status === "crashed") {
+      // Ends its live queries and Effects first; mount them again afterward.
+      await todoCollection.cleanup({ dependents: true })
+      await todoCollection.preload() // a fresh start
+    } else {
+      await todoCollection.reload() // the first load failed: try again
+    }
+
+    // Now retry the operation
+    todoCollection.insert(newTodo)
+  }
+}</pre>
+<h3 id="missing-mutation-handlers">Missing Mutation Handlers</h3>
+<p>Direct mutations require handlers to be configured:</p>
+<pre data-language="typescript">const todoCollection = createCollection({
+  id: "todos",
+  getKey: (todo) =&gt; todo.id,
+  // Missing onInsert handler
+})
+
+// This will throw an error
+todoCollection.insert(newTodo)
+// Error: Collection.insert called directly (not within an explicit transaction) but no 'onInsert' handler is configured</pre>
+<h3 id="insert-operation-errors">Insert Operation Errors</h3>
+<h4 id="duplicatekeyerror">DuplicateKeyError</h4>
+<p>Thrown when inserting items with existing keys:</p>
+<pre data-language="typescript">import { DuplicateKeyError } from "@tanstack/db"
+
+try {
+  todoCollection.insert({ id: "existing-id", text: "Todo" })
+} catch (error) {
+  if (error instanceof DuplicateKeyError) {
+    console.log(`Duplicate key: ${error.message}`)
+    // Consider using update() instead, or check if item exists first
+  }
+}</pre>
+<h4 id="undefinedkeyerror">UndefinedKeyError</h4>
+<p>Thrown when an object is created without a defined key:</p>
+<pre data-language="typescript">import { UndefinedKeyError } from "@tanstack/db"
+
+const collection = createCollection({
+  id: "todos",
+  getKey: (item) =&gt; item.id,
+})
+
+try {
+  collection.insert({ text: "Todo" }) // Missing 'id' field
+} catch (error) {
+  if (error instanceof UndefinedKeyError) {
+    console.log("Item is missing required key field")
+    // Ensure your items have the key field defined by getKey
+  }
+}</pre>
+<h3 id="update-operation-errors">Update Operation Errors</h3>
+<h4 id="updatekeynotfounderror">UpdateKeyNotFoundError</h4>
+<p>Thrown when trying to update a key that doesn't exist in the collection:</p>
+<pre data-language="typescript">import { UpdateKeyNotFoundError } from "@tanstack/db"
+
+try {
+  todoCollection.update("nonexistent-key", draft =&gt; {
+    draft.completed = true
+  })
+} catch (error) {
+  if (error instanceof UpdateKeyNotFoundError) {
+    console.log("Key not found - item may have been deleted")
+    // Consider using insert() if the item doesn't exist
+  }
+}</pre>
+<h4 id="keyupdatenotallowederror">KeyUpdateNotAllowedError</h4>
+<p>Thrown when attempting to change an item's key (not allowed - delete and re-insert instead):</p>
+<pre data-language="typescript">import { KeyUpdateNotAllowedError } from "@tanstack/db"
+
+try {
+  todoCollection.update("todo-1", draft =&gt; {
+    draft.id = "todo-2" // Not allowed!
+  })
+} catch (error) {
+  if (error instanceof KeyUpdateNotAllowedError) {
+    console.log("Cannot change item keys")
+    // Instead, delete the old item and insert a new one
+  }
+}</pre>
+<h3 id="delete-operation-errors">Delete Operation Errors</h3>
+<h4 id="deletekeynotfounderror">DeleteKeyNotFoundError</h4>
+<p>Thrown when trying to delete a key that doesn't exist:</p>
+<pre data-language="typescript">import { DeleteKeyNotFoundError } from "@tanstack/db"
+
+try {
+  todoCollection.delete("nonexistent-key")
+} catch (error) {
+  if (error instanceof DeleteKeyNotFoundError) {
+    console.log("Key not found - item may have already been deleted")
+    // This may be acceptable in some scenarios (idempotent deletes)
+  }
+}</pre>
+<h2 id="sync-error-handling">Sync Error Handling</h2>
+<h3 id="query-collection-sync-errors">Query Collection Sync Errors</h3>
+<p>Query collections distinguish an initial load failure from a later refetch failure:</p>
+<pre data-language="typescript">import { createCollection } from "@tanstack/db"
+import { queryCollectionOptions } from "@tanstack/query-db-collection"
+
+const todoCollection = createCollection(
+  queryCollectionOptions&lt;{ id: string; text: string; completed: boolean }&gt;({
+    queryKey: ["todos"],
+    queryFn: async () =&gt; {
+      const response = await fetch("/api/todos")
+      if (!response.ok) {
+        throw new Error(`Failed to fetch: ${response.status}`)
+      }
+      return response.json()
+    },
+    queryClient,
+    getKey: (item) =&gt; item.id,
+    schema: todoSchema,
+    // Standard TanStack Query error handling options
+    retry: 3,
+    retryDelay: (attemptIndex) =&gt; Math.min(1000 * 2 ** attemptIndex, 30000),
+  })
+)</pre>
+<p>When sync errors occur:</p>
+<ul>
+<li>Error is logged to console: <code>[QueryCollection] Error observing query...</code>
+</li>
+<li>A failure before the first successful result fails the first load: the status is <code>error</code>, and readiness waits such as <code>preload()</code> and <code>toArrayWhenReady()</code> reject with the cause</li>
+<li>A later refetch failure keeps the Collection <code>ready</code> with its cached data and sets the source node's <code>failureReason</code>, because TanStack Query fetches again</li>
+<li>A later successful refetch clears the <code>failureReason</code>
+</li>
+<li>To retry a failed first load, call <code>collection.reload()</code>
+</li>
+</ul>
+<h3 id="sync-write-errors">Sync Write Errors</h3>
+<p>Sync functions must handle their own errors during write operations:</p>
+<pre data-language="typescript">const collection = createCollection({
+  id: "todos",
+  sync: {
+    sync: ({ begin, write, commit }) =&gt; {
+      begin()
+      
+      try {
+        // Will throw if key already exists
+        write({ type: "insert", value: { id: "existing-id", text: "Todo" } })
+      } catch (error) {
+        // Error: Cannot insert document with key "existing-id" from sync because it already exists
+      }
+      
+      commit()
+    }
+  }
+})</pre>
+<h3 id="cleanup-error-handling">Cleanup Error Handling</h3>
+<p>Cleanup errors are isolated to prevent blocking the cleanup process:</p>
+<pre data-language="typescript">const collection = createCollection({
+  id: "todos",
+  sync: {
+    sync: ({ begin, commit }) =&gt; {
+      begin()
+      commit()
+      
+      // Return a cleanup function
+      return () =&gt; {
+        // If this throws, the error is re-thrown in a microtask
+        // but cleanup continues successfully
+        throw new Error("Sync cleanup failed")
+      }
+    },
+  },
+})
+
+// Cleanup completes even if the sync cleanup function throws
+await collection.cleanup() // Resolves successfully
+// Error is re-thrown asynchronously via queueMicrotask</pre>
+<h2 id="error-recovery-patterns">Error Recovery Patterns</h2>
+<h3 id="reload-or-recreate">Reload or Recreate</h3>
+<p>To retry a failed first load or a stopped sync, call <code>reload()</code> on the Collection or on the live query that reads it. See <a href="#reloading">Reloading</a>. A crashed Collection cannot reload; clean it up with <code>{ dependents: true }</code> and start it again. See <a href="#when-a-collection-crashes">When a Collection crashes</a>.</p>
+<h3 id="graceful-degradation">Graceful Degradation</h3>
+<p>After the first ready, Collections keep working with their rows when sync fails. The health tree tells you which source has the problem and whether its sync adapter is still trying:</p>
+<pre data-language="jsx">import { findProblems } from "@tanstack/db"
+import { useLiveQuery } from "@tanstack/react-db"
+
+const TodoApp = () =&gt; {
+  const { data, health, collection } = useLiveQuery((query) =&gt;
+    query.from({ todos: todoCollection })
+  )
+  const [problem] = health ? findProblems(health) : []
+
+  return (
+    &lt;div&gt;
+      {problem?.error &amp;&amp; (
+        &lt;div&gt;
+          Sync stopped.{" "}
+          &lt;button onClick={() =&gt; collection.reload()}&gt;Reload&lt;/button&gt;
+        &lt;/div&gt;
+      )}
+      {problem?.failureReason &amp;&amp; &lt;div&gt;Reconnecting. Showing saved data.&lt;/div&gt;}
+      {data.map((todo) =&gt; &lt;TodoItem key={todo.id} todo={todo} /&gt;)}
+    &lt;/div&gt;
+  )
+}</pre>
+<h3 id="transaction-rollback-cascading">Transaction Rollback Cascading</h3>
+<p>When a transaction fails, conflicting transactions are automatically rolled back:</p>
+<pre data-language="typescript">const tx1 = createTransaction({ mutationFn: async () =&gt; {} })
+const tx2 = createTransaction({ mutationFn: async () =&gt; {} })
+
+tx1.mutate(() =&gt; collection.update("1", draft =&gt; { draft.value = "A" }))
+tx2.mutate(() =&gt; collection.update("1", draft =&gt; { draft.value = "B" })) // Same item
+
+// Rolling back tx1 will also rollback tx2 due to conflict
+tx1.rollback() // tx2 is automatically rolled back</pre>
+<h3 id="transaction-lifecycle-errors">Transaction Lifecycle Errors</h3>
+<p>Transactions validate their state before operations to prevent misuse. Here are the specific errors you may encounter:</p>
+<h4 id="missingmutationfunctionerror">MissingMutationFunctionError</h4>
+<p>Thrown when creating a transaction without a required <code>mutationFn</code>:</p>
+<pre data-language="typescript">import { MissingMutationFunctionError } from "@tanstack/db"
+
+try {
+  const tx = createTransaction({}) // Missing mutationFn
+} catch (error) {
+  if (error instanceof MissingMutationFunctionError) {
+    console.log("mutationFn is required when creating a transaction")
+  }
+}</pre>
+<h4 id="transactionnotpendingmutateerror">TransactionNotPendingMutateError</h4>
+<p>Thrown when calling <code>mutate()</code> after a transaction is no longer pending:</p>
+<pre data-language="typescript">import { TransactionNotPendingMutateError } from "@tanstack/db"
+
+const tx = createTransaction({ mutationFn: async () =&gt; {} })
+
+await tx.commit()
+
+try {
+  tx.mutate(() =&gt; {
+    collection.insert({ id: "1", text: "Item" })
+  })
+} catch (error) {
+  if (error instanceof TransactionNotPendingMutateError) {
+    console.log("Cannot mutate - transaction is no longer pending")
+  }
+}</pre>
+<h4 id="transactionnotpendingcommiterror">TransactionNotPendingCommitError</h4>
+<p>Thrown when calling <code>commit()</code> after a transaction is no longer pending:</p>
+<pre data-language="typescript">import { TransactionNotPendingCommitError } from "@tanstack/db"
+
+const tx = createTransaction({ mutationFn: async () =&gt; {} })
+tx.mutate(() =&gt; collection.insert({ id: "1", text: "Item" }))
+
+await tx.commit()
+
+try {
+  await tx.commit() // Trying to commit again
+} catch (error) {
+  if (error instanceof TransactionNotPendingCommitError) {
+    console.log("Transaction already committed")
+  }
+}</pre>
+<h4 id="transactionalreadycompletedrollbackerror">TransactionAlreadyCompletedRollbackError</h4>
+<p>Thrown when calling <code>rollback()</code> on a transaction that's already completed:</p>
+<pre data-language="typescript">import { TransactionAlreadyCompletedRollbackError } from "@tanstack/db"
+
+const tx = createTransaction({ mutationFn: async () =&gt; {} })
+tx.mutate(() =&gt; collection.insert({ id: "1", text: "Item" }))
+
+await tx.commit()
+
+try {
+  tx.rollback() // Can't rollback after commit
+} catch (error) {
+  if (error instanceof TransactionAlreadyCompletedRollbackError) {
+    console.log("Cannot rollback - transaction already completed")
+  }
+}</pre>
+<h3 id="sync-transaction-errors">Sync Transaction Errors</h3>
+<p>When working with sync transactions, these errors can occur:</p>
+<h4 id="nopendingsynctransactionwriteerror">NoPendingSyncTransactionWriteError</h4>
+<p>Thrown when calling <code>write()</code> without an active sync transaction:</p>
+<pre data-language="typescript">const collection = createCollection({
+  id: "todos",
+  sync: {
+    sync: ({ write }) =&gt; {
+      // Calling write without begin() first
+      write({ type: "insert", value: { id: "1", text: "Todo" } })
+      // Error: No pending sync transaction to write to
+    }
+  }
+})</pre>
+<h4 id="synctransactionalreadycommittedwriteerror">SyncTransactionAlreadyCommittedWriteError</h4>
+<p>Thrown when calling <code>write()</code> after the sync transaction is already committed:</p>
+<pre data-language="typescript">const collection = createCollection({
+  id: "todos",
+  sync: {
+    sync: ({ begin, write, commit }) =&gt; {
+      begin()
+      commit()
+
+      // Trying to write after commit
+      write({ type: "insert", value: { id: "1", text: "Todo" } })
+      // Error: The pending sync transaction is already committed
+    }
+  }
+})</pre>
+<h4 id="nopendingsynctransactioncommiterror">NoPendingSyncTransactionCommitError</h4>
+<p>Thrown when calling <code>commit()</code> without an active sync transaction.</p>
+<h4 id="synctransactionalreadycommittederror">SyncTransactionAlreadyCommittedError</h4>
+<p>Thrown when calling <code>commit()</code> on a sync transaction that's already committed.</p>
+<h2 id="best-practices">Best Practices</h2>
+<ol>
+<li>
+<p><strong>Use instanceof checks</strong> - Use <code>instanceof</code> instead of string matching for error handling:</p>
+<pre data-language="typescript">// ✅ Good - type-safe error handling
+if (error instanceof SchemaValidationError) {
+  // Handle validation error
+}
+
+// ❌ Avoid - brittle string matching  
+if (error.message.includes("validation failed")) {
+  // Handle validation error
+}</pre>
+</li>
+<li><p><strong>Import specific error types</strong> - Import only the error classes you need for better tree-shaking</p></li>
+<li><p><strong>Always handle SchemaValidationError</strong> - Provide clear feedback for validation failures</p></li>
+<li><p><strong>Check both questions</strong> - Use <code>status</code> (<code>isLoading</code>, <code>isLoadingError</code>, <code>isCrashed</code>) for whether data can be shown, and <code>isSyncError</code> or <code>health</code> for whether it may be stale</p></li>
+<li><p><strong>Handle transaction promises</strong> - Always handle <code>when('settled')</code> rejections</p></li>
+</ol>
+<h2 id="example-complete-error-handling">Example: Complete Error Handling</h2>
+<pre data-language="jsx">import {
+  createCollection,
+  createLiveQueryCollection,
+  SchemaValidationError,
+  DuplicateKeyError,
+  UpdateKeyNotFoundError,
+  DeleteKeyNotFoundError,
+  TransactionNotPendingCommitError,
+  createTransaction
+} from "@tanstack/db"
+import { useLiveQuery } from "@tanstack/react-db"
+
+const todoCollection = createCollection({
+  id: "todos",
+  schema: todoSchema,
+  getKey: (todo) =&gt; todo.id,
+  onInsert: async ({ transaction }) =&gt; {
+    const response = await fetch("/api/todos", {
+      method: "POST",
+      body: JSON.stringify(transaction.mutations[0].modified),
+    })
+
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}: ${response.statusText}`)
+    }
+
+  },
+  sync: {
+    sync: ({ begin, write, commit, markReady }) =&gt; {
+      // Your sync implementation
+      begin()
+      // ... sync logic
+      commit()
+      markReady()
+    }
+  }
+})
+
+const todosQuery = createLiveQueryCollection((query) =&gt;
+  query.from({ todos: todoCollection })
+)
+
+const TodoApp = () =&gt; {
+  const { data, isLoadingError, isCrashed, isLoading, isSyncError } =
+    useLiveQuery(todosQuery)
+
+  const handleAddTodo = async (text: string) =&gt; {
+    try {
+      const tx = await todoCollection.insert({
+        id: crypto.randomUUID(),
+        text,
+        completed: false,
+      })
+      
+      // Wait for persistence
+      await tx.when('settled')
+    } catch (error) {
+      if (error instanceof SchemaValidationError) {
+        alert(`Validation error: ${error.issues[0]?.message}`)
+      } else if (error instanceof DuplicateKeyError) {
+        alert("A todo with this ID already exists")
+      } else {
+        alert(`Failed to add todo: ${String(error)}`)
+      }
+    }
+  }
+
+  const handleReload = async () =&gt; {
+    try {
+      await todosQuery.reload()
+    } catch (error) {
+      alert(`Failed to reload todos: ${String(error)}`)
+    }
+  }
+
+  if (isCrashed) {
+    return &lt;div&gt;Local storage failed. Reload the page.&lt;/div&gt;
+  }
+
+  if (isLoadingError) {
+    return (
+      &lt;div&gt;
+        &lt;div&gt;Todos could not load&lt;/div&gt;
+        &lt;button onClick={handleReload}&gt;Try again&lt;/button&gt;
+      &lt;/div&gt;
+    )
+  }
+
+  if (isLoading) {
+    return &lt;div&gt;Loading todos...&lt;/div&gt;
+  }
+
+  return (
+    &lt;div&gt;
+      {isSyncError &amp;&amp; &lt;div&gt;Todos may be out of date&lt;/div&gt;}
+      &lt;button onClick={() =&gt; handleAddTodo("New todo")}&gt;
+        Add Todo
+      &lt;/button&gt;
+      {data.map((todo) =&gt; (
+        &lt;div key={todo.id}&gt;{todo.text}&lt;/div&gt;
+      ))}
+    &lt;/div&gt;
+  )
+}</pre>
+<h2 id="see-also">See Also</h2>
+<ul>
+<li>
+<a href="../overview.html#api-reference">API Reference</a> - Detailed API documentation</li>
+<li>
+<a href="../overview.html#making-optimistic-mutations">Mutations Guide</a> - Learn about optimistic updates and rollbacks</li>
+<li>
+<a href="https://tanstack.com/query/latest/docs/react/guides/error-handling">TanStack Query Error Handling</a> - Query-specific error handling</li>
+</ul><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; 2021-present Tanner Linsley<br>Licensed under the MIT License.<br>
+    <a href="https://tanstack.com/db/latest/docs/guides/error-handling" class="_attribution-link">https://tanstack.com/db/latest/docs/guides/error-handling</a>
+  </p>
+</div>

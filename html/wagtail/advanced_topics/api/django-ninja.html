@@ -1,0 +1,142 @@
+<h1 id="api-ninja">How to set up Django Ninja</h1> <div class="versionadded"> <p><span class="versionmodified added">Added in version 8.0: </span>Wagtail’s new v3 API is based on Django Ninja and provides OpenAPI schemas.</p> </div> <p>Wagtail’s <a class="reference internal" href="v3/index.html#api-v3"><span class="std std-ref">built-in v3 API</span></a> is built on <a class="reference external" href="https://django-ninja.dev/">Django Ninja</a>, an API framework built on Python type hints and <a class="reference external" href="https://docs.pydantic.dev/latest/">Pydantic</a>, which includes built-in support for OpenAPI schemas. Here is information on using Django Ninja directly, to build your own API independently of Wagtail’s built-in API.</p> <section id="basic-configuration"> <h2>Basic configuration</h2> <p>Install <code>django-ninja</code>. Optionally you can also add <code>ninja</code> to your <code>INSTALLED_APPS</code> to avoid loading static files externally when using the OpenAPI documentation viewer.</p> <section id="create-the-api"> <h3>Create the API</h3> <p>We will create a new <code>api.py</code> module next to the existing <code>urls.py</code> file in the project root, instantiate the router.</p> <pre data-language="python"># api.py
+
+from typing import Literal
+from django.http import HttpRequest
+from django.shortcuts import get_object_or_404
+from ninja import Field, ModelSchema, NinjaAPI
+from wagtail.models import Page
+
+api = NinjaAPI()
+</pre> <p>Next, register the URLs so Django can route requests into the API. To test this is working, navigate to <code>/api/docs</code>, which displays the OpenAPI documentation (with no available endpoints yet).</p> <pre data-language="python"># urls.py
+
+from .api import api
+
+urlpatterns = [
+    ...
+
+    path("api/", api.urls),
+
+    ...
+
+    # Ensure that the api line appears above the default Wagtail page serving route
+    path("", include(wagtail_urls)),
+]
+</pre> </section> <section id="our-first-endpoint"> <h3>Our first endpoint</h3> <p>We will create a simple endpoint that returns a list of all pages in the site. We use the <code>@api.get</code> operation decorator to define what route the endpoint is available at, and how to format the response: here, using a custom schema we create.</p> <pre data-language="python"># api.py
+
+
+class BasePageSchema(ModelSchema):
+    url: str = Field(None, alias="get_url")
+
+    class Meta:
+        model = Page
+        fields = [
+            "id",
+            "title",
+            "slug",
+        ]
+
+
+@api.get("/pages/", response=list[BasePageSchema])
+def list_pages(request: "HttpRequest"):
+    return Page.objects.live().public().exclude(id=1)
+</pre> <p>Our custom <code>BasePageSchema</code> combines two techniques: <a class="reference external" href="https://django-ninja.dev/guides/response/django-pydantic/">schema generation from Django models</a>, and calculated fields with <a class="reference external" href="https://django-ninja.dev/guides/response/#aliases">aliases</a>. Here, we use an alias to retrieve the page URL.</p> <p>We can also add an extra <code>child_of: int = None</code> parameter to our endpoint to filter the pages by their parent:</p> <pre data-language="python">@api.get("/pages/", response=list[BasePageSchema])
+def list_pages(request: "HttpRequest", child_of: int = None):
+    if child_of:
+        return get_object_or_404(Page, id=child_of).get_children().live().public()
+    # Exclude the page tree root.
+    return Page.objects.live().public().exclude(id=1)
+</pre> <p>Ninja treats every parameter of the <code>list_pages</code> function as a query parameter. It uses the provided type hint to parse the value, validate it, and generate the OpenAPI schema.</p> </section> <section id="adding-custom-page-fields"> <h3>Adding custom page fields</h3> <p>Next, let’s add a “detail” API endpoint to return a single page of a specific type. We can use the <a class="reference external" href="https://django-ninja.dev/guides/input/path-params/">path parameters</a> from Ninja to retrieve our <code>page_id</code>. We also create a new schema for a specific page type: here, <code>BlogPage</code>, with <code>BasePageSchema</code> as a base.</p> <pre data-language="python">from blog.models import BlogPage
+
+
+class BlogPageSchema(BasePageSchema, ModelSchema):
+    class Meta(BasePageSchema.Meta):
+        model = BlogPage
+        fields = [
+            "intro",
+        ]
+
+
+@api.get("/pages/{page_id}/", response=BlogPageSchema)
+def get_page(request: "HttpRequest", page_id: int):
+    return get_object_or_404(Page, id=page_id).specific
+</pre> <p>This works well, with the endpoint now returning generic <code>Page</code> fields and the <code>BlogPage</code> introduction. But for sites where all page content is served via an API, it could become tedious to create new endpoints for every page type.</p> </section> <section id="combining-multiple-schemas"> <h3>Combining multiple schemas</h3> <p>To reflect that our response may return multiple page types, we use the type hint union syntax to combine multiple schemas. This allows us to return different page types from the same endpoint. Here is an example with an additional schema for our <code>HomePage</code> type:</p> <pre data-language="python">from home.models import HomePage
+
+
+class HomePageSchema(BasePageSchema, ModelSchema):
+    class Meta(BasePageSchema.Meta):
+        model = HomePage
+
+
+@api.get("/pages/{page_id}/", response=BlogPageSchema | HomePageSchema)
+def get_page(request: "HttpRequest", page_id: int):
+    return get_object_or_404(Page, id=page_id).specific
+</pre> <p>With this in place, we are still missing a way to determine which of the schemas to use for a given page. We want to do this by page type, adding an extra <code>content_type</code> class attribute annotation to our schemas.</p> <ul class="simple"> <li>For <code>BasePageSchema</code>, we define <code>content_type: str</code>, as any page type can use this base.</li> <li>For <code>HomePageSchema</code>, we set <code>content_type: Literal["homepage"]</code>.</li> <li>And for <code>BlogPageSchema</code>, we set <code>content_type: Literal["blogpage"]</code>.</li> </ul> <p>All we need now is to add a <a class="reference external" href="https://django-ninja.dev/guides/response/#resolvers">resolver</a> calculated field to the <code>BasePageSchema</code>, to return the correct content type for each page. Here is the final version of <code>BasePageSchema</code>:</p> <pre data-language="python">class BasePageSchema(ModelSchema):
+    url: str = Field(None, alias="get_url")
+    content_type: str
+
+    @staticmethod
+    def resolve_content_type(page: Page) -&gt; str:
+        return page.specific_class._meta.model_name
+
+    class Meta:
+        model = Page
+        fields = [
+            "id",
+            "title",
+            "slug",
+        ]
+</pre> <p>With this in place, Pydantic is able to validate the page data returned in <code>get_page</code> according to one of the schemas in the <code>response</code> union. It then serializes the data according to the specific schema.</p> </section> <section id="nested-data"> <h3>Nested data</h3> <p>Where the page schema references data in separate models, rather than creating new endpoints, we can add the data directly to the page schema. Here is an example, adding blog page authors (a snippet with a <code>ParentalManyToManyField</code>):</p> <pre data-language="python">class BlogPageSchema(BasePageSchema, ModelSchema):
+    content_type: Literal["blogpage"]
+    authors: list[str] = []
+
+    class Meta(BasePageSchema.Meta):
+        model = BlogPage
+        fields = [
+            "intro",
+        ]
+
+    @staticmethod
+    def resolve_authors(page: BlogPage, context) -&gt; list[str]:
+        return [author.name for author in page.authors.all()]
+</pre> <p>This could also be done with the <code>Field</code> class if the <code>BlogPage</code> class had a method to retrieve author names directly: <code>authors: list[str] = Field([], alias="get_author_names")</code>.</p> </section> <section id="rich-text-in-the-api"> <h3>Rich text in the API</h3> <p>Rich text fields in Wagtail use a specific internal format, described in <a class="reference internal" href="../../extending/rich_text_internals.html"><span class="doc std std-doc">Rich text internals</span></a>. They can be added to the schema as <code>str</code>, but it’s often more useful for the API to provide a “display” representation, where references to pages and images are replaced with URLs. This can also be done with <a class="reference external" href="https://django-ninja.dev/guides/response/#resolvers">Ninja resolvers</a>. Here is an example with the <code>HomePageSchema</code>:</p> <pre data-language="python">from wagtail.rich_text import expand_db_html
+
+
+class HomePageSchema(BasePageSchema, ModelSchema):
+    content_type: Literal["homepage"]
+    body: str
+
+    class Meta(BasePageSchema.Meta):
+        model = HomePage
+
+    @staticmethod
+    def resolve_body(page: HomePage, context) -&gt; str:
+        return expand_db_html(page.body)
+</pre> <p>Here, <code>body</code> is defined as a <code>str</code>, and the resolver uses the <code>expand_db_html</code> function to convert the internal representation to HTML.</p> </section> <section id="images-in-the-api"> <h3>Images in the API</h3> <p>We can use a similar technique for images, combining resolvers and aliases to generate the data. We use the <a class="reference internal" href="../images/renditions.html#image-renditions-multiple"><span class="std std-ref"><code>get_renditions()</code> method</span></a> to retrieve the formatted images, and a custom <code>RenditionSchema</code> to define their API representation.</p> <pre data-language="python">from wagtail.images.models import AbstractRendition
+
+
+class RenditionSchema(ModelSchema):
+    # We need to use the Field / alias API for properties
+    url: str = Field(None, alias="file.url")
+    alt: str = Field(None, alias="alt")
+
+    class Meta:
+        model = AbstractRendition
+        fields = [
+            "width",
+            "height",
+        ]
+</pre> <p>On the <code>BlogPageSchema</code>, we define our image field as: <code>main_image: list[RenditionSchema] = []</code>. Then add the resolver for it:</p> <pre data-language="python">    @staticmethod
+    def resolve_main_image(page: BlogPage) -&gt; list[AbstractRendition]:
+        filters = [
+            "fill-800x600|format-webp",
+            "fill-800x600",
+        ]
+        if image := page.main_image():
+            return image.get_renditions(*filters).values()
+        return []
+</pre> <p>In JSON, our <code>main_image</code> is now represented as an array, where each item is an object with <code>url</code>, <code>alt</code>, <code>width</code>, and <code>height</code> properties.</p> </section> </section> <section id="openapi-documentation"> <h2>OpenAPI documentation</h2> <p>Django Ninja generates <a class="reference external" href="https://swagger.io/specification/">OpenAPI</a> documentation automatically, based on the defined operations and schemas. This also includes a documentation viewer, with support to try out the API directly from the browser. With the above example, you can try accessing the docs at <code>/api/docs</code>.</p> <p>To make the most of this capability, consider the supported <a class="reference external" href="https://django-ninja.dev/reference/operations-parameters/">operations parameters</a>.</p> </section><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; 2014-present Torchbox Ltd and individual contributors.<br>All rights are reserved.<br>Licensed under the BSD License.<br>
+    <a href="https://docs.wagtail.org/en/stable/advanced_topics/api/django-ninja.html" class="_attribution-link">https://docs.wagtail.org/en/stable/advanced_topics/api/django-ninja.html</a>
+  </p>
+</div>

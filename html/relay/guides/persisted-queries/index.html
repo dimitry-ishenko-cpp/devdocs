@@ -1,0 +1,195 @@
+<h1>Persisted Queries</h1> <p>The Relay compiler supports persisted queries. This is useful because:</p> <ul> <li> <p>The client operation text becomes just an md5 hash which is usually shorter than the real query string. This saves upload bytes from the client to the server.</p> </li> <li> <p>The server can now allowlist queries which improves security by restricting the operations that can be executed by a client.</p> </li> </ul> <h2 id="usage-on-the-client">Usage on the client</h2>
+<h3 id="the-persistconfig-option">The <code>persistConfig</code> option</h3>
+<p>In the <code>relay</code> configuration section of your <code>package.json</code> you'll need specify "persistConfig".</p>
+<pre data-language="javascript">"scripts": {
+  "relay": "relay-compiler",
+  "relay-persisting": "node relayLocalPersisting.js"
+},
+"relay": {
+  "src": "./src",
+  "schema": "./schema.graphql",
+  "persistConfig": {
+    "url": "http://localhost:2999",
+    "params": {}
+  }
+}</pre>
+<p>Specifying <code>persistConfig</code> in the config will do the following:</p>
+<ol> <li> <p>It converts all query and mutation operation texts to md5 hashes.</p> <p>For example without <code>persistConfig</code>, a generated <code>ConcreteRequest</code> might look like below:</p> <pre data-language="javascript">const node/*: ConcreteRequest*/ = (function(){
+//... excluded for brevity
+return {
+  "kind": "Request",
+  "operationKind": "query",
+  "name": "TodoItemRefetchQuery",
+  "id": null, // NOTE: id is null
+  "text": "query TodoItemRefetchQuery(\n  $itemID: ID!\n) {\n  node(id: $itemID) {\n    ...TodoItem_item_2FOrhs\n  }\n}\n\nfragment TodoItem_item_2FOrhs on Todo {\n    text\n    isComplete\n}\n",
+  //... excluded for brevity
+};
+})();
+</pre> <p>With <code>persistConfig</code> this becomes:</p> <pre data-language="javascript">const node/*: ConcreteRequest*/ = (function(){
+//... excluded for brevity
+return {
+  "kind": "Request",
+  "operationKind": "query",
+  "name": "TodoItemRefetchQuery",
+  "id": "3be4abb81fa595e25eb725b2c6a87508", // NOTE: id is now an md5 hash
+  // of the query text
+  "text": null, // NOTE: text is null now
+  //... excluded for brevity
+};
+})();
+</pre> </li> <li> <p>It will send an HTTP POST request with a <code>text</code> parameter to the specified <code>url</code>. You can also add additional request body parameters via the <code>params</code> option.</p> </li> </ol>
+<pre data-language="javascript">"scripts": {
+  "relay": "relay-compiler"
+},
+"relay": {
+  "src": "./src",
+  "schema": "./schema.graphql",
+  "persistConfig": {
+    "url": "http://localhost:2999",
+    "params": {}
+  }
+}</pre>
+<h3 id="local-persisted-queries">Local Persisted Queries</h3>
+<p>With the following config, you can generate a local JSON file which contains a map of <code>operation_id =&gt; full operation text</code>.</p>
+<pre data-language="javascript">"scripts": {
+  "relay": "relay-compiler"
+},
+"relay": {
+  "src": "./src",
+  "schema": "./schema.graphql",
+  "persistConfig": {
+    "file": "./persisted_queries.json",
+    "algorithm": "MD5" // this can be one of MD5, SHA256, SHA1
+  }
+}</pre>
+<p>Ideally, you'll take this file and ship it to your server at deploy time so your server knows about all the queries it could possibly receive. If you don't want to do that, you'll have to implement the <a href="https://www.apollographql.com/docs/apollo-server/performance/apq/">Automatic Persisted Queries handshake</a>.</p>
+<h4 id="tradeoffs">Tradeoffs</h4>
+<ul> <li>✅ If your server's persisted query datastore gets wiped, you can recover automatically through your client's requests.</li> <li>❌ When there's a cache miss, it'll cost you an extra round trip to the server.</li> <li>❌ You'll have to ship your <code>persisted_queries.json</code> file to the browser which will increase your bundle size.</li> </ul>
+<h3 id="example-implementation-of-relaylocalpersistingjs">Example implementation of <code>relayLocalPersisting.js</code>
+</h3>
+<p>Here's an example of a simple persist server that will save query text to the <code>queryMap.json</code> file.</p>
+<pre data-language="javascript">const http = require('http');
+const crypto = require('crypto');
+const fs = require('fs');
+
+function md5(input) {
+  return crypto.createHash('md5').update(input).digest('hex');
+}
+
+class QueryMap {
+  constructor(fileMapName) {
+    this._fileMapName = fileMapName;
+    this._queryMap = new Map(JSON.parse(fs.readFileSync(this._fileMapName)));
+  }
+
+  _flush() {
+    const data = JSON.stringify(Array.from(this._queryMap.entries()));
+    fs.writeFileSync(this._fileMapName, data);
+  }
+
+  saveQuery(text) {
+    const id = md5(text);
+    this._queryMap.set(id, text);
+    this._flush();
+    return id;
+  }
+}
+
+const queryMap = new QueryMap('./queryMap.json');
+
+async function requestListener(req, res) {
+  if (req.method === 'POST') {
+    const buffers = [];
+    for await (const chunk of req) {
+      buffers.push(chunk);
+    }
+    const data = Buffer.concat(buffers).toString();
+    res.writeHead(200, {
+      'Content-Type': 'application/json'
+    });
+    try {
+      if (req.headers['content-type'] !== 'application/x-www-form-urlencoded') {
+        throw new Error(
+          'Only "application/x-www-form-urlencoded" requests are supported.'
+        );
+      }
+      const text = new URLSearchParams(data).get('text');
+      if (text == null) {
+        throw new Error('Expected to have `text` parameter in the POST.');
+      }
+      const id = queryMap.saveQuery(text);
+      res.end(JSON.stringify({"id": id}));
+    } catch (e) {
+      console.error(e);
+      res.writeHead(400);
+      res.end(`Unable to save query: ${e}.`);
+    }
+  } else {
+    res.writeHead(400);
+    res.end("Request is not supported.")
+  }
+}
+
+const PORT = 2999;
+const server = http.createServer(requestListener);
+server.listen(PORT);
+
+console.log(`Relay persisting server listening on ${PORT} port.`);</pre>
+<p>The example above writes the complete query map file to <code>./queryMap.json</code>. To use this, you'll need to update <code>package.json</code>:</p>
+<pre data-language="javascript">"scripts": {
+  "persist-server": "node ./relayLocalPersisting.js",
+  "relay": "relay-compiler"
+}</pre> <h3 id="network-layer-changes">Network layer changes</h3> <p>You'll need to modify your network layer fetch implementation to pass an ID parameter in the POST body (e.g., <code>doc_id</code>) instead of a query parameter:</p> <pre data-language="javascript">function fetchQuery(operation, variables) {
+  return fetch('/graphql', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json'
+    },
+    body: JSON.stringify({
+      doc_id: operation.id, // NOTE: pass md5 hash to the server
+      // query: operation.text, // this is now obsolete because text is null
+      variables,
+    }),
+  }).then(response =&gt; {
+    return response.json();
+  });
+}</pre> <h2 id="executing-persisted-queries-on-the-server">Executing Persisted Queries on the Server</h2>  <p>To execute client requests that send persisted queries instead of query text, your server will need to be able to lookup the query text corresponding to each ID. Typically this will involve saving the output of the <code>queryMap.json</code> JSON file to a database or some other storage mechanism, and retrieving the corresponding text for the ID specified by a client.</p>
+<p>Additionally, your implementation of <code>relayLocalPersisting.js</code> could directly save queries to the database or other storage.</p>
+<p>For universal applications where the client and server code are in one project, this is not an issue since you can place the query map file in a common location accessible to both the client and the server.</p>
+<h3 id="compile-time-push">Compile time push</h3>
+<p>For applications where the client and server projects are separate, one option is to have an additional npm run script to push the query map at compile time to a location accessible by your server:</p>
+<pre data-language="javascript">"scripts": {
+  "push-queries": "node ./pushQueries.js",
+  "persist-server": "node ./relayLocalPersisting.js",
+  "relay": "relay-compiler &amp;&amp; npm run push-queries"
+}</pre>
+<p>Some possibilities of what you can do in <code>./pushQueries.js</code>:</p>
+<ul> <li> <p><code>git push</code> to your server repo.</p> </li> <li> <p>Save the query maps to a database.</p> </li> </ul>
+<h3 id="run-time-push">Run time push</h3>
+<p>A second more complex option is to push your query maps to the server at runtime, without the server knowing the query IDs at the start. The client optimistically sends a query ID to the server, which does not have the query map. The server then in turn requests for the full query text from the client so it can cache the query map for subsequent requests. This is a more complex approach requiring the client and server to interact to exchange the query maps.</p>
+<h3 id="simple-server-example">Simple server example</h3>
+<p>Once your server has access to the query map, you can perform the mapping. The solution varies depending on the server and database technologies you use, so we'll just cover the most common and basic example here.</p>
+<p>If you use <code>express-graphql</code> and have access to the query map file, you can import it directly and perform the matching using the <code>persistedQueries</code> middleware from <a href="https://github.com/kyarik/express-graphql-persisted-queries">express-graphql-persisted-queries</a>.</p>
+<pre data-language="javascript">import express from 'express';
+import {graphqlHTTP} from 'express-graphql';
+import {persistedQueries} from 'express-graphql-persisted-queries';
+import queryMap from './path/to/queryMap.json';
+
+const app = express();
+
+app.use(
+  '/graphql',
+  persistedQueries({
+    queryMap,
+    queryIdKey: 'doc_id',
+  }),
+  graphqlHTTP({schema}),
+);</pre>
+<h2 id="using-persistconfig-and---watch">Using <code>persistConfig</code> and <code>--watch</code>
+</h2>
+<p>It is possible to continuously generate the query map files by using the <code>persistConfig</code> and <code>--watch</code> options simultaneously. This only makes sense for universal applications i.e. if your client and server code are in a single project and you run them both together on localhost during development. Furthermore, in order for the server to pick up changes to the <code>queryMap.json</code>, you'll need to have server side hot-reloading set up. The details on how to set this up are out of the scope of this document.</p><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; Meta Platforms, Inc. and affiliates.<br>Licensed under the MIT License.<br>
+    <a href="https://relay.dev/docs/guides/persisted-queries/" class="_attribution-link">https://relay.dev/docs/guides/persisted-queries/</a>
+  </p>
+</div>

@@ -1,0 +1,149 @@
+<h1 id="authentication">Authentication </h1>
+<p>Most APIs require some form of authentication. This page covers the most common patterns for attaching credentials to axios requests.</p>
+<h2 id="bearer-tokens-jwt">Bearer tokens (JWT) </h2>
+<p>The most common approach is to attach a JWT in the <code>Authorization</code> header. The cleanest way to do this is via a request interceptor on your axios instance, so the token is read fresh on every request:</p>
+<pre data-language="javascript">import axios from "axios";
+
+const api = axios.create({ baseURL: "https://api.example.com" });
+
+api.interceptors.request.use((config) =&gt; {
+  const token = localStorage.getItem("access_token");
+  if (token) {
+    config.headers.set("Authorization", `Bearer ${token}`);
+  }
+  return config;
+});</pre>
+<h2 id="http-basic-auth">HTTP Basic auth </h2>
+<p>For APIs that use HTTP Basic authentication, pass the <code>auth</code> option. axios will encode the credentials and set the <code>Authorization</code> header automatically:</p>
+<pre data-language="javascript">const response = await axios.get("https://api.example.com/data", {
+  auth: {
+    username: "myUser",
+    password: "myPassword",
+  },
+});</pre>
+<p>If <code>auth</code> is not supplied, the Node.js HTTP and fetch adapters can also derive Basic auth credentials from the request URL, for example <code>https://myUser:myPassword@api.example.com/data</code>. Percent-encoded URL credentials are decoded before the <code>Authorization</code> header is generated. Prefer the explicit <code>auth</code> option for new code; it takes precedence over URL-embedded credentials.</p>
+<h3 id="utf-8-usernames">UTF-8 usernames </h3>
+<p>By default, the XHR and fetch adapters keep their existing username handling for compatibility:</p>
+<ul>
+<li>The XHR adapter sends the username as legacy single-byte (Latin-1) characters and the password as UTF-8.</li>
+<li>The fetch adapter sends UTF-8 credentials, but rejects usernames containing characters above U+00FF.</li>
+</ul>
+<p>In both adapters, an unsupported username rejects with <code>ERR_BAD_OPTION_VALUE</code>. If your server expects UTF-8 Basic auth usernames, set <code>transitional.encodeBasicAuthUsername: true</code> per request or on an instance:</p>
+<pre data-language="javascript">await axios.get('/account', {
+  auth: { username: 'π', password: 'secret' },
+  transitional: { encodeBasicAuthUsername: true },
+});</pre>
+<p>A request-level <code>false</code> overrides an instance opt-in, for example for a legacy XHR endpoint that expects Latin-1 username bytes:</p>
+<pre data-language="javascript">const api = axios.create({
+  transitional: { encodeBasicAuthUsername: true },
+});
+
+await api.get('/legacy/account', {
+  auth: { username: 'café', password: 'secret' },
+  transitional: { encodeBasicAuthUsername: false },
+});</pre>
+<p>Keep the following in mind:</p>
+<ul>
+<li>If you currently convert usernames to UTF-8 byte strings yourself, remove that conversion when you opt in to avoid double encoding.</li>
+<li>Do not enable the option for XHR servers that expect legacy Latin-1 username bytes.</li>
+<li>Setting the option to <code>false</code> does not make the fetch or Node.js HTTP adapters send Latin-1.</li>
+<li>The option does not affect the Node.js HTTP adapter or credentials embedded in a fetch request URL.</li>
+<li>ASCII and empty usernames are encoded the same way either way. Malformed UTF-16 strings still reject with <code>ERR_BAD_OPTION_VALUE</code>.</li>
+<li>axios does not negotiate the charset from a server's authentication challenge or normalize Unicode strings.</li>
+</ul>
+<div class="note">
+<strong>TIP</strong><p>For Bearer tokens and API keys, use a custom <code>Authorization</code> header rather than the <code>auth</code> option — <code>auth</code> is only for HTTP Basic.</p>
+</div>
+<h2 id="api-keys">API keys </h2>
+<p>API keys are typically passed as a header or a query parameter, depending on what the API expects:</p>
+<pre data-language="javascript">// As a header
+const api = axios.create({
+  baseURL: "https://api.example.com",
+  headers: { "X-API-Key": "your-api-key-here" },
+});
+
+// As a query parameter
+const response = await axios.get("https://api.example.com/data", {
+  params: { apiKey: "your-api-key-here" },
+});</pre>
+<h2 id="token-refresh">Token refresh </h2>
+<p>When access tokens expire, you need to silently refresh them and retry the failed request. A response interceptor is the right place to implement this:</p>
+<pre data-language="javascript">import axios from "axios";
+
+const api = axios.create({ baseURL: "https://api.example.com" });
+
+// Track whether a refresh is already in progress to avoid parallel refresh calls
+let isRefreshing = false;
+let failedQueue = [];
+
+const processQueue = (error, token = null) =&gt; {
+  failedQueue.forEach((prom) =&gt; {
+    if (error) {
+      prom.reject(error);
+    } else {
+      prom.resolve(token);
+    }
+  });
+  failedQueue = [];
+};
+
+api.interceptors.response.use(
+  (response) =&gt; response,
+  async (error) =&gt; {
+    const originalRequest = error.config;
+
+    if (error.response?.status === 401 &amp;&amp; !originalRequest._retry) {
+      if (isRefreshing) {
+        // Queue the request until the refresh completes
+        return new Promise((resolve, reject) =&gt; {
+          failedQueue.push({ resolve, reject });
+        })
+          .then((token) =&gt; {
+            originalRequest.headers["Authorization"] = `Bearer ${token}`;
+            return api(originalRequest);
+          })
+          .catch((err) =&gt; Promise.reject(err));
+      }
+
+      originalRequest._retry = true;
+      isRefreshing = true;
+
+      try {
+        const { data } = await axios.post("/auth/refresh", {
+          refreshToken: localStorage.getItem("refresh_token"),
+        });
+
+        const newToken = data.access_token;
+        localStorage.setItem("access_token", newToken);
+        api.defaults.headers.common["Authorization"] = `Bearer ${newToken}`;
+
+        processQueue(null, newToken);
+        return api(originalRequest);
+      } catch (refreshError) {
+        processQueue(refreshError, null);
+        // Redirect to login or emit an event
+        localStorage.removeItem("access_token");
+        window.location.href = "/login";
+        return Promise.reject(refreshError);
+      } finally {
+        isRefreshing = false;
+      }
+    }
+
+    return Promise.reject(error);
+  }
+);</pre>
+<h2 id="cookie-based-authentication">Cookie-based authentication </h2>
+<p>For session-based APIs that rely on cookies, set <code>withCredentials: true</code> to include cookies in cross-origin requests:</p>
+<pre data-language="javascript">const api = axios.create({
+  baseURL: "https://api.example.com",
+  withCredentials: true, // send cookies with every request
+});</pre>
+<div class="note note-warning">
+<strong>WARNING</strong><p><code>withCredentials: true</code> requires the server to respond with <code>Access-Control-Allow-Credentials: true</code> and a specific (non-wildcard) <code>Access-Control-Allow-Origin</code>.</p>
+</div><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; 2020-present John Jakob "Jake" Sarjeant<br>Licensed under the MIT License.<br>
+    <a href="https://axios.rest/pages/advanced/authentication" class="_attribution-link">https://axios.rest/pages/advanced/authentication</a>
+  </p>
+</div>

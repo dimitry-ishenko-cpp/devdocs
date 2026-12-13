@@ -1,14 +1,57 @@
 <h1 class="wp-block-wporg-code-reference-title">WP_HTML_Tag_Processor::parse_next_tag(): <span class="return-type">bool</span>
-</h1> <section><p>Parses the next tag.</p> </section> <section><h2 id="description">Description</h2> <p>This will find and start parsing the next tag, including the opening <code>&lt;</code>, the potential closer <code>/</code>, and the tag name. It does not parse the attributes or scan to the closing <code>&gt;</code>; these are left for other methods.</p> </section> <section><h2 id="return">Return</h2> <span class="return-type">bool</span> Whether a tag was found before the end of the document.</section> <section><h2 id="source">Source</h2> <pre class="wp-block-code" data-start="1707" aria-label="Function source code" data-language="php"><code id="wporg-source-code" lang="php" class="language-php line-numbers"> *
+</h1> <section><p>Parses the next tag.</p> </section> <section><h2 id="description">Description</h2> <p>This will find and start parsing the next tag, including the opening <code>&lt;</code>, the potential closer <code>/</code>, and the tag name. It does not parse the attributes or scan to the closing <code>&gt;</code>; these are left for other methods.</p></section> <section><h2 id="return">Return</h2> <span class="return-type">bool</span> Whether a tag was found before the end of the document.</section> <section><h2 id="source">Source</h2> <pre class="wp-block-code" data-start="1707" aria-label="Function source code" data-language="php"><code id="wporg-source-code" lang="php" class="language-php line-numbers">			$state = 'double-escaped';
+			continue;
+		}
+
+		if ( 'double-escaped' === $state &amp;&amp; $is_closing ) {
+			$state = 'escaped';
+			continue;
+		}
+
+		if ( $is_closing ) {
+			$this-&gt;bytes_already_parsed = $at;
+			$this-&gt;tag_name_starts_at   = $closer_potentially_starts_at;
+			if ( $this-&gt;bytes_already_parsed &gt;= $doc_length ) {
+				return false;
+			}
+
+			while ( $this-&gt;parse_next_attribute() ) {
+				continue;
+			}
+
+			if ( $this-&gt;bytes_already_parsed &gt;= $doc_length ) {
+				return false;
+			}
+
+			if ( '&gt;' === $html[ $this-&gt;bytes_already_parsed ] ) {
+				++$this-&gt;bytes_already_parsed;
+				return true;
+			}
+		}
+
+		++$at;
+	}
+
+	return false;
+}
+
+/**
+ * Parses the next tag.
+ *
+ * This will find and start parsing the next tag, including
+ * the opening `&lt;`, the potential closer `/`, and the tag
+ * name. It does not parse the attributes or scan to the
+ * closing `&gt;`; these are left for other methods.
+ *
  * @since 6.2.0
  * @since 6.2.1 Support abruptly-closed comments, invalid-tag-closer-comments, and empty elements.
  * @ignore
  *
  * @return bool Whether a tag was found before the end of the document.
+ *
+ * @phpstan-impure
  */
 private function parse_next_tag(): bool {
-	$this-&gt;after_tag();
-
 	$html       = $this-&gt;html;
 	$doc_length = strlen( $html );
 	$was_at     = $this-&gt;bytes_already_parsed;
@@ -31,7 +74,7 @@ private function parse_next_tag(): bool {
 			 * At this point the parser checks if this is one of those cases and if it is
 			 * will continue searching for the next "&lt;" in search of a token boundary.
 			 *
-			 * @see https://html.spec.whatwg.org/#tag-open-state
+			 * @link https://html.spec.whatwg.org/#tag-open-state
 			 */
 			if ( 1 !== strspn( $html, '!/?abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ', $at + 1, 1 ) ) {
 				++$at;
@@ -110,6 +153,12 @@ private function parse_next_tag(): bool {
 
 				// Abruptly-closed empty comments are a sequence of dashes followed by `&gt;`.
 				$span_of_dashes = strspn( $html, '-', $closer_at );
+				if ( $doc_length &lt;= $span_of_dashes + $closer_at ) {
+					$this-&gt;parser_state = self::STATE_INCOMPLETE_INPUT;
+
+					return false;
+				}
+
 				if ( '&gt;' === $html[ $closer_at + $span_of_dashes ] ) {
 					/*
 					 * @todo When implementing `set_modifiable_text()` ensure that updates to this token
@@ -308,9 +357,18 @@ private function parse_next_tag(): bool {
 			return true;
 		}
 
-		/*
-		 * `&lt;?` transitions to a bogus comment state – skip to the nearest &gt;
-		 * See https://html.spec.whatwg.org/multipage/parsing.html#tag-open-state
+		/**
+		 * `&lt;?` transitions to the processing instruction open state.
+		 *
+		 * A processing instruction whose target starts with an ASCII letter or `_`,
+		 * continues with ASCII alphanumerics, `-`, or `_`, and is not an ASCII
+		 * case-insensitive match for `xml` or `xml-stylesheet` produces a processing
+		 * instruction node. Anything else transitions to the bogus comment state.
+		 *
+		 * Both forms end at the nearest `&gt;`; a processing instruction cannot
+		 * contain one in the HTML syntax.
+		 *
+		 * @link https://html.spec.whatwg.org/multipage/parsing.html#processing-instruction-open-state
 		 */
 		if ( ! $this-&gt;is_closing_tag &amp;&amp; '?' === $html[ $at + 1 ] ) {
 			$closer_at = strpos( $html, '&gt;', $at + 2 );
@@ -320,100 +378,42 @@ private function parse_next_tag(): bool {
 				return false;
 			}
 
-			$this-&gt;parser_state         = self::STATE_COMMENT;
-			$this-&gt;comment_type         = self::COMMENT_AS_INVALID_HTML;
-			$this-&gt;token_length         = $closer_at + 1 - $this-&gt;token_starts_at;
-			$this-&gt;text_starts_at       = $this-&gt;token_starts_at + 2;
-			$this-&gt;text_length          = $closer_at - $this-&gt;text_starts_at;
-			$this-&gt;bytes_already_parsed = $closer_at + 1;
+			$target_at     = $at + 2;
+			$target_length = 0;
+			$first_char    = $html[ $target_at ];
+			if (
+				( 'a' &lt;= $first_char &amp;&amp; 'z' &gt;= $first_char ) ||
+				( 'A' &lt;= $first_char &amp;&amp; 'Z' &gt;= $first_char ) ||
+				'_' === $first_char
+			) {
+				$target_length = 1 + strspn( $html, 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-', $target_at + 1 );
+			}
 
 			/*
-			 * Identify a Processing Instruction node were HTML to have them.
+			 * In the processing instruction target state, only whitespace, `?`,
+			 * or `&gt;` may terminate the target; any other character converts the
+			 * token into a bogus comment.
 			 *
-			 * This section must occur after identifying the bogus comment end
-			 * because in an HTML parser it will span to the nearest `&gt;`, even
-			 * if there's no `?&gt;` as would be required in an XML document. It
-			 * is therefore not possible to parse a Processing Instruction node
-			 * containing a `&gt;` in the HTML syntax.
-			 *
-			 * XML allows for more target names, but this code only identifies
-			 * those with ASCII-representable target names. This means that it
-			 * may identify some Processing Instruction nodes as bogus comments,
-			 * but it will not misinterpret the HTML structure. By limiting the
-			 * identification to these target names the Tag Processor can avoid
-			 * the need to start parsing UTF-8 sequences.
-			 *
-			 * &gt; NameStartChar ::= ":" | [A-Z] | "_" | [a-z] | [#xC0-#xD6] | [#xD8-#xF6] | [#xF8-#x2FF] |
-			 *                     [#x370-#x37D] | [#x37F-#x1FFF] | [#x200C-#x200D] | [#x2070-#x218F] |
-			 *                     [#x2C00-#x2FEF] | [#x3001-#xD7FF] | [#xF900-#xFDCF] | [#xFDF0-#xFFFD] |
-			 *                     [#x10000-#xEFFFF]
-			 * &gt; NameChar      ::= NameStartChar | "-" | "." | [0-9] | #xB7 | [#x0300-#x036F] | [#x203F-#x2040]
-			 *
-			 * @todo Processing instruction nodes in SGML may contain any kind of markup. XML defines a
-			 *       special case with `&lt;?xml ... ?&gt;` syntax, but the `?` is part of the bogus comment.
-			 *
-			 * @see https://www.w3.org/TR/2006/REC-xml11-20060816/#NT-PITarget
+			 * The `xml` and `xml-stylesheet` targets are reserved and disallowed;
+			 * they also convert the token into a bogus comment.
 			 */
-			if ( $this-&gt;token_length &gt;= 5 &amp;&amp; '?' === $html[ $closer_at - 1 ] ) {
-				$comment_text     = substr( $html, $this-&gt;token_starts_at + 2, $this-&gt;token_length - 4 );
-				$pi_target_length = strspn( $comment_text, 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ:_' );
+			$is_valid_pi = (
+				0 !== $target_length &amp;&amp;
+				str_contains( " \t\f\r\n?&gt;", $html[ $target_at + $target_length ] ) &amp;&amp;
+				! ( 3 === $target_length &amp;&amp; 0 === substr_compare( $html, 'xml', $target_at, 3, true ) ) &amp;&amp;
+				! ( 14 === $target_length &amp;&amp; 0 === substr_compare( $html, 'xml-stylesheet', $target_at, 14, true ) )
+			);
 
-				if ( 0 &lt; $pi_target_length ) {
-					$pi_target_length += strspn( $comment_text, 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789:_-.', $pi_target_length );
-
-					$this-&gt;comment_type       = self::COMMENT_AS_PI_NODE_LOOKALIKE;
-					$this-&gt;tag_name_starts_at = $this-&gt;token_starts_at + 2;
-					$this-&gt;tag_name_length    = $pi_target_length;
-					$this-&gt;text_starts_at    += $pi_target_length;
-					$this-&gt;text_length       -= $pi_target_length + 1;
-				}
-			}
-
-			return true;
-		}
-
-		/*
-		 * If a non-alpha starts the tag name in a tag closer it's a comment.
-		 * Find the first `&gt;`, which closes the comment.
-		 *
-		 * This parser classifies these particular comments as special "funky comments"
-		 * which are made available for further processing.
-		 *
-		 * See https://html.spec.whatwg.org/#parse-error-invalid-first-character-of-tag-name
-		 */
-		if ( $this-&gt;is_closing_tag ) {
-			// No chance of finding a closer.
-			if ( $at + 3 &gt; $doc_length ) {
-				$this-&gt;parser_state = self::STATE_INCOMPLETE_INPUT;
-
-				return false;
-			}
-
-			$closer_at = strpos( $html, '&gt;', $at + 2 );
-			if ( false === $closer_at ) {
-				$this-&gt;parser_state = self::STATE_INCOMPLETE_INPUT;
-
-				return false;
-			}
-
-			$this-&gt;parser_state         = self::STATE_FUNKY_COMMENT;
-			$this-&gt;token_length         = $closer_at + 1 - $this-&gt;token_starts_at;
-			$this-&gt;text_starts_at       = $this-&gt;token_starts_at + 2;
-			$this-&gt;text_length          = $closer_at - $this-&gt;text_starts_at;
-			$this-&gt;bytes_already_parsed = $closer_at + 1;
-			return true;
-		}
-
-		++$at;
-	}
-
-	/*
-	 * This does not imply an incomplete parse; it indicates that there
-	 * can be nothing left in the document other than a #text node.
-	 */
-	$this-&gt;parser_state         = self::STATE_TEXT_NODE;
+			if ( $is_valid_pi ) {
+				/*
+				 * The processing instruction data starts after any whitespace
+				 * following the target and ends at the `&gt;`. When the token is
+				 * closed by `?&gt;`, that final `?` is not part of the data.
+				 */
+				$data_at  = $target_at + $target_length;
+				$data_at += strspn( $html, " \t\f\r\n", $data_at );
 </code></pre>
-<p class="wporg-dot-link-list"><a href="https://developer.wordpress.org/reference/files/wp-includes/html-api/class-wp-html-tag-processor.php/">View all references</a> <a href="https://core.trac.wordpress.org/browser/tags/7.0/src/wp-includes/html-api/class-wp-html-tag-processor.php#L1707">View on Trac</a> <a href="https://github.com/WordPress/wordpress-develop/blob/7.0/src/wp-includes/html-api/class-wp-html-tag-processor.php#L1707-L2119">View on GitHub</a></p></section> <section><h2 id="changelog">Changelog</h2> <section style="margin-top:var(--wp--preset--spacing--20)"><figure class="wp-block-table "><table>
+<p class="wporg-dot-link-list"><a href="https://developer.wordpress.org/reference/file/wp-includes/html-api/class-wp-html-tag-processor.php/">View all references</a> <a href="https://core.trac.wordpress.org/browser/tags/7.2/src/wp-includes/html-api/class-wp-html-tag-processor.php#L1707">View on Trac</a> <a href="https://github.com/WordPress/wordpress-develop/blob/7.2/src/wp-includes/html-api/class-wp-html-tag-processor.php#L1707-L2119">View on GitHub</a></p></section> <section><h2 id="changelog">Changelog</h2> <section style="margin-top:var(--wp--preset--spacing--20)"><figure class="wp-block-table "><table>
 <thead><tr>
 <th scope="col">Version</th>
 <th scope="col">Description</th>

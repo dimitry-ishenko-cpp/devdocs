@@ -1,35 +1,146 @@
-<h1 class="wp-block-wporg-code-reference-title">WP_Interactivity_API::data_wp_bind_processor( <span class="arg-type">WP_Interactivity_API_Directives_Processor</span> <span class="arg-name">$p</span>, <span class="arg-type">string</span> <span class="arg-name">$mode</span> )</h1> <section><p>Processes the <code>data-wp-bind</code> directive.</p> </section> <section><h2 id="description">Description</h2> <p>It updates or removes the bound attributes based on the evaluation of its associated reference.</p> </section> <section><h2 id="parameters">Parameters</h2> <dl>
+<h1 class="wp-block-wporg-code-reference-title">WP_Interactivity_API::data_wp_bind_processor( <span class="arg-type">WP_Interactivity_API_Directives_Processor</span> <span class="arg-name">$p</span>, <span class="arg-type">string</span> <span class="arg-name">$mode</span> )</h1> <section><p>Processes the <code>data-wp-bind</code> directive.</p> </section> <section><h2 id="description">Description</h2> <p>It updates or removes the bound attributes based on the evaluation of its associated reference.</p></section> <section><h2 id="parameters">Parameters</h2> <dl>
 <dt>
-<code>$p</code><span class="type"><span class="WP_Interactivity_API_Directives_Processor"><a href="../wp_interactivity_api_directives_processor.html" rel="class">WP_Interactivity_API_Directives_Processor</a></span></span><span class="required">required</span>
+<code>$p</code><span class="type"><a href="../wp_interactivity_api_directives_processor.html" rel="class">WP_Interactivity_API_Directives_Processor</a></span><span class="required">required</span>
 </dt>
 <dd><div class="desc"><span class="description">The directives processor instance.</span></div></dd>
 <dt>
-<code>$mode</code><span class="type"><span class="string">string</span></span><span class="required">required</span>
+<code>$mode</code><span class="type">string</span><span class="required">required</span>
 </dt>
 <dd><div class="desc"><span class="description">Whether the processing is entering or exiting the tag.</span></div></dd>
-</dl></section> <section><h2 id="source">Source</h2> <pre class="wp-block-code" data-start="1024" aria-label="Function source code" data-language="php"><code id="wporg-source-code" lang="php" class="language-php line-numbers">private function data_wp_bind_processor( WP_Interactivity_API_Directives_Processor $p, string $mode ) {
+</dl></section> <section><h2 id="source">Source</h2> <pre class="wp-block-code" data-start="1243" aria-label="Function source code" data-language="php"><code id="wporg-source-code" lang="php" class="language-php line-numbers">private function data_wp_bind_processor( WP_Interactivity_API_Directives_Processor $p, string $mode ): void {
 	if ( 'enter' === $mode ) {
-		$entries = $this-&gt;get_directive_entries( $p, 'bind' );
+		$event_handler_prefix = 'data-wp-bind--on';
+		$entries              = $this-&gt;get_directive_entries( $p, 'bind' );
 		foreach ( $entries as $entry ) {
-			if ( empty( $entry['suffix'] ) || null !== $entry['unique_id'] ) {
-					continue;
-			}
-
-			// Skip if the suffix is an event handler.
-			if ( str_starts_with( $entry['suffix'], 'on' ) ) {
+			// Binding event handler attributes is not supported.
+			if ( str_starts_with( $entry['attribute_name'], $event_handler_prefix ) ) {
+				$p-&gt;remove_attribute( $entry['attribute_name'] );
 				_doing_it_wrong(
 					__METHOD__,
 					sprintf(
 						/* translators: %s: The directive, e.g. data-wp-on--click. */
 						__( 'Binding event handler attributes is not supported. Please use "%s" instead.' ),
-						esc_attr( 'data-wp-on--' . substr( $entry['suffix'], 2 ) )
+						esc_attr( 'data-wp-on--' . substr( $entry['attribute_name'], strlen( $event_handler_prefix ) ) )
 					),
 					'6.9.2'
 				);
 				continue;
 			}
 
+			if ( empty( $entry['suffix'] ) || null !== $entry['unique_id'] ) {
+				continue;
+			}
+
+			/*
+			 * Remove a binding that would change an `object` attribute whose value KSES checks,
+			 * so that a client runtime without this check does not apply it either.
+			 */
+			if ( 'OBJECT' === $p-&gt;get_tag() &amp;&amp; ! self::is_bindable_object_attribute( $entry['suffix'] ) ) {
+				$p-&gt;remove_attribute( $entry['attribute_name'] );
+				_doing_it_wrong(
+					__METHOD__,
+					sprintf(
+						/* translators: %s: The attribute name. */
+						__( 'The "%s" attribute cannot be bound on an "object" element, so the binding was ignored.' ),
+						esc_html( $entry['suffix'] )
+					),
+					'7.1.4'
+				);
+				continue;
+			}
+
 			$result = $this-&gt;evaluate( $entry );
+
+			/*
+			 * An object is resolved to whatever it serializes to. When the reference points to a value stored
+			 * in state or context, that is the value the client receives for it when the store is hydrated.
+			 * A derived state closure is never serialized, so there the client value comes from the derived
+			 * state's client-side implementation instead; the resolution is still applied so that both origins
+			 * behave the same. Round-tripping through the JSON encoder rather than calling
+			 * JsonSerializable::jsonSerialize() directly keeps this resolution identical to the client's,
+			 * including for an object which serializes to another serializable object. When the encoding fails
+			 * the object is left in place, to be reported as a usage error below. Note that it rarely does
+			 * fail: wp_json_encode() retries through _wp_json_sanity_check(), which rebuilds the object from
+			 * its public properties and so ignores jsonSerialize() altogether. An object whose serialized form
+			 * JSON cannot represent therefore resolves to whatever that rebuild encodes to, which is what the
+			 * client is sent for it as well.
+			 *
+			 * A throwing JsonSerializable::jsonSerialize() is caught for the same reason the value is checked
+			 * at all: a binding must not be able to abort the render. An exception escaping here would leave
+			 * `$context_stack` and `$namespace_stack` unrestored for every later `process_directives()` call
+			 * on this instance, so the object is treated as one which failed to encode.
+			 */
+			if ( is_object( $result ) ) {
+				try {
+					$encoded = wp_json_encode( $result );
+				} catch ( Throwable $e ) {
+					$encoded = false;
+				}
+				if ( false !== $encoded ) {
+					$result = json_decode( $encoded );
+				}
+			}
+
+			/*
+			 * Only a value which can be sent to the client may be stored in an attribute value. Strings and
+			 * booleans are passed in as-is, numbers are formatted, and everything else is rejected as a usage
+			 * error.
+			 *
+			 * An object which does not serialize to a scalar is rejected even when it defines `__toString()`,
+			 * which PHP would otherwise coerce for the string parameters of the escaping functions. Its string
+			 * representation is not what the client evaluates this reference to, whether that is the form
+			 * serialized into the store or the return value of a derived state's client-side implementation,
+			 * so the two could disagree once the directive is evaluated during hydration.
+			 */
+			if ( null !== $result ) {
+				if ( ! is_scalar( $result ) ) {
+					_doing_it_wrong(
+						__METHOD__,
+						sprintf(
+							/* translators: %s: The attribute name. */
+							__( 'Attempted to bind a non-scalar value to the "%s" attribute. Ensure the state/context property or the derived state closure resolves to a string, number, or boolean.' ),
+							esc_html( $entry['suffix'] )
+						),
+						'7.1.0'
+					);
+					$result = null;
+				} elseif ( is_int( $result ) || is_float( $result ) ) {
+					/*
+					 * A number is formatted by the JSON encoder rather than cast to string, so that the
+					 * attribute value matches the number the client receives for this same reference. Casting
+					 * a float is locale-dependent before PHP 8.0, and rounds to `precision` rather than to the
+					 * encoder's `serialize_precision`.
+					 *
+					 * This closes the cases which differ in practice, not every one. A float written in
+					 * exponent notation still disagrees, since PHP encodes 1e25 as `1.0e+25` where JavaScript
+					 * renders it as `1e+25`, as does negative zero, and an integer above the range JavaScript
+					 * can represent exactly is rounded once it reaches the client. Casting diverged on all
+					 * three as well, so none is a regression.
+					 */
+					$encoded = wp_json_encode( $result );
+					if ( JSON_ERROR_INF_OR_NAN === json_last_error() ) {
+						/*
+						 * The encoder only rejects INF and NAN, of which JSON can represent neither. When such
+						 * a value is stored in state, the store itself also fails to encode in its entirety,
+						 * and the client is sent an empty script tag in place of all of its state; only
+						 * removing the value from the state resolves that. A derived state closure returning
+						 * one never reaches the store, so there only the binding itself is affected.
+						 */
+						_doing_it_wrong(
+							__METHOD__,
+							sprintf(
+								/* translators: %s: The attribute name. */
+								__( 'Attempted to bind a non-finite number to the "%s" attribute. Ensure the state/context property or the derived state closure resolves to a finite number or a string.' ),
+								esc_html( $entry['suffix'] )
+							),
+							'7.1.0'
+						);
+						$result = null;
+					} else {
+						$result = $encoded;
+					}
+				}
+			}
 
 			if (
 				null !== $result &amp;&amp;
@@ -51,6 +162,7 @@
 				) {
 					$result = $result ? 'true' : 'false';
 				}
+
 				$p-&gt;set_attribute( $entry['suffix'], $result );
 			} else {
 				$p-&gt;remove_attribute( $entry['suffix'] );
@@ -59,15 +171,25 @@
 	}
 }
 </code></pre>
-<p class="wporg-dot-link-list"><a href="https://developer.wordpress.org/reference/files/wp-includes/interactivity-api/class-wp-interactivity-api.php/">View all references</a> <a href="https://core.trac.wordpress.org/browser/tags/7.0/src/wp-includes/interactivity-api/class-wp-interactivity-api.php#L1024">View on Trac</a> <a href="https://github.com/WordPress/wordpress-develop/blob/7.0/src/wp-includes/interactivity-api/class-wp-interactivity-api.php#L1024-L1074">View on GitHub</a></p></section>  <section><h2 id="changelog">Changelog</h2> <section style="margin-top:var(--wp--preset--spacing--20)"><figure class="wp-block-table "><table>
+<p class="wporg-dot-link-list"><a href="https://developer.wordpress.org/reference/file/wp-includes/interactivity-api/class-wp-interactivity-api.php/">View all references</a> <a href="https://core.trac.wordpress.org/browser/tags/7.2/src/wp-includes/interactivity-api/class-wp-interactivity-api.php#L1243">View on Trac</a> <a href="https://github.com/WordPress/wordpress-develop/blob/7.2/src/wp-includes/interactivity-api/class-wp-interactivity-api.php#L1243-L1405">View on GitHub</a></p></section>  <section><h2 id="changelog">Changelog</h2> <section style="margin-top:var(--wp--preset--spacing--20)"><figure class="wp-block-table "><table>
 <thead><tr>
 <th scope="col">Version</th>
 <th scope="col">Description</th>
 </tr></thead>
-<tbody><tr class="">
+<tbody>
+<tr class="">
+<td><a href="https://developer.wordpress.org/reference/since/7.2.0/">7.2.0</a></td>
+<td><span class="since-description">Event handler bind directives are removed.</span></td>
+</tr>
+<tr class="">
+<td><a href="https://developer.wordpress.org/reference/since/7.1.0/">7.1.0</a></td>
+<td><span class="since-description">An object is resolved to whatever it serializes to for the client, a number is formatted by the JSON encoder, and a value which cannot be sent to the client is rejected rather than passed to <a href="../wp_html_tag_processor/set_attribute.html" rel="method">WP_HTML_Tag_Processor::set_attribute()</a>.</span></td>
+</tr>
+<tr class="">
 <td><a href="https://developer.wordpress.org/reference/since/6.5.0/">6.5.0</a></td>
 <td>Introduced.</td>
-</tr></tbody>
+</tr>
+</tbody>
 </table></figure></section> </section><div class="_attribution">
   <p class="_attribution-p">
     &copy; 2003&ndash;2026 WordPress Foundation<br>Licensed under the GNU GPLv2+ License.<br>

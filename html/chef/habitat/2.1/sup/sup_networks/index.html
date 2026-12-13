@@ -1,0 +1,74 @@
+<nav aria-label="breadcrumb" id="breadcrumb" class="hide-for-print"><ol>
+<li><a href="../../../../index.html">Documentation</a></li>
+<li><a href="../../index.html">Chef Habitat</a></li>
+<li><a href="../index.html">Supervisors</a></li>
+</ol></nav><div id="col-content" data-swiftype-index="true">
+<div id="supervisor-networks"><h1>Supervisor networks</h1></div>
+<div class="prose">
+<p>Chef Habitat Supervisors communicate with each other using gossip algorithms, which underpin membership management, leadership election, and service discovery in Chef Habitat. By peering with a single existing Supervisor, a new Supervisor gradually learns about <em>all</em> Supervisors in a Chef Habitat network. The gossip algorithm has built-in features to counteract brief network splits, but you still need to design a robust Supervisor network.</p>
+<h2 id="the-initial-peer">The initial peer</h2>
+<p>While a Chef Habitat Supervisor doesn’t need to connect with other Supervisors to be useful, a Supervisor network unlocks the full platform value of Chef Habitat. To do this, a Supervisor must be given the address of at least one other Supervisor in the network when it starts; this is known as the <em>initial peer problem</em>. You can think of a Supervisor network as an exclusive members-only club: you must first know a member to become a member yourself.</p>
+<p>This Supervisor doesn’t know about any other Supervisors, and will (at least initially) run in complete isolation.</p>
+<div class="highlight"><pre tabindex="0" class="highlight" data-language="ruby"><code class="language-sh" data-lang="sh"><span style="display:flex"><span>hab sup run
+</span></span></code></pre></div>
+<p>This Supervisor, on the other hand, will start up knowing about three other Supervisors, and will quickly establish contact with each of them. Thanks to the gossip mechanism, it will also find out about every other Supervisor those initial Supervisors know about. Similarly, every other Supervisor will discover the presence of <em>this</em> new Supervisor.</p>
+<div class="highlight"><pre tabindex="0" class="highlight" data-language="ruby"><code class="language-sh" data-lang="sh"><span style="display:flex"><span>hab sup run --peer<span style="color:#666">=</span>192.168.0.1 --peer<span style="color:#666">=</span>192.168.0.2 --peer<span style="color:#666">=</span>192.168.0.3
+</span></span></code></pre></div>
+<p>Peering is symmetric. Even though the first Supervisor above didn’t start out peered with any other Supervisors, it can still become part of a Supervisor network if another Supervisor declares it to be a peer.</p>
+<h2 id="managing-membership-with-swim">Managing membership with swim</h2>
+<p>In order for Chef Habitat’s network functionality to work, the Supervisors must first know which other Supervisors they can communicate with. This is a problem of maintaining membership lists, and is achieved using the membership protocol known as <em>SWIM</em>. As detailed above, we must first “seed” a Supervisor’s membership list with at least one “peer”; that is, another Supervisor that it can communicate with.</p>
+<p>Given a non-empty membership list, the Supervisor can begin probing members of that list to see if they’re still alive and running. Supervisor A sends a message to Supervisor B, effectively asking if it’s still there. If Supervisor B is available, it replies to Supervisor A and sends contact information for up to five Supervisors that <em>it</em> has in its membership list (Supervisor A also sends these introductions in its initial message). In this way, Supervisors can both maintain and <em>grow</em> their membership lists. In short order, Supervisor A learns about all other Supervisors in the network, and they learn about Supervisor A.</p>
+<p>If Supervisor A can’t establish contact with Supervisor B, it doesn’t immediately consider B dead. That would be too strict and could lead to unnecessary service flapping. Instead, Supervisor A marks Supervisor B as suspect. In this case, it asks Supervisor C (another Supervisor in its membership list) if it can contact Supervisor B. If Supervisor C can make contact, it relays that information back to Supervisor A, which then marks Supervisor B alive again. This scenario can arise, for example, if there is a network split between Supervisors A and B, but not between A and C, or B and C. Similarly, network congestion could delay messages so that Supervisor A’s request times out before Supervisor B’s reply can make it back.</p>
+<p>If no Supervisor can make contact with Supervisor B, either directly or indirectly, the network marks Supervisor B as “confirmed” dead. In this case, Supervisor B is effectively removed from all membership lists across the network. As a result, no Supervisors try to contact it again. This is what happens when you shut down a Supervisor; the rest of the network realizes it’s gone and can reconfigure services to stop communicating with services that were running on it.</p>
+<p>If, on the other hand, Supervisor B is started back up again, it can rejoin the network. All the other Supervisors will (through the same SWIM mechanism described) recognize that it’s back, and will mark it as alive once again. Services will be reconfigured to communicate with Supervisor B’s services as appropriate.</p>
+<p>This mechanism forms the foundation of the Chef Habitat network, but it can’t provide a completely robust network by itself. For that, you need something additional.</p>
+<h2 id="permanent-peers">Permanent peers</h2>
+<p>An important thing to keep in mind about the basic SWIM mechanism is that if two Supervisors are separated long enough, each will eventually view the other as dead and stop trying to reestablish contact. While this is the behavior you want when you intentionally shut down a Supervisor, it’s definitely <em>not</em> the behavior you want if your Chef Habitat network experiences an extended network incident. In such a case, you could end up with two (or more) smaller Supervisor networks that are still <em>internally</em> connected, but completely disconnected <em>from each other</em>. Supervisors in “Network A” would view those in “Network B” as dead, and vice versa. After network connectivity is restored, you could still have a fractured network because each network collectively considers the other dead.</p>
+<p>By starting a few Supervisors in the network using the <code>--permanent-peer</code> option, additional information is gossiped about those Supervisors. In effect, it tells other Supervisors to <em>always</em> try to reestablish contact with a permanent peer, even if that Supervisor currently considers the permanent peer dead. This provides a mechanism for split networks to stitch themselves back together after a split is resolved.</p>
+<h2 id="the-bastion-ring">The “bastion ring”</h2>
+<p>Defining a few Supervisors as permanent peers <em>will</em> provide a robust network, but without care, it can be less than ideal. We recommend running a small number of Supervisors as permanent peers, and running <em>no services</em> on those Supervisors. In modern dynamic architectures, it’s common for nodes to come and go; VMs may be shut down, and containers can be rescheduled. If <em>all</em> Supervisors are permanent peers, you can create unnecessary network traffic as Supervisors come and go over time. Each Supervisor would try to maintain contact with every Supervisor that has ever been a member of the network.</p>
+<p>If your permanent peer Supervisors aren’t running any services, they will be less subject to the pressures that would cause service-running Supervisors to come and go. They can exist solely to anchor the entire Supervisor network.</p>
+<h2 id="pulling-it-all-together-a-robust-supervisor-network">Pulling it all together: a robust Supervisor network</h2>
+<p>Using these patterns, you can create a robust Chef Habitat network architecture. In fact, this is the same architecture the Chef Habitat team uses to run the public <a href="https://bldr.habitat.sh" rel="external">Builder service</a>.</p>
+<h3 id="create-the-bastion-ring">Create the bastion ring</h3>
+<p>First, set up three Supervisors (A, B, and C) as permanent peers, all mutually peered to each other:</p>
+<div class="highlight"><pre tabindex="0" class="highlight" data-language="ruby"><code class="language-sh" data-lang="sh"><span style="display:flex"><span><span style="color:#60a0b0;font-style:italic"># Supervisor "A"</span>
+</span></span><span style="display:flex"><span>hab sup run --permanent-peer --peer<span style="color:#666">=</span>&lt;IP_ADDRESS_B&gt; --peer<span style="color:#666">=</span>&lt;IP_ADDRESS_C&gt;
+</span></span><span style="display:flex"><span><span style="color:#60a0b0;font-style:italic"># Supervisor "B"</span>
+</span></span><span style="display:flex"><span>hab sup run --permanent-peer --peer<span style="color:#666">=</span>&lt;IP_ADDRESS_A&gt; --peer<span style="color:#666">=</span>&lt;IP_ADDRESS_C&gt;
+</span></span><span style="display:flex"><span><span style="color:#60a0b0;font-style:italic"># Supervisor "C"</span>
+</span></span><span style="display:flex"><span>hab sup run --permanent-peer --peer<span style="color:#666">=</span>&lt;IP_ADDRESS_A&gt; --peer<span style="color:#666">=</span>&lt;IP_ADDRESS_B&gt;
+</span></span></code></pre></div>
+<p>Replace:</p>
+<ul><li>
+<code>&lt;IP_ADDRESS_X&gt;</code> with the IP address that a peer Supervisor is reachable at.</li></ul>
+<p>These Supervisors should never run services. They <em>can</em>, however, serve as convenient, well-known, and stable entry points to the network for tasks like injecting configuration with <code>hab config apply</code>, adding files with <code>hab file upload</code>, and departing Supervisors with <code>hab sup depart</code>.</p>
+<h3 id="peer-additional-supervisors-to-the-bastion-supervisors">Peer additional Supervisors to the bastion Supervisors</h3>
+<p>Each additional Supervisor you add to the network should be peered to <em>at least one</em> bastion ring Supervisor. Technically, only one peer is necessary, because it provides access to the rest of the network. However, a Supervisor might not fully connect to all peers if it joins <em>during</em> a network split event. For convention and redundancy, peer to <em>all</em> bastion ring Supervisors, like this:</p>
+<div class="highlight"><pre tabindex="0" class="highlight" data-language="ruby"><code class="language-sh" data-lang="sh"><span style="display:flex"><span><span style="color:#60a0b0;font-style:italic"># Supervisor "D" (a "normal" Supervisor)</span>
+</span></span><span style="display:flex"><span>hab sup run --peer<span style="color:#666">=</span>&lt;IP_ADDRESS_A&gt; --peer<span style="color:#666">=</span>&lt;IP_ADDRESS_B&gt; --peer<span style="color:#666">=</span>&lt;IP_ADDRESS_C&gt;
+</span></span></code></pre></div>
+<p>This Supervisor <em>should</em> be used to run services, but <em>shouldn’t</em> be started as a permanent peer.</p>
+<h2 id="conclusion">Conclusion</h2>
+<p>This overview should give you a clearer understanding of how Chef Habitat networking works, and how to use it to provide a robust network foundation for your services.</p>
+<p>If you prefer a concise summary, the advice above can be reduced to:</p>
+<ol>
+<li>Run three mutually-peered, permanent Supervisors</li>
+<li>Never run services on those Supervisors</li>
+<li>Peer all other Supervisors to those first three</li>
+</ol>
+<h2 id="related-reading">Related reading</h2>
+<p>If you want additional details, the following technical journal articles describe the algorithms that form the basis of Chef Habitat’s gossip system:</p>
+<ul>
+<li>
+<a href="https://www.cs.cornell.edu/projects/Quicksilver/public_pdfs/SWIM.pdf" rel="external">SWIM: Scalable Weakly-consistent Infection-style Process Group Membership Protocol</a> by Abhinandan Das, Indranil Gupta, Ashish Motivala.</li>
+<li>
+<a href="https://doi.org/10.1007/978-3-540-25840-7_6" rel="external">A Robust and Scalable Peer-to-Peer Gossiping Protocol</a> by Spyros Voulgaris, Mark Jelasity, and Maarten van Steen.</li>
+</ul>
+</div>
+</div><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; Chef Software, Inc.<br>Licensed under the Creative Commons Attribution 3.0 Unported License.<br>The Chef&trade; Mark and Chef Logo are either registered trademarks/service marks or trademarks/servicemarks of Chef, in the United States and other countries and are used with Chef Inc's permission.<br>We are not affiliated with, endorsed or sponsored by Chef Inc.<br>
+    <a href="https://docs.chef.io/habitat/2.1/sup/sup_networks/" class="_attribution-link">https://docs.chef.io/habitat/2.1/sup/sup_networks/</a>
+  </p>
+</div>

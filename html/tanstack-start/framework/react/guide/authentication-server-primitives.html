@@ -1,0 +1,331 @@
+<h1>Authentication Server Primitives</h1>
+<p>This guide covers the <strong>server-side primitives</strong> for building authentication in TanStack Start: session cookies, session lookup, OAuth, password-reset hardening, CSRF, and rate limiting. It pairs with the <a href="https://tanstack.com/router/latest/docs/guide/authenticated-routes">routing-side guide</a> (<code>_authenticated</code> layout, <code>beforeLoad</code>, redirects, RBAC).</p>
+<p>If you can use a managed solution like <a href="https://go.clerk.com/wOwHtuJ" target="_blank" rel="noopener">Clerk</a> or <a href="https://workos.com/" target="_blank" rel="noopener">WorkOS</a>, prefer that — they handle most of what this guide describes. Read on if you're rolling your own.</p>
+<h2 id="protect-data-first">Protect Data First</h2>
+<p>Authentication has a data/API boundary and a route/UI layer. The data boundary is the security boundary: every server function, server route, or API endpoint that reads or writes private data must authorize the request before returning data or mutating state.</p>
+<ul>
+<li>
+<strong>Data/API boundary</strong> (this guide): issue and verify session cookies, exchange OAuth codes, hash and verify passwords, rate-limit credential endpoints, defeat user enumeration, and authorize private data access.</li>
+<li>
+<strong>Route/UI layer</strong> (<code>router-core/auth-and-guards</code>): redirect unauthenticated users away from screens they cannot use, gate UI on roles/permissions, surface a login form, and avoid triggering requests that would fail anyway.</li>
+</ul>
+<blockquote><p><strong>A route guard is not a data authorization boundary.</strong> Server functions and server routes are API endpoints; they are reachable independently of the route that calls them. Auth must be enforced in the handler or middleware for the endpoint that touches private data. <code>beforeLoad</code> is for route UX.</p></blockquote>
+<h2 id="session-cookies">Session Cookies</h2>
+<p>The default session storage is an HTTP-only cookie. The cookie can hold:</p>
+<ul>
+<li>An <strong>opaque session ID</strong> that the server looks up in a database (recommended — easy to revoke).</li>
+<li>A <strong>signed/encrypted token</strong> that carries the session payload itself (stateless, but revocation is harder).</li>
+</ul>
+<p>Whichever you choose, the cookie flags matter:</p>
+<pre data-language="typescript">// src/server/session.ts
+import {
+  deleteCookie,
+  getCookie,
+  setCookie,
+} from '@tanstack/react-start/server'
+
+const SESSION_COOKIE = '__Host-session'
+const ONE_DAY = 60 * 60 * 24
+
+const sessionCookieOptions = {
+  httpOnly: true,
+  secure: true,
+  sameSite: 'lax',
+  path: '/',
+} as const
+
+export function setSessionCookie(token: string) {
+  setCookie(SESSION_COOKIE, token, {
+    ...sessionCookieOptions,
+    maxAge: ONE_DAY,
+  })
+}
+
+export function clearSessionCookie() {
+  deleteCookie(SESSION_COOKIE, sessionCookieOptions)
+}
+
+export function readSessionToken(): string | null {
+  return getCookie(SESSION_COOKIE) ?? null
+}</pre>
+<p>Write cookies with <code>setCookie</code> (or <code>appendResponseHeader('set-cookie', serialized)</code> for a cookie that a library already serialized). Do not use <code>setResponseHeader('Set-Cookie', ...)</code> for this: it replaces every cookie on the outgoing response, including cookies set by other middleware or returned by a handler.</p>
+<table>
+<thead><tr>
+<th>Flag</th>
+<th>Why</th>
+</tr></thead>
+<tbody>
+<tr>
+<td><code>HttpOnly</code></td>
+<td>JavaScript can't read the cookie. An XSS bug can't exfiltrate the session.</td>
+</tr>
+<tr>
+<td><code>Secure</code></td>
+<td>HTTPS only. Required when using the <code>__Host-</code> prefix.</td>
+</tr>
+<tr>
+<td><code>SameSite=Lax</code></td>
+<td>Sent on top-level navigations; blocks most cross-site CSRF on POST. Use <code>Strict</code> for higher-risk apps where loss of cross-site GET navigation is acceptable.</td>
+</tr>
+<tr>
+<td>
+<code>__Host-</code> prefix</td>
+<td>Binds the cookie to the exact origin. No <code>Domain</code> attribute, <code>Path=/</code>, <code>Secure</code> required. Defeats subdomain-takeover session fixation.</td>
+</tr>
+<tr>
+<td><code>Path=/</code></td>
+<td>Required by <code>__Host-</code>.</td>
+</tr>
+<tr>
+<td><code>Max-Age</code></td>
+<td>Bounded lifetime. Pair with server-side rotation.</td>
+</tr>
+</tbody>
+</table>
+<h2 id="session-lookup-as-middleware">Session Lookup as Middleware</h2>
+<p>Centralize session loading in middleware so every protected handler sees a typed session:</p>
+<pre data-language="typescript">// src/server/auth-middleware.ts
+import { createMiddleware } from '@tanstack/react-start'
+import { readSessionToken } from './session'
+
+export const authMiddleware = createMiddleware({ type: 'function' }).server(
+  async ({ next }) =&gt; {
+    const token = readSessionToken()
+    const session = token ? await db.sessions.findValid(token) : null
+    if (!session) throw new Error('Unauthorized')
+    return next({ context: { session } })
+  },
+)</pre>
+<p>Attach to every protected server function:</p>
+<pre data-language="typescript">import { createServerFn } from '@tanstack/react-start'
+import { authMiddleware } from '~/server/auth-middleware'
+
+export const getMyOrders = createServerFn({ method: 'GET' })
+  .middleware([authMiddleware])
+  .handler(async ({ context }) =&gt; {
+    return db.orders.findMany({ where: { userId: context.session.userId } })
+  })</pre>
+<h2 id="login">Login</h2>
+<pre data-language="typescript">// src/server/login.functions.ts
+import { createServerFn } from '@tanstack/react-start'
+import { z } from 'zod'
+import { setSessionCookie } from './session'
+
+export const login = createServerFn({ method: 'POST' })
+  .validator(z.object({ email: z.string().email(), password: z.string() }))
+  .handler(async ({ data }) =&gt; {
+    const user = await db.users.findByEmail(data.email)
+    // Always run verifyPasswordHash — even when the user doesn't exist —
+    // so the user-not-found branch takes the same time as wrong-password.
+    // DUMMY_PASSWORD_HASH is a hash of any throwaway password computed once
+    // at startup with the same algorithm/cost as real password hashes.
+    const hashToCheck = user?.passwordHash ?? DUMMY_PASSWORD_HASH
+    const passwordMatches = await verifyPasswordHash(hashToCheck, data.password)
+    const ok = user != null &amp;&amp; passwordMatches
+    if (!ok) throw new Error('Invalid email or password')
+
+    // Rotate: destroy any existing session, then issue fresh.
+    await db.sessions.revokeAllForUser(user.id)
+    const token = await db.sessions.create({ userId: user.id })
+    setSessionCookie(token)
+    return { ok: true }
+  })</pre>
+<p>The <code>Invalid email or password</code> message is identical for "user not found" and "wrong password". The dummy-hash technique above also makes the timing identical: without it, the no-user branch returns instantly while the wrong-password branch spends ~100ms on the hash compare, leaking account existence over the wire.</p>
+<h2 id="logout">Logout</h2>
+<pre data-language="typescript">import { createServerFn } from '@tanstack/react-start'
+import { authMiddleware } from '~/server/auth-middleware'
+import { clearSessionCookie } from '~/server/session'
+
+export const logout = createServerFn({ method: 'POST' })
+  .middleware([authMiddleware])
+  .handler(async ({ context }) =&gt; {
+    await db.sessions.revoke(context.session.id)
+    clearSessionCookie()
+    return { ok: true }
+  })</pre>
+<h2 id="oauth-state-pkce">OAuth: state + PKCE</h2>
+<p>For OAuth authorization-code flow:</p>
+<ul>
+<li>Generate a one-time random <code>state</code> parameter — prevents CSRF on the callback.</li>
+<li>Generate a PKCE <code>code_verifier</code>/<code>code_challenge</code> pair — defends against authorization-code interception.</li>
+<li>Store both in a short-lived signed cookie keyed to this exact attempt.</li>
+</ul>
+<pre data-language="typescript">// src/server/oauth.functions.ts
+import { createServerFn } from '@tanstack/react-start'
+import { redirect } from '@tanstack/react-router'
+import { setCookie } from '@tanstack/react-start/server'
+import crypto from 'node:crypto'
+
+const OAUTH_STATE_COOKIE = '__Host-oauth'
+
+function base64url(buf: Buffer) {
+  return buf
+    .toString('base64')
+    .replace(/=/g, '')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+}
+
+export const startOAuth = createServerFn({ method: 'GET' }).handler(
+  async () =&gt; {
+    const state = base64url(crypto.randomBytes(32))
+    const verifier = base64url(crypto.randomBytes(32))
+    const challenge = base64url(
+      crypto.createHash('sha256').update(verifier).digest(),
+    )
+
+    setCookie(OAUTH_STATE_COOKIE, signed({ state, verifier }), {
+      httpOnly: true,
+      secure: true,
+      sameSite: 'lax',
+      path: '/',
+      maxAge: 600,
+    })
+
+    throw redirect({
+      href:
+        `https://provider.example/authorize` +
+        `?response_type=code` +
+        `&amp;client_id=${process.env.OAUTH_CLIENT_ID}` +
+        `&amp;redirect_uri=${encodeURIComponent(process.env.OAUTH_REDIRECT_URI!)}` +
+        `&amp;state=${state}` +
+        `&amp;code_challenge=${challenge}` +
+        `&amp;code_challenge_method=S256`,
+    })
+  },
+)</pre>
+<p>In the callback handler:</p>
+<ol>
+<li>Read the cookie, verify its signature, and extract <code>state</code> + <code>verifier</code>.</li>
+<li>Compare cookie-state to the <code>state</code> query param. If they don't match, abort.</li>
+<li>Exchange the authorization code for an access token, sending <code>code_verifier</code> along with it.</li>
+<li>Fetch the user profile, find/create the local user record, issue a session.</li>
+<li>Clear the OAuth cookie.</li>
+</ol>
+<p>If any of those checks fail, the request did not originate from your <code>startOAuth</code> and must be rejected.</p>
+<h2 id="password-reset-defeat-user-enumeration">Password Reset: defeat user enumeration</h2>
+<p>The reset endpoint must NOT tell the caller whether a given email is registered. Returning 200 vs 404 — or even different copy — leaks user existence to anyone who can hit the endpoint.</p>
+<pre data-language="typescript">import { createServerFn } from '@tanstack/react-start'
+import { z } from 'zod'
+
+export const requestPasswordReset = createServerFn({ method: 'POST' })
+  .validator(z.object({ email: z.string().email() }))
+  .handler(async ({ data }) =&gt; {
+    const user = await db.users.findByEmail(data.email)
+    if (user) {
+      const token = await db.passwordResets.issue(user.id)
+      await sendResetEmail(user.email, token)
+    }
+    // Same response, same body, regardless of existence.
+    return { ok: true }
+  })</pre>
+<p>Do NOT:</p>
+<ul>
+<li>Return 200 if exists, 404 if not.</li>
+<li>Vary the message ("we sent you a link" vs "no account found").</li>
+<li>Skip the work when the user doesn't exist (timing leak — measurable from the wire).</li>
+</ul>
+<h2 id="csrf-for-non-get-rpcs">CSRF for non-GET RPCs</h2>
+<p><code>SameSite=Lax</code> on the session cookie blocks most cross-site CSRF for POST/PUT/DELETE. Two cases need explicit defense:</p>
+<ol>
+<li>
+<strong>GET-that-mutates</strong> — never. Use POST/PUT/DELETE for any mutation.</li>
+<li>
+<strong>POST from a sibling subdomain</strong> — <code>SameSite=Lax</code> does not block this; verify the <code>Origin</code> header matches your app.</li>
+</ol>
+<pre data-language="typescript">import { createMiddleware } from '@tanstack/react-start'
+import { getRequest } from '@tanstack/react-start/server'
+
+export const csrfMiddleware = createMiddleware().server(async ({ next }) =&gt; {
+  const request = getRequest()
+  if (request.method !== 'GET' &amp;&amp; request.method !== 'HEAD') {
+    const origin = request.headers.get('origin')
+    // Compare the FULL origin (scheme + host + port) — host alone lets
+    // http://example.com pass a check meant for https://example.com.
+    if (!origin || new URL(origin).origin !== process.env.APP_ORIGIN) {
+      throw new Error('Origin check failed')
+    }
+  }
+  return next()
+})</pre>
+<p>Attach this in <code>src/start.ts</code> global <code>requestMiddleware</code> so it runs on every non-GET request, including server routes and SSR.</p>
+<h2 id="rate-limiting-auth-endpoints">Rate Limiting Auth Endpoints</h2>
+<p>A login endpoint without rate limiting is a credential-stuffing target. Limit per IP (and per-account if you can identify the user) with a sliding window or token bucket.</p>
+<pre data-language="typescript">import { createMiddleware } from '@tanstack/react-start'
+import { getRequest } from '@tanstack/react-start/server'
+
+function rateLimitMiddleware(opts: {
+  key: string
+  max: number
+  windowMs: number
+}) {
+  return createMiddleware().server(async ({ next }) =&gt; {
+    const request = getRequest()
+    const ip =
+      request.headers.get('cf-connecting-ip') ??
+      request.headers.get('x-forwarded-for')?.split(',')[0] ??
+      'unknown'
+    const allowed = await rateLimiter.consume(
+      `rl:${opts.key}:${ip}`,
+      opts.max,
+      opts.windowMs,
+    )
+    if (!allowed) throw new Error('Too many requests')
+    return next()
+  })
+}
+
+export const login = createServerFn({ method: 'POST' }).middleware([
+  rateLimitMiddleware({ key: 'login', max: 5, windowMs: 60_000 }),
+])
+// ...</pre>
+<h2 id="session-rotation">Session Rotation</h2>
+<p>Whenever the user's privileges change — login, logout, password change, role grant — destroy the old session and issue a new one. This neutralizes session-fixation attacks where an attacker plants their own session ID in the victim's browser before the privilege change.</p>
+<pre data-language="typescript">// On login: revoke any pre-login session, create fresh.
+await db.sessions.revokeAllForUser(user.id)
+const token = await db.sessions.create({ userId: user.id })
+setSessionCookie(token)
+
+// On password change / role grant:
+await db.sessions.revokeAllForUser(user.id)
+const token = await db.sessions.create({ userId: user.id })
+setSessionCookie(token)</pre>
+<h2 id="read-cookies-and-env-per-request-not-at-module-scope">Read Cookies and Env Per Request, Not at Module Scope</h2>
+<p>Module-scope reads are wrong on two axes:</p>
+<ul>
+<li>
+<strong>Security:</strong> they can be inlined into the client bundle.</li>
+<li>
+<strong>Correctness on edge runtimes:</strong> Cloudflare Workers (and others) inject env at request time. Module-level reads run before any request exists and evaluate to <code>undefined</code> even on the server.</li>
+</ul>
+<pre data-language="typescript">// ❌ Wrong
+const SESSION_SECRET = process.env.SESSION_SECRET
+export function signSession(payload) {
+  return sign(payload, SESSION_SECRET)
+}
+
+// ✅ Right
+export function signSession(payload) {
+  return sign(payload, process.env.SESSION_SECRET)
+}</pre>
+<p>See <a href="execution-model.html#module-level-processenv-reads">Execution Model: Module-Level <code>process.env</code> Reads</a> for the full rule.</p>
+<h2 id="see-also">See Also</h2>
+<ul>
+<li>
+<a href="authentication-overview.html">Authentication Overview</a> — choosing between partner solutions, OSS libraries, and DIY.</li>
+<li>
+<a href="https://tanstack.com/router/latest/docs/guide/authenticated-routes">Authenticated Routes (Router)</a> — the routing-side guide.</li>
+<li>
+<a href="server-functions.html">Server Functions</a> — the RPC primitive that auth lives inside.</li>
+<li>
+<a href="middleware.html">Middleware</a> — composing <code>authMiddleware</code>.</li>
+<li>
+<a href="https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html" target="_blank" rel="noopener">OWASP Cheat Sheets — Authentication</a>, <a href="https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html" target="_blank" rel="noopener">Session Management</a>, <a href="https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html" target="_blank" rel="noopener">CSRF</a>.</li>
+<li>
+<a href="https://developer.mozilla.org/docs/Web/HTTP/Headers/Set-Cookie" target="_blank" rel="noopener">MDN — Set-Cookie</a>.</li>
+</ul><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; 2021-present Tanner Linsley<br>Licensed under the MIT License.<br>
+    <a href="https://tanstack.com/start/latest/docs/framework/react/guide/authentication-server-primitives" class="_attribution-link">https://tanstack.com/start/latest/docs/framework/react/guide/authentication-server-primitives</a>
+  </p>
+</div>

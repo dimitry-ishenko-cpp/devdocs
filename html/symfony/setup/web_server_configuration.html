@@ -1,0 +1,154 @@
+<h1 id="configuring-a-web-server">Configuring a Web Server</h1>     <p>The preferred way to develop your Symfony application is to use the <a href="symfony_cli.html#symfony-cli-server">Symfony local web server</a>.</p> <p>However, when running the application in the production environment, you'll need to use a fully-featured web server. This article describes how to use Symfony with FrankenPHP, Caddy, Nginx or Apache. For the other steps needed to run your application in production, read <a href="../deployment.html">how to deploy a Symfony application</a>.</p> <div><div class="note">
+<p><span>The public directory</span></p>
+<p>The public directory is the home of all of your application's public and static files, including images, stylesheets and JavaScript files. It is also where the front controller (<code>index.php</code>) lives.</p> <p>The public directory serves as the document root when configuring your web server. In the examples below, this will be <code>/var/www/project/public/</code>.</p> <p>If your hosting provider requires you to change the <code>public/</code> directory to another location (e.g. <code>public_html/</code>) make sure you <a href="../configuration/override_dir_structure.html#override-web-dir">override the location of the public/ directory</a>.</p> </div></div>  <h2 id="frankenphp-caddy">FrankenPHP / Caddy</h2> <p>When using FrankenPHP (which includes the Caddy web server and PHP with Zend Thread Safety, also known as PHP-ZTS), you can use a configuration like this:</p> <pre data-language=""># /etc/frankenphp/Caddyfile
+example.com, www.example.com {
+    root * /var/www/project/public
+
+    # serve files directly if they can be found (e.g. CSS or JS files in public/)
+    encode zstd br gzip
+    file_server
+
+    # otherwise, use FrankenPHP's built-in PHP-ZTS
+    php_server {
+        # only fall back to root index.php aka front controller.
+        try_files {path} index.php
+
+        # optionally set the value of the environment variables used in the application
+        # env APP_ENV "prod"
+        # env APP_SECRET "&lt;app-secret-id&gt;"
+        # env DATABASE_URL "mysql://db_user:db_pass@host:3306/db_name"
+
+        # configure the FastCGI to resolve any symlinks in the root path;
+        # this ensures that OpCache is using the destination filenames,
+        # instead of the symlinks, to cache opcodes and php files see
+        # https://caddy.community/t/root-symlink-folder-updates-and-caddy-reload-not-working/10557
+        resolve_root_symlink
+    }
+
+    # return 404 for all other php files not matching the front controller
+    # this prevents access to other php files you don't want to be accessible.
+    @phpFile {
+        path *.php*
+    }
+    error @phpFile "Not found" 404
+}</pre> <p>If you want to use Caddy without FrankenPHP, you need to configure PHP-FPM (see below) and change the <code>php_server {</code> line in the above Caddyfile to:</p> <pre data-language=""># (replace "unix//var/..." with "127.0.0.1:9000" when using TCP)
+php_fastcgi unix//var/run/php/php8.3-fpm.sock {</pre> <p>See the <a href="https://frankenphp.dev/docs/" rel="external noopener noreferrer" target="_blank">FrankenPHP documentation</a> or <a href="https://caddyserver.com/docs/" rel="external noopener noreferrer" target="_blank">Caddy documentation</a> for more examples, such as using Caddy in a container infrastructure.</p>   <h2 id="configuring-php-fpm">Configuring PHP-FPM</h2> <p>Both Nginx and Apache use the PHP FastCGI process manager (PHP-FPM). Ensure that you have installed PHP-FPM (for example, on a Debian-based system you have to install the <code>php-fpm</code> package).</p> <p>PHP-FPM uses so-called <em>pools</em> to handle incoming FastCGI requests. You can configure any number of pools in the FPM configuration. In a pool you configure either a TCP socket (IP and port) or a Unix domain socket to listen on. Each pool can also be run under a different UID and GID:</p> <pre data-language="">; /etc/php/8.3/fpm/pool.d/www.conf
+
+; a pool called www
+[www]
+user = www-data
+group = www-data
+
+; use a unix domain socket
+listen = /var/run/php/php8.3-fpm.sock
+
+; or listen on a TCP connection
+; listen = 127.0.0.1:9000</pre>   <h2 id="nginx">Nginx</h2> <p>The <strong>minimum configuration</strong> to get your application running under Nginx is:</p> <pre data-language=""># /etc/nginx/conf.d/example.com.conf
+server {
+    server_name example.com www.example.com;
+    root /var/www/project/public;
+
+    location / {
+        # try to serve file directly, fall back to index.php
+        try_files $uri /index.php$is_args$args;
+    }
+
+    # optionally disable falling back to PHP script for the asset directories;
+    # nginx will return a 404 error when files are not found instead of passing the
+    # request to Symfony (improves performance but Symfony's 404 page is not displayed)
+    # location /bundles {
+    #     try_files $uri =404;
+    # }
+
+    location ~ ^/index\.php(/|$) {
+        # when using PHP-FPM as a unix socket
+        fastcgi_pass unix:/var/run/php/php8.3-fpm.sock;
+
+        # when PHP-FPM is configured to use TCP
+        # fastcgi_pass 127.0.0.1:9000;
+
+        fastcgi_split_path_info ^(.+\.php)(/.*)$;
+        include fastcgi_params;
+
+        # optionally set the value of the environment variables used in the application
+        # fastcgi_param APP_ENV prod;
+        # fastcgi_param APP_SECRET &lt;app-secret-id&gt;;
+        # fastcgi_param DATABASE_URL "mysql://db_user:db_pass@host:3306/db_name";
+
+        # When you are using symlinks to link the document root to the
+        # current version of your application, you should pass the real
+        # application path instead of the path to the symlink to PHP
+        # FPM.
+        # Otherwise, PHP's OPcache may not properly detect changes to
+        # your PHP files (see https://github.com/zendtech/ZendOptimizerPlus/issues/126
+        # for more information).
+        # Caveat: When PHP-FPM is hosted on a different machine from nginx
+        #         $realpath_root may not resolve as you expect! In this case try using
+        #         $document_root instead.
+        fastcgi_param SCRIPT_FILENAME $realpath_root$fastcgi_script_name;
+        fastcgi_param DOCUMENT_ROOT $realpath_root;
+        # Prevents URIs that include the front controller. This will 404:
+        # http://example.com/index.php/some-path
+        # Remove the internal directive to allow URIs like this
+        internal;
+    }
+
+    # return 404 for all other php files not matching the front controller
+    # this prevents access to other php files you don't want to be accessible.
+    location ~ \.php$ {
+        return 404;
+    }
+
+    error_log /var/log/nginx/project_error.log;
+    access_log /var/log/nginx/project_access.log;
+}</pre> <div class="note"> <p>Tip</p>
+<p>If you use NGINX Unit, check out the official article about <a href="https://unit.nginx.org/howto/symfony/" rel="external noopener noreferrer" target="_blank">How to run Symfony applications using NGINX Unit</a>.</p> </div> <div class="note"> <p>Tip</p>
+<p>This executes <strong>only</strong> <code>index.php</code> in the public directory. All other files ending in ".php" will be denied.</p> <p>If you have other PHP files in your public directory that need to be executed, be sure to include them in the <code>location</code> block above.</p> </div> <div class="note note-warning"> <p>Warning</p>
+<p>After you deploy to production, make sure that you <strong>cannot</strong> access the <code>index.php</code> script (i.e. <code>http://example.com/index.php</code>).</p> </div> <p>For advanced Nginx configuration options, read the official <a href="https://www.nginx.com/resources/wiki/start/topics/recipes/symfony/" rel="external noopener noreferrer" target="_blank">Nginx documentation</a>.</p>   <h2 id="apache">Apache</h2> <p>If you are running Apache 2.4+, you can use <code>mod_proxy_fcgi</code> to pass incoming requests to PHP-FPM. Install the Apache2 FastCGI mod (<code>libapache2-mod-fastcgi</code> on Debian), enable <code>mod_proxy</code> and <code>mod_proxy_fcgi</code> in your Apache configuration, and use the <code>SetHandler</code> directive to pass requests for PHP files to PHP FPM:</p> <pre data-language=""># /etc/apache2/conf.d/example.com.conf
+&lt;VirtualHost *:80&gt;
+    ServerName example.com
+    ServerAlias www.example.com
+
+    # Uncomment the following line to force Apache to pass the Authorization
+    # header to PHP: required for "basic_auth" under PHP-FPM and FastCGI
+    #
+    # SetEnvIfNoCase ^Authorization$ "(.+)" HTTP_AUTHORIZATION=$1
+
+    &lt;FilesMatch \.php$&gt;
+        # when using PHP-FPM as a unix socket
+        SetHandler proxy:unix:/var/run/php/php8.3-fpm.sock|fcgi://dummy
+
+        # when PHP-FPM is configured to use TCP
+        # SetHandler proxy:fcgi://127.0.0.1:9000
+    &lt;/FilesMatch&gt;
+
+    DocumentRoot /var/www/project/public
+    &lt;Directory /var/www/project/public&gt;
+        AllowOverride None
+        Require all granted
+        FallbackResource /index.php
+    &lt;/Directory&gt;
+
+    # uncomment the following lines if you install assets as symlinks
+    # or have problems when compiling assets (e.g. Sass or PostCSS)
+    # &lt;Directory /var/www/project&gt;
+    #     Options FollowSymlinks
+    # &lt;/Directory&gt;
+
+    # optionally disable the fallback resource for the asset directories
+    # which will allow Apache to return a 404 error when files are
+    # not found instead of passing the request to Symfony
+    # &lt;Directory /var/www/project/public/bundles&gt;
+    #     DirectoryIndex disabled
+    #     FallbackResource disabled
+    # &lt;/Directory&gt;
+
+    ErrorLog /var/log/apache2/project_error.log
+    CustomLog /var/log/apache2/project_access.log combined
+&lt;/VirtualHost&gt;</pre> <div class="note"> <p>Note</p>
+<p>If you only want to run some tests with Apache, you can run <code>composer require symfony/apache-pack</code> to create an <code>.htaccess</code> file in the <code>public/</code> directory with the rewrite rules needed to serve the Symfony application. Make sure Apache's <code>AllowOverride</code> setting is set to <code>All</code> for that directory; otherwise, the <code>.htaccess</code> file will be ignored.</p> <p>In production, however, it's recommended to move these rules to the main Apache configuration file (as shown above) to improve performance.</p> </div>     <div> This work, including the code samples, is licensed under a <a rel="license" href="https://creativecommons.org/licenses/by-sa/3.0/">Creative Commons BY-SA 3.0</a> license. </div><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; 2004&ndash;2026 Fabien Potencier<br>Licensed under the Creative Commons Attribution-ShareAlike 3.0 Unported License.<br>
+    <a href="https://symfony.com/doc/current/setup/web_server_configuration.html" class="_attribution-link">https://symfony.com/doc/current/setup/web_server_configuration.html</a>
+  </p>
+</div>

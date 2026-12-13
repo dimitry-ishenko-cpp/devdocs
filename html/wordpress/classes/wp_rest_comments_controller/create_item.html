@@ -1,10 +1,10 @@
 <h1 class="wp-block-wporg-code-reference-title">WP_REST_Comments_Controller::create_item( <span class="arg-type">WP_REST_Request</span> <span class="arg-name">$request</span> ): <span class="return-type"><a href="../wp_rest_response.html" rel="class">WP_REST_Response</a>|<a href="../wp_error.html" rel="class">WP_Error</a></span>
 </h1> <section><p>Creates a comment.</p> </section> <section><h2 id="parameters">Parameters</h2> <dl>
 <dt>
-<code>$request</code><span class="type"><span class="WP_REST_Request"><a href="../wp_rest_request.html" rel="class">WP_REST_Request</a></span></span><span class="required">required</span>
+<code>$request</code><span class="type"><a href="../wp_rest_request.html" rel="class">WP_REST_Request</a></span><span class="required">required</span>
 </dt>
 <dd><div class="desc"><span class="description">Full details about the request.</span></div></dd>
-</dl></section> <section><h2 id="return">Return</h2> <span class="return-type"><a href="../wp_rest_response.html" rel="class">WP_REST_Response</a>|<a href="../wp_error.html" rel="class">WP_Error</a></span> Response object on success, or error object on failure.</section> <section><h2 id="source">Source</h2> <pre class="wp-block-code" data-start="650" aria-label="Function source code" data-language="php"><code id="wporg-source-code" lang="php" class="language-php line-numbers">public function create_item( $request ) {
+</dl></section> <section><h2 id="return">Return</h2> <span class="return-type"><a href="../wp_rest_response.html" rel="class">WP_REST_Response</a>|<a href="../wp_error.html" rel="class">WP_Error</a></span> Response object on success, or error object on failure.</section> <section><h2 id="source">Source</h2> <pre class="wp-block-code" data-start="716" aria-label="Function source code" data-language="php"><code id="wporg-source-code" lang="php" class="language-php line-numbers">public function create_item( $request ) {
 	if ( ! empty( $request['id'] ) ) {
 		return new WP_Error(
 			'rest_comment_exists',
@@ -14,12 +14,156 @@
 	}
 
 	// Do not allow comments to be created with a non-core type.
-	if ( ! empty( $request['type'] ) &amp;&amp; ! in_array( $request['type'], array( 'comment', 'note' ), true ) ) {
+	if ( ! empty( $request['type'] ) &amp;&amp; ! in_array( $request['type'], array( 'comment', 'note', 'reaction' ), true ) ) {
 		return new WP_Error(
 			'rest_invalid_comment_type',
 			__( 'Cannot create a comment with that type.' ),
 			array( 'status' =&gt; 400 )
 		);
+	}
+
+	if ( 'note' === $request['type'] &amp;&amp; $request['parent'] ) {
+		$parent_check = $this-&gt;check_note_parent( absint( $request['parent'] ), absint( $request['post'] ) );
+
+		if ( is_wp_error( $parent_check ) ) {
+			return $parent_check;
+		}
+	}
+
+	/*
+	 * The canonical reaction key, populated once validated below so the
+	 * stored content matches what was validated (not the raw input).
+	 */
+	$reaction_key = null;
+
+	// Validate reaction-specific constraints.
+	if ( ! empty( $request['type'] ) &amp;&amp; 'reaction' === $request['type'] ) {
+		// Reaction parent must be specified.
+		if ( empty( $request['parent'] ) ) {
+			return new WP_Error(
+				'rest_comment_invalid_parent',
+				__( 'A reaction must have a parent note.' ),
+				array( 'status' =&gt; 400 )
+			);
+		}
+
+		// Reaction parent must exist and be a note.
+		$parent_comment = get_comment( $request['parent'] );
+		if ( ! $parent_comment || 'note' !== $parent_comment-&gt;comment_type ) {
+			return new WP_Error(
+				'rest_comment_invalid_parent',
+				__( 'A reaction must be attached to a note.' ),
+				array( 'status' =&gt; 400 )
+			);
+		}
+
+		/*
+		 * The parent note must belong to the post the reaction targets.
+		 * create_item_permissions_check() requires `post` and checks that the
+		 * user can edit it, so this runs before the parent's status checks:
+		 * a note on another post gets the same error whatever its status,
+		 * rather than revealing whether it is trashed, spammed or resolved.
+		 */
+		if ( ! empty( $request['post'] ) &amp;&amp; (int) $parent_comment-&gt;comment_post_ID !== (int) $request['post'] ) {
+			return new WP_Error(
+				'rest_comment_invalid_parent',
+				__( 'A reaction must be attached to a note on the same post.' ),
+				array( 'status' =&gt; 400 )
+			);
+		}
+
+		// A reaction under a trashed or spammed note would escape the trash cascade.
+		if ( in_array( $parent_comment-&gt;comment_approved, array( 'trash', 'spam' ), true ) ) {
+			return new WP_Error(
+				'rest_comment_invalid_parent',
+				__( 'A reaction cannot be added to a trashed or spam note.' ),
+				array( 'status' =&gt; 400 )
+			);
+		}
+
+		/*
+		 * Resolving a thread approves its root note, and the editor disables
+		 * reactions from then on. Hold requests from stale editor sessions
+		 * to that too, for the root note and for every reply in its thread.
+		 */
+		if ( $this-&gt;is_thread_resolved( $parent_comment ) ) {
+			return new WP_Error(
+				'rest_comment_invalid_parent',
+				__( 'A reaction cannot be added to a resolved note.' ),
+				array( 'status' =&gt; 400 )
+			);
+		}
+
+		/*
+		 * Validate the reaction content: the hex key of one of the curated
+		 * reaction emoji, as listed by self::get_note_reaction_keys() (e.g.
+		 * `2764` for the heart). Raw emoji bytes are rejected because the
+		 * comments table is not guaranteed to be utf8mb4 across all WordPress
+		 * installs; clients are expected to normalize before submitting.
+		 *
+		 * Read the content the same two ways prepare_item_for_database()
+		 * does, so `content` and `content.raw` are both accepted.
+		 */
+		$raw_content = '';
+		if ( isset( $request['content'] ) &amp;&amp; is_string( $request['content'] ) ) {
+			$raw_content = $request['content'];
+		} elseif ( isset( $request['content']['raw'] ) &amp;&amp; is_string( $request['content']['raw'] ) ) {
+			$raw_content = $request['content']['raw'];
+		}
+
+		$emoji_key = trim( wp_strip_all_tags( $raw_content ) );
+
+		if ( ! in_array( $emoji_key, self::get_note_reaction_keys(), true ) ) {
+			return new WP_Error(
+				'rest_comment_invalid_reaction',
+				__( 'Invalid reaction emoji.' ),
+				array( 'status' =&gt; 400 )
+			);
+		}
+
+		/*
+		 * A reaction is always approved. The uniqueness check, the race
+		 * cleanup below and the reaction summary only see approved rows, so
+		 * a reaction created in any other status could never be counted,
+		 * deduplicated or, since reactions cannot be updated, fixed.
+		 */
+		if ( isset( $request['status'] ) &amp;&amp; ! in_array( $request['status'], array( 'approve', 'approved', '1' ), true ) ) {
+			return new WP_Error(
+				'rest_comment_invalid_status',
+				__( 'A reaction cannot be created with that status.' ),
+				array( 'status' =&gt; 400 )
+			);
+		}
+
+		/*
+		 * Enforce uniqueness: one emoji per user per note.
+		 *
+		 * Scope to active (approved) reactions only — trashed reactions
+		 * are invisible to the user and must not block re-adding the
+		 * same emoji. The same goes for a reaction stored on another
+		 * post, which the reaction summary leaves out.
+		 */
+		$existing = get_comments(
+			array(
+				'post_id' =&gt; absint( $request['post'] ),
+				'parent'  =&gt; $request['parent'],
+				'user_id' =&gt; get_current_user_id(),
+				'type'    =&gt; 'reaction',
+				'status'  =&gt; 'approve',
+			)
+		);
+
+		foreach ( $existing as $existing_reaction ) {
+			if ( wp_strip_all_tags( $existing_reaction-&gt;comment_content ) === $emoji_key ) {
+				return new WP_Error(
+					'rest_comment_duplicate_reaction',
+					__( 'You have already reacted with this emoji.' ),
+					array( 'status' =&gt; 409 )
+				);
+			}
+		}
+
+		$reaction_key = $emoji_key;
 	}
 
 	$prepared_comment = $this-&gt;prepare_item_for_database( $request );
@@ -28,6 +172,15 @@
 	}
 
 	$prepared_comment['comment_type'] = $request['type'];
+
+	/*
+	 * Persist the validated, canonical reaction key rather than the raw
+	 * request content, so stored values stay consistent for grouping and
+	 * counting (e.g. "&lt;b&gt;2764&lt;/b&gt;" is stored as "2764").
+	 */
+	if ( null !== $reaction_key ) {
+		$prepared_comment['comment_content'] = $reaction_key;
+	}
 
 	if ( ! isset( $prepared_comment['comment_content'] ) ) {
 		$prepared_comment['comment_content'] = '';
@@ -58,6 +211,20 @@
 		&amp;&amp; empty( $prepared_comment['comment_author_url'] );
 
 	if ( is_user_logged_in() &amp;&amp; $missing_author ) {
+		$user = wp_get_current_user();
+
+		$prepared_comment['user_id']              = $user-&gt;ID;
+		$prepared_comment['comment_author']       = $user-&gt;display_name;
+		$prepared_comment['comment_author_email'] = $user-&gt;user_email;
+		$prepared_comment['comment_author_url']   = $user-&gt;user_url;
+	}
+
+	/*
+	 * Pin a reaction to the current user, whatever author details the request
+	 * carried. Author fields alone leave `user_id` at 0, which the uniqueness
+	 * check and the reaction summary both key on.
+	 */
+	if ( null !== $reaction_key ) {
 		$user = wp_get_current_user();
 
 		$prepared_comment['user_id']              = $user-&gt;ID;
@@ -100,9 +267,9 @@
 		);
 	}
 
-	// Don't check for duplicates or flooding for notes.
+	// Don't check for duplicates or flooding for notes or reactions.
 	$prepared_comment['comment_approved'] =
-		'note' === $prepared_comment['comment_type'] ?
+		in_array( $prepared_comment['comment_type'], array( 'note', 'reaction' ), true ) ?
 		'1' :
 		wp_allow_comment( $prepared_comment, true );
 
@@ -157,7 +324,55 @@
 		);
 	}
 
-	if ( isset( $request['status'] ) ) {
+	/*
+	 * The pre-insert uniqueness check is not atomic, so two concurrent
+	 * requests for the same user/note/emoji can both insert an approved
+	 * row. Converge on a single row deterministically: keep the earliest
+	 * matching reaction (lowest comment ID) and delete any later
+	 * duplicates. Every concurrent request applies the same rule, so they
+	 * all settle on the same surviving row. If this request's own row lost
+	 * the race, repoint the response to the survivor.
+	 */
+	if ( null !== $reaction_key ) {
+		$matching   = get_comments(
+			array(
+				'post_id' =&gt; absint( $request['post'] ),
+				'parent'  =&gt; $request['parent'],
+				'user_id' =&gt; get_current_user_id(),
+				'type'    =&gt; 'reaction',
+				'status'  =&gt; 'approve',
+				'orderby' =&gt; 'comment_ID',
+				'order'   =&gt; 'ASC',
+			)
+		);
+		$duplicates = array();
+		foreach ( $matching as $candidate ) {
+			if ( wp_strip_all_tags( $candidate-&gt;comment_content ) === $reaction_key ) {
+				$duplicates[] = (int) $candidate-&gt;comment_ID;
+			}
+		}
+
+		/*
+		 * Repoint whenever any matching row survives, not only when this
+		 * request still sees its own duplicate: a competing request may
+		 * already have deleted this request's row, leaving a single
+		 * survivor that is not `$comment_id`.
+		 */
+		if ( ! empty( $duplicates ) ) {
+			$survivor_id = array_shift( $duplicates );
+			foreach ( $duplicates as $duplicate_id ) {
+				wp_delete_comment( $duplicate_id, true );
+			}
+			$comment_id = $survivor_id;
+		}
+	}
+
+	/*
+	 * Reactions are inserted approved and their status was validated above.
+	 * Skipping them here also keeps a request from changing the status of a
+	 * row that the race cleanup above may have handed it from another request.
+	 */
+	if ( isset( $request['status'] ) &amp;&amp; null === $reaction_key ) {
 		$this-&gt;handle_status_param( $request['status'], $comment_id );
 	}
 
@@ -215,7 +430,7 @@
 	return $response;
 }
 </code></pre>
-<p class="wporg-dot-link-list"><a href="https://developer.wordpress.org/reference/files/wp-includes/rest-api/endpoints/class-wp-rest-comments-controller.php/">View all references</a> <a href="https://core.trac.wordpress.org/browser/tags/7.0/src/wp-includes/rest-api/endpoints/class-wp-rest-comments-controller.php#L650">View on Trac</a> <a href="https://github.com/WordPress/wordpress-develop/blob/7.0/src/wp-includes/rest-api/endpoints/class-wp-rest-comments-controller.php#L650-L859">View on GitHub</a></p></section> <section><h2 id="hooks">Hooks</h2> <dl>
+<p class="wporg-dot-link-list"><a href="https://developer.wordpress.org/reference/file/wp-includes/rest-api/endpoints/class-wp-rest-comments-controller.php/">View all references</a> <a href="https://core.trac.wordpress.org/browser/tags/7.2/src/wp-includes/rest-api/endpoints/class-wp-rest-comments-controller.php#L716">View on Trac</a> <a href="https://github.com/WordPress/wordpress-develop/blob/7.2/src/wp-includes/rest-api/endpoints/class-wp-rest-comments-controller.php#L716-L1140">View on GitHub</a></p></section> <section><h2 id="hooks">Hooks</h2> <dl>
 <dt class="wp-block-wporg-code-reference-title has-normal-font-size"><a href="../../hooks/rest_after_insert_comment.html"><span class="hook-func">do_action</span>( ‘rest_after_insert_comment’, <nobr><span class="arg-type">WP_Comment</span> <span class="arg-name">$comment</span></nobr>, <nobr><span class="arg-type">WP_REST_Request</span> <span class="arg-name">$request</span></nobr>, <nobr><span class="arg-type">bool</span> <span class="arg-name">$creating</span></nobr> )</a></dt>
 <dd>
 <p>Fires completely after a comment is created or updated via the REST API.</p> </dd>
@@ -230,10 +445,16 @@
 <th scope="col">Version</th>
 <th scope="col">Description</th>
 </tr></thead>
-<tbody><tr class="">
+<tbody>
+<tr class="">
+<td><a href="https://developer.wordpress.org/reference/since/7.2.0/">7.2.0</a></td>
+<td><span class="since-description">Added support for the <code>reaction</code> comment type.</span></td>
+</tr>
+<tr class="">
 <td><a href="https://developer.wordpress.org/reference/since/4.7.0/">4.7.0</a></td>
 <td>Introduced.</td>
-</tr></tbody>
+</tr>
+</tbody>
 </table></figure></section> </section><div class="_attribution">
   <p class="_attribution-p">
     &copy; 2003&ndash;2026 WordPress Foundation<br>Licensed under the GNU GPLv2+ License.<br>

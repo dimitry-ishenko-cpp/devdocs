@@ -1,0 +1,346 @@
+<h1 class="wp-block-wporg-code-reference-title">block_core_gallery_render( <span class="arg-type">array</span> <span class="arg-name">$attributes</span>, <span class="arg-type">string</span> <span class="arg-name">$content</span>, <span class="arg-type">array</span> <span class="arg-name">$block</span> ): <span class="return-type">string</span>
+</h1> <section><p>Renders the <code>core/gallery</code> block on the server.</p> </section> <section><h2 id="parameters">Parameters</h2> <dl>
+<dt>
+<code>$attributes</code><span class="type">array</span><span class="required">required</span>
+</dt>
+<dd><div class="desc"><span class="description">Attributes of the block being rendered.</span></div></dd>
+<dt>
+<code>$content</code><span class="type">string</span><span class="required">required</span>
+</dt>
+<dd><div class="desc"><span class="description">Content of the block being rendered.</span></div></dd>
+<dt>
+<code>$block</code><span class="type">array</span><span class="required">required</span>
+</dt>
+<dd><div class="desc"><span class="description">The block instance being rendered.</span></div></dd>
+</dl></section> <section><h2 id="return">Return</h2> <span class="return-type">string</span> The content of the block being rendered.</section> <section><h2 id="source">Source</h2> <pre class="wp-block-code" data-start="471" aria-label="Function source code" data-language="php"><code id="wporg-source-code" lang="php" class="language-php line-numbers">function block_core_gallery_render( $attributes, $content, $block ) {
+	/*
+	 * Reads global styles once per request. wp_get_global_styles() has no cache
+	 * of its own, so without this static each gallery would merge the theme.json
+	 * data again wherever the resolver does not cache the merged result.
+	 */
+	static $global_styles = null;
+
+	// Gallery blocks created before layout variations existed do not have an
+	// explicit layout attribute. Missing and malformed layout data therefore
+	// falls back to Flex so existing galleries retain their current appearance.
+	$layout         = is_array( $attributes['layout'] ?? null ) ? $attributes['layout'] : array();
+	$layout_type    = $layout['type'] ?? null;
+	$is_flex_layout = ! is_string( $layout_type ) || '' === $layout_type || 'flex' === $layout_type;
+
+	// In dynamic mode the gallery's images are resolved at render time instead of
+	// being authored as inner blocks, so `save.jsx` persists at most the
+	// gallery-level caption — a bare `&lt;figcaption&gt;`, or nothing when there is no
+	// caption. Resolve the configured source to a list of attachments, render an
+	// image block for each, and build the gallery `&lt;figure&gt;` wrapper from scratch.
+	// The gap/randomOrder/lightbox post-processing below then runs over the
+	// constructed markup unchanged.
+	if ( ! empty( $attributes['dynamicContent'] ) ) {
+		$attachment_ids = block_core_gallery_resolve_dynamic_source( $attributes['dynamicContent'], $block );
+
+		// Nothing resolved — no attachments, or an unrecognized source. Render
+		// nothing rather than an empty gallery wrapper; a saved caption is
+		// meaningless without images, so it is intentionally dropped too.
+		if ( empty( $attachment_ids ) ) {
+			return '';
+		}
+
+		// The source query only fetched IDs (`fields =&gt; ids`), which skips
+		// WP_Query's cache priming. Each image rendered below reads the
+		// attachment post and its meta (via `wp_get_attachment_image()`,
+		// `get_post()`, etc.), so warm the post and meta caches in a single pair
+		// of queries up front instead of paying ~two queries per attachment.
+		// Term cache is left cold: the render path doesn't read attachment terms.
+		if ( count( $attachment_ids ) &gt; 1 ) {
+			_prime_post_caches( $attachment_ids, false, true );
+		}
+
+		// Expose the gallery's provided context (plus galleryId/postId/postType)
+		// to each image block, since these images are rendered outside the
+		// gallery's real inner-block tree.
+		$image_context = array_merge(
+			is_array( $block-&gt;context ) ? $block-&gt;context : array(),
+			array(
+				'allowResize'          =&gt; $attributes['allowResize'] ?? false,
+				'imageCrop'            =&gt; $attributes['imageCrop'] ?? true,
+				'fixedHeight'          =&gt; $attributes['fixedHeight'] ?? true,
+				'navigationButtonType' =&gt; $attributes['navigationButtonType'] ?? 'icon',
+			)
+		);
+
+		$images_markup = '';
+		foreach ( $attachment_ids as $attachment_id ) {
+			$images_markup .= block_core_gallery_render_dynamic_image( $attachment_id, $attributes, $image_context );
+		}
+
+		// Build the wrapper rather than parsing/splicing saved markup.
+		// `get_block_wrapper_attributes()` supplies the block-support
+		// classes/styles (align, color, border, spacing, anchor id); the layout
+		// render filter adds the active layout classes downstream — the same way a
+		// static gallery's wrapper is composed (`useBlockProps.save()` plus that
+		// filter). Only the gallery-specific classes are added explicitly, and
+		// they mirror `save.jsx` (kept in sync deliberately — see that file).
+		$gallery_classes = 'wp-block-gallery has-nested-images';
+		if ( $is_flex_layout ) {
+			$gallery_classes .= isset( $attributes['columns'] )
+				? ' columns-' . (int) $attributes['columns']
+				: ' columns-default';
+			if ( $attributes['imageCrop'] ?? true ) {
+				$gallery_classes .= ' is-cropped';
+			}
+		}
+		$wrapper_attributes = get_block_wrapper_attributes( array( 'class' =&gt; $gallery_classes ) );
+
+		// In dynamic mode `save.jsx` persists only the gallery-level caption, so
+		// `$content` is the saved `&lt;figcaption&gt;` (or empty). Append it after the
+		// resolved images — matching the static gallery's `{images}{caption}`
+		// order — without parsing it.
+		$content = sprintf( '&lt;figure %s&gt;%s%s&lt;/figure&gt;', $wrapper_attributes, $images_markup, $content );
+	}
+
+	$processed_content = new WP_HTML_Tag_Processor( $content );
+	$processed_content-&gt;next_tag();
+
+	$style_attr = is_array( $attributes['style'] ?? null )
+		? $attributes['style']
+		: array();
+
+	$global_settings          = wp_get_global_settings();
+	$viewport_settings        = $global_settings['viewport'] ?? null;
+	$responsive_media_queries = array();
+	foreach ( array( 'WP_Theme_JSON_Gutenberg', 'WP_Theme_JSON' ) as $theme_json_class_name ) {
+		if ( method_exists( $theme_json_class_name, 'get_viewport_media_queries' ) ) {
+			$responsive_media_queries = $theme_json_class_name::get_viewport_media_queries( $viewport_settings );
+			break;
+		}
+	}
+
+	// Columns and cropping are Flex-only, but the aspect ratio applies in every
+	// layout, so a Gallery with a viewport aspect ratio needs the per-instance
+	// stylesheet (and the class scoping it) even when it isn't a Flex Gallery.
+	$has_viewport_aspect_ratio = false;
+	foreach ( $responsive_media_queries as $breakpoint =&gt; $media_query ) {
+		$viewport_style = $style_attr[ $breakpoint ] ?? null;
+		if (
+			is_array( $viewport_style ) &amp;&amp;
+			block_core_gallery_is_valid_aspect_ratio( $viewport_style['aspectRatio'] ?? null )
+		) {
+			$has_viewport_aspect_ratio = true;
+			break;
+		}
+	}
+
+	/*
+	 * Only generate the gap styles — and, when nothing else needs it, the unique
+	 * classname that exists solely to scope them — if the theme has not opted out
+	 * of layout styles. The responsive aspect ratio rules are not layout styles,
+	 * so they keep rendering either way.
+	 */
+	$should_generate_gap_styles = $is_flex_layout &amp;&amp; ! current_theme_supports( 'disable-layout-styles' );
+
+	if ( $should_generate_gap_styles || $has_viewport_aspect_ratio ) {
+		$unique_gallery_classname = wp_unique_id( 'wp-block-gallery-' );
+		$processed_content-&gt;add_class( $unique_gallery_classname );
+		$gallery_styles = array();
+
+		if ( $should_generate_gap_styles ) {
+			// Add a style tag for the --wp--style--unstable-gallery-gap var. The
+			// Gallery's custom Flex layout recalculates Image block widths based on
+			// the current gap so it can maintain the selected number of columns.
+
+			// --gallery-block--gutter-size is deprecated. --wp--style--gallery-gap-default should be used by themes that want to set a default
+			// gap on the gallery.
+			$fallback_gap = 'var( --wp--style--gallery-gap-default, var( --gallery-block--gutter-size, var( --wp--style--block-gap, 0.5em ) ) )';
+
+			if ( null === $global_styles ) {
+				$global_styles = function_exists( 'wp_get_global_styles' ) ? wp_get_global_styles() : array();
+			}
+
+			$global_gallery_styles = $global_styles['blocks']['core/gallery'] ?? array();
+			$global_gallery_gap    = $global_gallery_styles['spacing']['blockGap'] ?? $fallback_gap;
+			$has_block_gap         = is_array( $style_attr['spacing'] ?? null ) &amp;&amp; array_key_exists( 'blockGap', $style_attr['spacing'] );
+			// Prefer the block's own gap value, then Gallery global styles. Missing
+			// values fall back to the Gallery blockGap default.
+			$block_gap  = $has_block_gap
+				? $style_attr['spacing']['blockGap']
+				: $global_gallery_gap;
+			$gap_column = block_core_gallery_get_column_gap_value( $block_gap, $fallback_gap );
+
+			// Set the CSS variable to the column value for Gallery's flex width calculations.
+			$gallery_styles[] = array(
+				'selector'     =&gt; ".wp-block-gallery.{$unique_gallery_classname}",
+				'declarations' =&gt; array(
+					'--wp--style--unstable-gallery-gap' =&gt; $gap_column,
+				),
+			);
+		}
+
+		foreach ( $responsive_media_queries as $breakpoint =&gt; $media_query ) {
+			$viewport_style = $style_attr[ $breakpoint ] ?? null;
+
+			if ( $should_generate_gap_styles ) {
+				$has_viewport_block_gap        = is_array( $viewport_style ) &amp;&amp;
+					is_array( $viewport_style['spacing'] ?? null ) &amp;&amp;
+					array_key_exists( 'blockGap', $viewport_style['spacing'] );
+				$has_global_viewport_block_gap = is_array( $global_gallery_styles[ $breakpoint ]['spacing'] ?? null ) &amp;&amp;
+					array_key_exists( 'blockGap', $global_gallery_styles[ $breakpoint ]['spacing'] );
+
+				// Viewport-specific block values win. Gallery global viewport values
+				// only apply when the block has no base gap, so they do not override an instance value.
+				if ( $has_viewport_block_gap ) {
+					$viewport_gap = $viewport_style['spacing']['blockGap'];
+				} elseif ( ! $has_block_gap &amp;&amp; $has_global_viewport_block_gap ) {
+					$viewport_gap = $global_gallery_styles[ $breakpoint ]['spacing']['blockGap'];
+				} else {
+					$viewport_gap = null;
+				}
+
+				if ( null !== $viewport_gap ) {
+					$gallery_styles[] = array(
+						'selector'     =&gt; ".wp-block-gallery.{$unique_gallery_classname}",
+						'declarations' =&gt; array(
+							'--wp--style--unstable-gallery-gap' =&gt; block_core_gallery_get_column_gap_value(
+								$viewport_gap,
+								$fallback_gap
+							),
+						),
+						'rules_group'  =&gt; $media_query,
+					);
+				}
+
+				$gallery_styles = array_merge(
+					$gallery_styles,
+					block_core_gallery_get_responsive_flex_style_rules(
+						".{$unique_gallery_classname}",
+						$viewport_style,
+						$media_query
+					)
+				);
+			}
+
+			$gallery_styles = array_merge(
+				$gallery_styles,
+				block_core_gallery_get_responsive_aspect_ratio_style_rules(
+					".{$unique_gallery_classname}",
+					$viewport_style,
+					$media_query
+				)
+			);
+		}
+
+		wp_style_engine_get_stylesheet_from_css_rules(
+			$gallery_styles,
+			array( 'context' =&gt; 'block-supports' )
+		);
+	}
+
+	// The WP_HTML_Tag_Processor class calls get_updated_html() internally
+	// when the instance is treated as a string, but here we explicitly
+	// convert it to a string.
+	$updated_content = $processed_content-&gt;get_updated_html();
+
+	/*
+	 * Randomize the order of image blocks. Ideally we should shuffle
+	 * the `$parsed_block['innerBlocks']` via the `render_block_data` hook.
+	 * However, this hook doesn't apply inner block updates when blocks are
+	 * nested.
+	 * @todo In the future, if this hook supports updating innerBlocks in
+	 * nested blocks, it should be refactored.
+	 *
+	 * @see: https://github.com/WordPress/gutenberg/pull/58733
+	 */
+	if ( ! empty( $attributes['randomOrder'] ) ) {
+		// This pattern matches figure elements with the `wp-block-image`
+		// class to avoid the gallery's wrapping `figure` element and
+		// extract images only.
+		$pattern = '/&lt;figure[^&gt;]*\bwp-block-image\b[^&gt;]*&gt;.*?&lt;\/figure&gt;/s';
+
+		preg_match_all( $pattern, $updated_content, $matches );
+		if ( $matches ) {
+			$image_blocks = $matches[0];
+			shuffle( $image_blocks );
+
+			$i               = 0;
+			$updated_content = preg_replace_callback(
+				$pattern,
+				static function () use ( $image_blocks, &amp;$i ) {
+					return $image_blocks[ $i++ ];
+				},
+				$updated_content
+			);
+		}
+	}
+
+	// Gets all image IDs from the state that match this gallery's ID.
+	$state      = wp_interactivity_state( 'core/image' );
+	$gallery_id = $block-&gt;context['galleryId'] ?? null;
+	$image_ids  = array();
+
+	// Extracts image IDs from state metadata that match the current gallery ID.
+	if ( isset( $gallery_id ) &amp;&amp; isset( $state['metadata'] ) ) {
+		foreach ( $state['metadata'] as $image_id =&gt; $metadata ) {
+			if ( isset( $metadata['galleryId'] ) &amp;&amp; $metadata['galleryId'] === $gallery_id ) {
+				$image_ids[] = $image_id;
+			}
+		}
+	}
+
+	// If there are image IDs associated with this gallery, set interactivity
+	// attributes and order metadata for lightbox navigation.
+	if ( ! empty( $image_ids ) ) {
+		$total          = count( $image_ids );
+		$lightbox_index = 0;
+		$processor      = new WP_HTML_Tag_Processor( $updated_content );
+		$processor-&gt;next_tag();
+		$processor-&gt;set_attribute( 'data-wp-interactive', 'core/gallery' );
+		$processor-&gt;set_attribute(
+			'data-wp-context',
+			wp_json_encode(
+				array( 'galleryId' =&gt; $gallery_id ),
+				JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP
+			)
+		);
+		while ( $processor-&gt;next_tag( 'figure' ) ) {
+			$wp_key = $processor-&gt;get_attribute( 'data-wp-key' );
+			if ( $wp_key &amp;&amp; isset( $state['metadata'][ $wp_key ] ) ) {
+				$alt = $state['metadata'][ $wp_key ]['alt'];
+				wp_interactivity_state(
+					'core/image',
+					array(
+						'metadata' =&gt; array(
+							$wp_key =&gt; array(
+								'customAriaLabel'        =&gt; empty( $alt )
+									/* translators: %1$s: current image index, %2$s: total number of images */
+									? sprintf( __( 'Enlarged image %1$s of %2$s' ), $lightbox_index + 1, $total )
+									/* translators: %1$s: current image index, %2$s: total number of images, %3$s: Image alt text */
+									: sprintf( __( 'Enlarged image %1$s of %2$s: %3$s' ), $lightbox_index + 1, $total, $alt ),
+								/* translators: %1$s: current image index, %2$s: total number of images */
+								'triggerButtonAriaLabel' =&gt; sprintf( __( 'Enlarge %1$s of %2$s' ), $lightbox_index + 1, $total ),
+								'order'                  =&gt; $lightbox_index,
+							),
+						),
+					)
+				);
+				++$lightbox_index;
+			}
+		}
+		return $processor-&gt;get_updated_html();
+	}
+
+	return $updated_content;
+}
+</code></pre>
+<p class="wporg-dot-link-list"><a href="https://developer.wordpress.org/reference/file/wp-includes/blocks/gallery.php/">View all references</a> <a href="https://core.trac.wordpress.org/browser/tags/7.2/src/wp-includes/blocks/gallery.php#L471">View on Trac</a> <a href="https://github.com/WordPress/wordpress-develop/blob/7.2/src/wp-includes/blocks/gallery.php#L471-L786">View on GitHub</a></p></section>  <section><h2 id="changelog">Changelog</h2> <section style="margin-top:var(--wp--preset--spacing--20)"><figure class="wp-block-table "><table>
+<thead><tr>
+<th scope="col">Version</th>
+<th scope="col">Description</th>
+</tr></thead>
+<tbody><tr class="">
+<td><a href="https://developer.wordpress.org/reference/since/6.0.0/">6.0.0</a></td>
+<td>Introduced.</td>
+</tr></tbody>
+</table></figure></section> </section><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; 2003&ndash;2026 WordPress Foundation<br>Licensed under the GNU GPLv2+ License.<br>
+    <a href="https://developer.wordpress.org/reference/functions/block_core_gallery_render" class="_attribution-link">https://developer.wordpress.org/reference/functions/block_core_gallery_render</a>
+  </p>
+</div>

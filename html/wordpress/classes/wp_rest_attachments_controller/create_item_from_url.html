@@ -1,0 +1,161 @@
+<h1 class="wp-block-wporg-code-reference-title">WP_REST_Attachments_Controller::create_item_from_url( <span class="arg-type">WP_REST_Request</span> <span class="arg-name">$request</span> ): <span class="return-type"><a href="../wp_rest_response.html" rel="class">WP_REST_Response</a>|<a href="../wp_error.html" rel="class">WP_Error</a></span>
+</h1> <section><p>Sideloads an external image from a URL into the media library.</p> </section> <section><h2 id="description">Description</h2> <p>Downloads the remote file on the server, avoiding a cross-origin browser fetch that fails under cross-origin isolation. Whether sub-sizes are generated is governed by the filters applied in create_item().</p></section> <section><h2 id="parameters">Parameters</h2> <dl>
+<dt>
+<code>$request</code><span class="type"><a href="../wp_rest_request.html" rel="class">WP_REST_Request</a></span><span class="required">required</span>
+</dt>
+<dd><div class="desc"><span class="description">Full details about the request.</span></div></dd>
+</dl></section> <section><h2 id="return">Return</h2> <span class="return-type"><a href="../wp_rest_response.html" rel="class">WP_REST_Response</a>|<a href="../wp_error.html" rel="class">WP_Error</a></span> Response object on success, <a href="../wp_error.html" rel="class">WP_Error</a> object on failure.</section> <section><h2 id="source">Source</h2> <pre class="wp-block-code" data-start="654" aria-label="Function source code" data-language="php"><code id="wporg-source-code" lang="php" class="language-php line-numbers"> * Handles an image sideloaded from a URL.
+ *
+ * Downloads the remote file on the server, avoiding a cross-origin browser
+ * fetch that fails under cross-origin isolation. The downloaded file is
+ * handed to wp_handle_sideload(), so this returns the same data as the
+ * uploaded-file handlers and the attachment is inserted by the shared code
+ * in insert_attachment().
+ *
+ * @since 7.2.0
+ *
+ * @param string      $url  URL of the image to sideload.
+ * @param string|null $time Optional. Time formatted in 'yyyy/mm'. Default null.
+ * @return array|WP_Error Data from wp_handle_sideload().
+ */
+protected function upload_from_url( $url, $time = null ) {
+	// Include filesystem functions to get access to download_url() and wp_handle_sideload().
+	require_once ABSPATH . 'wp-admin/includes/file.php';
+
+	// Derive the filename from the URL path before downloading anything.
+	$url_path = wp_parse_url( $url, PHP_URL_PATH );
+	$filename = $url_path ? wp_basename( $url_path ) : '';
+	if ( '' === $filename ) {
+		return new WP_Error(
+			'rest_invalid_url',
+			__( 'Could not determine a filename from the provided URL.' ),
+			array( 'status' =&gt; 400 )
+		);
+	}
+
+	/*
+	 * Only download URLs whose extension maps to an allowed image MIME type.
+	 * The sideload handler would reject other types anyway (via
+	 * wp_check_filetype_and_ext()), but checking first avoids downloading
+	 * files that can never be accepted, such as PHP scripts.
+	 */
+	$filetype = wp_check_filetype( $filename );
+	if ( ! $filetype['type'] || ! str_starts_with( $filetype['type'], 'image/' ) ) {
+		return new WP_Error(
+			'rest_invalid_url',
+			__( 'The provided URL does not point to a supported image file.' ),
+			array( 'status' =&gt; 400 )
+		);
+	}
+
+	/*
+	 * Cap the download at the same size the site would accept as a direct
+	 * upload. check_upload_size() only applies on multisite, so without a
+	 * ceiling here a single site has no limit at all on this path: the
+	 * `upload_max_filesize` and `post_max_size` directives bound a request
+	 * body, not a fetch the server makes itself.
+	 *
+	 * When `wp_max_upload_size` returns 0, no ceiling is applied.
+	 */
+	$max_size = (int) wp_max_upload_size();
+
+	/*
+	 * Download the remote file with WordPress's HTTP API, which validates
+	 * the host and blocks requests to private or local addresses. This is
+	 * the same primitive core's media_sideload_image() relies on.
+	 *
+	 * `limit_response_size` stops the transfer once the limit is passed,
+	 * so an oversized remote file is never written to disk in full. One
+	 * byte over the ceiling is enough to fail the size check below.
+	 */
+	$limit_response_size = static function ( $args ) use ( $max_size ) {
+		$args['limit_response_size'] = $max_size + 1;
+		return $args;
+	};
+
+	if ( $max_size &gt; 0 ) {
+		add_filter( 'http_request_args', $limit_response_size );
+	}
+
+	$tmp_file = download_url( $url );
+
+	if ( $max_size &gt; 0 ) {
+		remove_filter( 'http_request_args', $limit_response_size );
+	}
+
+	if ( is_wp_error( $tmp_file ) ) {
+		return $tmp_file;
+	}
+
+	$file_array = array(
+		'name'     =&gt; $filename,
+		'tmp_name' =&gt; $tmp_file,
+	);
+
+	$size_check = self::check_upload_size( $file_array );
+	if ( is_wp_error( $size_check ) ) {
+		if ( file_exists( $tmp_file ) ) {
+			wp_delete_file( $tmp_file );
+		}
+		return $size_check;
+	}
+
+	if ( $max_size &gt; 0 &amp;&amp; wp_filesize( $tmp_file ) &gt; $max_size ) {
+		if ( file_exists( $tmp_file ) ) {
+			wp_delete_file( $tmp_file );
+		}
+
+		return new WP_Error(
+			'rest_upload_file_too_big',
+			/* translators: %s: Maximum allowed file size in kilobytes. */
+			sprintf( __( 'This file is too big. Files must be less than %s KB in size.' ), number_format( $max_size / KB_IN_BYTES ) ),
+			array( 'status' =&gt; 400 )
+		);
+	}
+
+	$sideloaded = wp_handle_sideload( $file_array, array( 'test_form' =&gt; false ), $time );
+
+	if ( isset( $sideloaded['error'] ) ) {
+		/*
+		 * wp_handle_sideload() moves the temp file on success; remove it
+		 * explicitly when it fails.
+		 */
+		if ( file_exists( $tmp_file ) ) {
+			wp_delete_file( $tmp_file );
+		}
+
+		// Content that does not match an allowed type is a client error, not a server one.
+		if ( __( 'Sorry, you are not allowed to upload this file type.' ) === $sideloaded['error'] ) {
+			return new WP_Error(
+				'rest_upload_invalid_file_type',
+				$sideloaded['error'],
+				array( 'status' =&gt; 400 )
+			);
+		}
+
+		return new WP_Error(
+			'rest_upload_sideload_error',
+			$sideloaded['error'],
+			array( 'status' =&gt; 500 )
+		);
+	}
+
+	return $sideloaded;
+}
+
+</code></pre>
+<p class="wporg-dot-link-list"><a href="https://developer.wordpress.org/reference/file/wp-includes/rest-api/endpoints/class-wp-rest-attachments-controller.php/">View all references</a> <a href="https://core.trac.wordpress.org/browser/tags/7.2/src/wp-includes/rest-api/endpoints/class-wp-rest-attachments-controller.php#L654">View on Trac</a> <a href="https://github.com/WordPress/wordpress-develop/blob/7.2/src/wp-includes/rest-api/endpoints/class-wp-rest-attachments-controller.php#L654-L792">View on GitHub</a></p></section> <section><h2 id="changelog">Changelog</h2> <section style="margin-top:var(--wp--preset--spacing--20)"><figure class="wp-block-table "><table>
+<thead><tr>
+<th scope="col">Version</th>
+<th scope="col">Description</th>
+</tr></thead>
+<tbody><tr class="">
+<td><a href="https://developer.wordpress.org/reference/since/7.1.0/">7.1.0</a></td>
+<td>Introduced.</td>
+</tr></tbody>
+</table></figure></section> </section><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; 2003&ndash;2026 WordPress Foundation<br>Licensed under the GNU GPLv2+ License.<br>
+    <a href="https://developer.wordpress.org/reference/classes/wp_rest_attachments_controller/create_item_from_url" class="_attribution-link">https://developer.wordpress.org/reference/classes/wp_rest_attachments_controller/create_item_from_url</a>
+  </p>
+</div>

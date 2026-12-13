@@ -1,5 +1,5 @@
 <h1 class="wp-block-wporg-code-reference-title">edit_comment(): <span class="return-type">int|<a href="../classes/wp_error.html" rel="class">WP_Error</a></span>
-</h1> <section><p>Updates a comment with values provided in $_POST.</p> </section> <section><h2 id="return">Return</h2> <span class="return-type">int|<a href="../classes/wp_error.html" rel="class">WP_Error</a></span> The value 1 if the comment was updated, 0 if not updated.<br> A <a href="../classes/wp_error.html" rel="class">WP_Error</a> object on failure.</section> <section><h2 id="source">Source</h2> <pre class="wp-block-code" data-start="53" aria-label="Function source code" data-language="php"><code id="wporg-source-code" lang="php" class="language-php line-numbers">function edit_comment() {
+</h1> <section><p>Updates a comment with values provided in $_POST.</p> </section> <section><h2 id="return">Return</h2> <span class="return-type">int|<a href="../classes/wp_error.html" rel="class">WP_Error</a></span> The value 1 if the comment was updated, 0 if not updated.<br> A <a href="../classes/wp_error.html" rel="class">WP_Error</a> object on failure.</section> <section><h2 id="source">Source</h2> <pre class="wp-block-code" data-start="56" aria-label="Function source code" data-language="php"><code id="wporg-source-code" lang="php" class="language-php line-numbers">function edit_comment() {
 	if ( ! current_user_can( 'edit_comment', (int) $_POST['comment_ID'] ) ) {
 		wp_die( __( 'Sorry, you are not allowed to edit comments on this post.' ) );
 	}
@@ -21,6 +21,143 @@
 	}
 	if ( isset( $_POST['comment_ID'] ) ) {
 		$_POST['comment_ID'] = (int) $_POST['comment_ID'];
+	}
+
+	$comment_id = (int) $_POST['comment_ID'];
+	$comment    = get_comment( $comment_id );
+
+	// Reactions are only validated on creation. Removing one is a delete.
+	if ( $comment &amp;&amp; 'reaction' === $comment-&gt;comment_type ) {
+		wp_die( __( 'Reactions cannot be edited. Remove the reaction and add a new one instead.' ), 403 );
+	}
+
+	/*
+	 * The comment type is not editable from the Edit Comment screen. Changing it
+	 * would turn a private note into a public comment or vice versa, and would
+	 * break the rule that replies share their parent's type.
+	 */
+	if ( $comment &amp;&amp; isset( $_POST['comment_type'] ) &amp;&amp; $_POST['comment_type'] !== $comment-&gt;comment_type ) {
+		return new WP_Error( 'comment_type_invalid', __( 'The comment type cannot be changed.' ) );
+	}
+
+	/*
+	 * The capability check above only establishes that the comment may be edited
+	 * where it currently sits, because 'edit_comment' maps to 'edit_post' on the
+	 * comment's current post. Moving the comment to another post has to be
+	 * authorized separately, otherwise a user who can edit a comment on their own
+	 * post could attach it to any post, including posts they can neither read nor
+	 * edit.
+	 */
+
+	$comment_post_id = $comment ? (int) $comment-&gt;comment_post_ID : 0;
+
+	if ( $comment &amp;&amp; isset( $_POST['comment_post_ID'] ) ) {
+		$target_post_id = (int) $_POST['comment_post_ID'];
+
+		$_POST['comment_post_ID'] = $target_post_id;
+
+		if ( $target_post_id !== $comment_post_id ) {
+			$target_post_check = _wp_check_comment_target_post( $comment, $target_post_id );
+
+			if ( is_wp_error( $target_post_check ) ) {
+				return $target_post_check;
+			}
+
+			$comment_post_id = $target_post_id;
+		}
+	}
+
+	if ( isset( $_POST['comment_parent'] ) ) {
+		$comment_parent = (int) $_POST['comment_parent'];
+
+		$_POST['comment_parent'] = $comment_parent;
+
+		if ( $comment &amp;&amp; $comment_parent &amp;&amp; $comment_parent !== (int) $comment-&gt;comment_parent ) {
+			if ( ! get_option( 'thread_comments' ) ) {
+				return new WP_Error( 'comment_parent_invalid', __( 'The comment parent cannot be changed because threaded comments are disabled.' ) );
+			}
+
+			if ( $comment_parent === $comment_id ) {
+				return new WP_Error( 'comment_parent_invalid', __( 'A comment cannot be a reply to itself.' ) );
+			}
+
+			$parent              = get_comment( $comment_parent );
+			$parent_status       = $parent ? wp_get_comment_status( $parent ) : false;
+			$comment_status      = $_POST['comment_approved'] ?? $comment-&gt;comment_approved;
+			$comment_is_approved = in_array( $comment_status, array( 1, '1', 'approve' ), true );
+
+			// The parent must be a comment of the same type, on the post the comment will be on, and publicly visible if the comment is approved.
+			if (
+				! $parent
+				|| (int) $parent-&gt;comment_post_ID !== $comment_post_id
+				|| $parent-&gt;comment_type !== $comment-&gt;comment_type
+				|| in_array( $parent_status, array( 'spam', 'trash' ), true )
+				|| ( $comment_is_approved &amp;&amp; 'approved' !== $parent_status )
+			) {
+				return new WP_Error( 'comment_parent_invalid', __( 'Invalid parent comment.' ) );
+			}
+
+			// Walk up the new parent's ancestors to prevent creating a threading loop.
+			$ancestors    = array();
+			$ancestor     = $parent;
+			$parent_depth = 1;
+
+			while ( $ancestor &amp;&amp; $ancestor-&gt;comment_parent &amp;&amp; ! isset( $ancestors[ $ancestor-&gt;comment_ID ] ) ) {
+				if ( (int) $ancestor-&gt;comment_parent === $comment_id ) {
+					return new WP_Error( 'comment_parent_invalid', __( 'A comment cannot be a reply to one of its own replies.' ) );
+				}
+
+				$ancestors[ $ancestor-&gt;comment_ID ] = true;
+				++$parent_depth;
+
+				$ancestor = get_comment( $ancestor-&gt;comment_parent );
+			}
+
+			$max_thread_depth = (int) get_option( 'thread_comments_depth' );
+
+			if ( $max_thread_depth ) {
+				/*
+				 * The comment's replies move with it, so the whole subtree must stay within
+				 * the maximum depth. Measure its height one level of replies at a time,
+				 * stopping as soon as the subtree cannot fit, which also bounds the loop
+				 * should the stored comment hierarchy contain a cycle.
+				 */
+				$subtree_height = 1;
+				$level_ids      = array( $comment_id );
+
+				while ( $level_ids &amp;&amp; $parent_depth + $subtree_height &lt;= $max_thread_depth ) {
+					$level_ids = get_comments(
+						array(
+							'parent__in' =&gt; $level_ids,
+							'fields'     =&gt; 'ids',
+							'status'     =&gt; 'any',
+							'orderby'    =&gt; 'none',
+						)
+					);
+
+					if ( $level_ids ) {
+						++$subtree_height;
+					}
+				}
+
+				if ( $parent_depth + $subtree_height &gt; $max_thread_depth ) {
+					return new WP_Error( 'comment_parent_invalid', __( 'The comment cannot be moved there because it or its replies would exceed the maximum threading depth.' ) );
+				}
+			}
+		}
+	}
+
+	// The checks above only run when the parent changes. A kept parent must be on the destination post too.
+	if ( $comment &amp;&amp; $comment_post_id !== (int) $comment-&gt;comment_post_ID ) {
+		$kept_parent = (int) ( isset( $_POST['comment_parent'] ) &amp;&amp; is_numeric( $_POST['comment_parent'] ) ? $_POST['comment_parent'] : $comment-&gt;comment_parent );
+
+		if ( $kept_parent ) {
+			$parent = get_comment( $kept_parent );
+
+			if ( ! $parent || (int) $parent-&gt;comment_post_ID !== $comment_post_id ) {
+				return new WP_Error( 'comment_parent_invalid', __( 'Invalid parent comment.' ) );
+			}
+		}
 	}
 
 	foreach ( array( 'aa', 'mm', 'jj', 'hh', 'mn' ) as $timeunit ) {
@@ -48,12 +185,20 @@
 	return wp_update_comment( $_POST, true );
 }
 </code></pre>
-<p class="wporg-dot-link-list"><a href="https://developer.wordpress.org/reference/files/wp-admin/includes/comment.php/">View all references</a> <a href="https://core.trac.wordpress.org/browser/tags/7.0/src/wp-admin/includes/comment.php#L53">View on Trac</a> <a href="https://github.com/WordPress/wordpress-develop/blob/7.0/src/wp-admin/includes/comment.php#L53-L100">View on GitHub</a></p></section>  <section><h2 id="changelog">Changelog</h2> <section style="margin-top:var(--wp--preset--spacing--20)"><figure class="wp-block-table "><table>
+<p class="wporg-dot-link-list"><a href="https://developer.wordpress.org/reference/file/wp-admin/includes/comment.php/">View all references</a> <a href="https://core.trac.wordpress.org/browser/tags/7.2/src/wp-admin/includes/comment.php#L56">View on Trac</a> <a href="https://github.com/WordPress/wordpress-develop/blob/7.2/src/wp-admin/includes/comment.php#L56-L240">View on GitHub</a></p></section>  <section><h2 id="changelog">Changelog</h2> <section style="margin-top:var(--wp--preset--spacing--20)"><figure class="wp-block-table "><table>
 <thead><tr>
 <th scope="col">Version</th>
 <th scope="col">Description</th>
 </tr></thead>
 <tbody>
+<tr class="">
+<td><a href="https://developer.wordpress.org/reference/since/7.1.5/">7.1.5</a></td>
+<td><span class="since-description">Moving a comment to another post is checked against the user’s capabilities, and the comment type can no longer be changed.</span></td>
+</tr>
+<tr class="">
+<td><a href="https://developer.wordpress.org/reference/since/7.1.0/">7.1.0</a></td>
+<td><span class="since-description">The comment parent can be updated via <code>$_POST['comment_parent']</code>.</span></td>
+</tr>
 <tr class="">
 <td><a href="https://developer.wordpress.org/reference/since/5.5.0/">5.5.0</a></td>
 <td><span class="since-description">A return value was added.</span></td>

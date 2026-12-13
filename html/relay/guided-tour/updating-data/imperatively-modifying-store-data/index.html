@@ -1,0 +1,157 @@
+<h1>Imperatively modifying store data</h1>
+<div class="note"><p>See also <a href="../imperatively-modifying-linked-fields/index.html">this guide on updating linked fields in the store</a>.</p></div> <p>Data in Relay stores can be imperatively modified within updater functions.</p> <h2 id="when-to-use-updaters">When to use updaters</h2> <h3 id="complex-client-updates">Complex client updates</h3> <p>You might provide an updater function if the changes to local data are more complex than what can be achieved by simply writing a network response to the store and cannot be handled by the declarative mutation directives.</p> <h3 id="client-schema-extensions">Client schema extensions</h3> <p>In addition, since the network response necessarily will not include data for fields defined in client schema extensions, you may wish to use an updater to initialize data defined in client schema extensions.</p> <h3 id="use-of-other-apis">Use of other APIs</h3> <p>Lastly, there are things you can only achieve using updaters, such as invalidating nodes, deleting nodes, finding all connections at a given field, etc.</p> <h3 id="if-multiple-optimistic-responses-modify-a-given-store-value">If multiple optimistic responses modify a given store value</h3> <p>If two optimistic responses affect a given value, and the first optimistic response is rolled back, the second one will remain applied.</p> <p>For example, if two optimistic responses each increase a story's like count by one, and the first optimistic response is rolled back, the second optimistic response remains applied. However, it is <strong>not recalculated</strong>, and the value of the like count will remain increased by two.</p> <h2 id="when-not-to-use-updaters">When <strong>not</strong> to use updaters</h2> <h3 id="to-trigger-other-side-effects">To trigger other side effects</h3> <p>You should use the <code>onCompleted</code> callback to trigger other side effects. <code>onCompleted</code> callbacks are guaranteed to be called once, but updaters and optimistic updaters can be called repeatedly.</p> <h2 id="the-various-types-of-updater-functions">The various types of updater functions</h2> <p>The <code>useMutation</code> and <code>commitMutation</code> APIs accept configuration objects which can include <code>optimisticUpdater</code> and <code>updater</code> fields. The <code>requestSubscription</code> and <code>useSubscription</code> APIs accept configuration objects which can include <code>updater</code> fields.</p> <p>In addition, there is another API (<code>commitLocalUpdate</code>) which also accepts an updater function. It will be discussed in the <a href="../local-data-updates/index.html">Other APIs for modifying local data</a> section.</p> <h2 id="optimistic-updaters-vs-updaters">Optimistic updaters vs updaters</h2> <p>Mutations can have both optimistic and regular updaters. Optimistic updaters are executed when a mutation is triggered. When that mutation completes or errors, the optimistic update is rolled back.</p> <p>Regular updaters are executed when a mutation completes successfully.</p> <h2 id="example">Example</h2> <p>Let's construct an example in which an <code>is_new_comment</code> field (which is defined in a schema extension) is set to <code>true</code> on a newly created Feedback object in a mutation updater.</p> <pre data-language="graphql"># Feedback.graphql
+extend type Feedback {
+  is_new_comment: Boolean
+}</pre> <pre data-language="javascript">// CreateFeedback.js
+import type {Environment} from 'react-relay';
+import type {
+  FeedbackCreateData,
+  CreateFeedbackMutation,
+  CreateFeedbackMutation$data,
+} from 'CreateFeedbackMutation.graphql';
+
+const {commitMutation, graphql} = require('react-relay');
+const {ConnectionHandler} = require('relay-runtime');
+
+function commitCreateFeedbackMutation(
+  environment: Environment,
+  input: FeedbackCreateData,
+) {
+  return commitMutation&lt;FeedbackCreateData&gt;(environment, {
+    mutation: graphql`
+      mutation CreateFeedbackMutation($input: FeedbackCreateData!) {
+        feedback_create(input: $input) {
+          feedback {
+            id
+            # Step 1: in the mutation response, spread an updatable fragment (defined below).
+            # This updatable fragment will select the fields that we want to update on this
+            # particular feedback object.
+            ...CreateFeedback_updatable_feedback
+          }
+        }
+      }
+    `,
+    variables: {input},
+
+    // Step 2: define an updater
+    updater: (store: RecordSourceSelectorProxy, response: ?CreateCommentMutation$data) =&gt; {
+      // Step 3: Access and nullcheck the feedback object.
+      // Note that this could also have been achieved with the @required directive.
+      const feedbackRef = response?.feedback_create?.feedback;
+      if (feedbackRef == null) {
+        return;
+      }
+
+      // Step 3: call store.readUpdatableFragment
+      const {updatableData} = store.readUpdatableFragment(
+          // Step 4: Pass it a fragment literal, where the fragment contains the @updatable directive.
+          // This fragment selects the fields that you wish to update on the feedback object.
+          // In step 1, we spread this fragment in the query response.
+          graphql`
+            fragment CreateFeedback_updatable_feedback on Feedback @updatable {
+              is_new_comment
+            }
+          `,
+          // Step 5: Pass the fragment reference.
+          feedbackRef
+        );
+
+      // Step 6: Mutate the updatableData object!
+      updatableData.is_new_comment = true;
+    },
+  });
+}
+
+module.exports = {commit: commitCreateFeedbackMutation};</pre> <p>Let's distill what's going on here.</p> <ul> <li>The <code>updater</code> accepts two parameters: a <code>RecordSourceSelectorProxy</code> and an optional object that is the result of reading out the mutation response. <ul> <li>The type of this second argument is a nullable version of the <code>$data</code> type that is imported from the generated mutation file.</li> <li>The second argument contains just the data selected directly by the mutation argument. In other words, it will not contain any fields selected solely by spread fragments.</li> </ul> </li> <li>This <code>updater</code> is executed after the mutation response has been written to the store.</li> <li>In this example updater, we do three things: <ul> <li>First, we spread an updatable fragment in the mutation response.</li> <li>Second, we read out the fields selected by this fragment by calling <code>readUpdatableFragment</code>. This returns an updatable proxy object.</li> <li>Third, we update fields on this updatable proxy.</li> </ul> </li> <li>Once this updater completes, the updates that have been recorded are written to the store, and all affected components are re-rendered.</li> </ul> <h2 id="example-2-updating-data-in-response-to-user-interactions">Example 2: Updating data in response to user interactions</h2> <p>Let's consider the common case of updating store data in response to a user interaction. In a click handler, let's a toggle an <code>is_selected</code> field. This field is defined on Users in a client schema extension.</p> <pre data-language="graphql"># User.graphql
+extend type User {
+  is_selected: Boolean
+}</pre> <pre data-language="javascript">// UserSelectToggle.react.js
+import type {RecordSourceSelectorProxy} from 'react-relay';
+import type {UserSelectToggle_viewer$key} from 'UserSelectToggle_viewer.graphql';
+
+const {useRelayEnvironment, commitLocalUpdate} = require('react-relay');
+
+function UserSelectToggle({ userId, viewerRef }: {
+  userId: string,
+  viewerRef: UserSelectToggle_viewer$key,
+}) {
+  const viewer = useFragment(graphql`
+    fragment UserSelectToggle_viewer on Viewer {
+      user(user_id: $user_id) {
+        id
+        name
+        is_selected
+        ...UserSelectToggle_updatable_user
+      }
+    }
+  `, viewerRef);
+
+  const environment = useRelayEnvironment();
+
+  return &lt;button
+    onClick={() =&gt; {
+      commitLocalUpdate(
+        environment,
+        (store: RecordSourceSelectorProxy) =&gt; {
+          const userRef = viewer.user;
+          if (userRef == null) {
+            return;
+          }
+
+          const {updatableData} = store.readUpdatableFragment(
+            graphql`
+              fragment UserSelectToggle_updatable_user on User @updatable {
+                is_selected
+              }
+            `,
+            userRef
+          );
+
+          updatableData.is_selected = !viewer?.user?.is_selected;
+        }
+      );
+    }}
+  &gt;
+    {viewer?.user?.is_selected ? 'Deselect' : 'Select'} {viewer?.user?.name}
+  &lt;/button&gt;
+}</pre> <p>Let's distill what's going on here.</p> <ul> <li>In a click handler, we call <code>commitLocalUpdate</code>, which accepts a Relay environment and an updater function. <strong>Unlike in the previous examples, this updater does not accept a second parameter</strong> because there is no associated network payload.</li> <li>In this updater function, we access get an updatable proxy object by calling <code>store.readUpdatableFragment</code>, and toggle the <code>is_selected</code> field.</li> <li>Like the previous example in which we called <code>readUpdatableFragment</code>, this can be rewritten to use the <code>readUpdatableQuery</code> API.</li> </ul> <div class="note"><p>This example can be rewritten using the <code>environment.commitPayload</code> API, albeit without type safety.</p></div> <h2 id="alternative-api-readupdatablequery">Alternative API: <code>readUpdatableQuery</code>.</h2> <p>In the previous examples, we used an updatable fragment to access the record whose fields we want to update. This can also be possible to do with an updatable query.</p> <p>If we know the path from the root (i.e. the object whose type is <code>Query</code>) to the record we wish to modify, we can use the <code>readUpdatableQuery</code> API to achieve this.</p> <p>For example, we could set the viewer's <code>name</code> field in response to an event as follows:</p> <pre data-language="javascript">// NameUpdater.react.js
+function NameUpdater({ queryRef }: {
+  queryRef: NameUpdater_viewer$key,
+}) {
+  const environment = useRelayEnvironment();
+  const data = useFragment(
+    graphql`
+      fragment NameUpdater_viewer on Viewer {
+        name
+      }
+    `,
+    queryRef
+  );
+  const [newName, setNewName] = useState(data?.viewer?.name);
+  const onSubmit = () =&gt; {
+    commitLocalUpdate(environment, store =&gt; {
+      const {updatableData} = store.readUpdatableQuery(
+        graphql`
+          query NameUpdaterUpdateQuery @updatable {
+            viewer {
+              name
+            }
+          }
+        `,
+        {}
+      );
+      const viewer = updatableData.viewer;
+      if (viewer != null) {
+        viewer.name = newName;
+      }
+    });
+  };
+
+  // etc
+}</pre> <ul> <li>This particular example can be rewritten using <code>readUpdatableFragment</code>. However, you may prefer <code>readUpdatableQuery</code> for several reasons: <ul> <li>You do not have ready access to a fragment reference, e.g. if the call to <code>commitLocalUpdate</code> is not obviously associated with a component.</li> <li>You do not have ready access to a fragment where we select the <strong>parent record</strong> of the record we wish to modify (e.g. the <code>Query</code> in this example). Due to a known type hole in Relay, <strong>updatable fragments cannot be spread at the top level.</strong>
+</li> <li>You wish to use variables in the updatable fragment. Currently, updatable fragments reuse the variables that were passed to the query. This means that you cannot, for example, have an updatable fragment with fragment-local variables and call <code>readUpdatableFragment</code> multiple times, each time passing different variables.</li> </ul> </li> </ul><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; Meta Platforms, Inc. and affiliates.<br>Licensed under the MIT License.<br>
+    <a href="https://relay.dev/docs/guided-tour/updating-data/imperatively-modifying-store-data/" class="_attribution-link">https://relay.dev/docs/guided-tour/updating-data/imperatively-modifying-store-data/</a>
+  </p>
+</div>

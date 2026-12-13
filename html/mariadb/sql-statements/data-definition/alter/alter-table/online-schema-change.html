@@ -1,0 +1,220 @@
+<h1>Online Schema Change</h1>
+
+
+
+<p>This functionality is available from MariaDB 11.4.</p>
+
+<p>The term <em>Online Schema Change</em> refers to the ability to update the table schema without blocking concurrent DML[^1] statements for the duration of the schema change.</p>
+
+<h2>Example</h2>
+
+<p>Starting with a table named <code>item</code> which has 2 columns (<code>id SERIAL</code>, <code>name TEXT</code>), we add a new <code>TIMESTAMP</code> column. While the change is performed, a concurrent connection inserts a new row.</p>
+
+<h4>Connection 1:</h4>
+
+<pre data-language="sql">ALTER TABLE items ADD ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP;
+</pre>
+
+<h4>Connection 2:</h4>
+
+<pre data-language="sql">INSERT INTO items(name) VALUES (“New item”);
+</pre>
+
+<h3>Previous Behavior</h3>
+
+<p>If the <code>INSERT</code> statement starts after the <code>ALTER TABLE</code> statement, it is not blocked, but proceeds normally, and may finish before the <code>ALTER TABLE</code> statement.</p>
+
+<p><code>ALTER TABLE</code> always allows concurrent <a href="../../../data-manipulation/selecting-data/select.html">SELECT</a> statements. If the <code>LOCK=NONE</code> locking strategy is chosen, it allows concurrent modifications via DML[^1] statements like <code>INSERT</code>, <code>DELETE</code>, or <code>UPDATE</code>. <code>LOCK=NONE</code> is supported by the InnoDB and the Partition engine when <code>ALGORITHM=NOCOPY</code> is chosen, and is a default locking strategy when available.</p>
+
+<pre data-language="mermaid">%%{init: {"themeVariables": {"edgeLabelBackground": "#eef2ff"}}}%%
+graph TD
+    accTitle: Blocking and online ALTER TABLE behavior
+    accDescr {
+        Two groups are drawn. Legacy Behavior (Blocking) holds five boxes. 1.
+        Start ALTER TABLE leads to SHARED LOCK. Connection B: DML leads to SHARED
+        LOCK, labelled Wait... SHARED LOCK leads to 2. Finish ALTER TABLE, which
+        leads to 3. Connection B: DML Resumes. Online Behavior (Non-Blocking)
+        holds 1. Start ALTER TABLE, 2. Apply Buffer Changes, 3. Finish ALTER TABLE
+        and a nested group, Concurrent Processing, which holds Online Change
+        Buffer and Connection B: DML. 1. Start ALTER TABLE leads to Online Change
+        Buffer. Online Change Buffer and Connection B: DML are joined by a line
+        with no direction. Connection B: DML leads to 2. Apply Buffer Changes,
+        which leads to 3. Finish ALTER TABLE.
+    }
+    subgraph "Legacy Behavior (Blocking)"
+        direction TB
+        L1[1. Start ALTER TABLE] --&gt; L2(fa:fa-lock SHARED LOCK)
+        L3[fa:fa-user Connection B: DML] -- "Wait..." --&gt; L2
+        L2 --&gt; L4[2. Finish ALTER TABLE]
+        L4 --&gt; L5[3. Connection B: DML Resumes]
+    end
+
+    subgraph "Online Behavior (Non-Blocking)"
+        direction TB
+        O1[1. Start ALTER TABLE] --&gt; O2{Online Change Buffer}
+
+        subgraph "Concurrent Processing"
+            direction LR
+            O2 --- DML[fa:fa-bolt Connection B: DML]
+        end
+
+        DML --&gt; O3[2. Apply Buffer Changes]
+        O3 --&gt; O4[3. Finish ALTER TABLE]
+    end
+
+    style L2 fill:#fdd,stroke:#900,stroke-width:2px
+    style O2 fill:#ddf,stroke:#009,stroke-width:2px
+    style DML fill:#dfd,stroke:#060,stroke-width:2px
+    linkStyle default color:#111111
+</pre>
+
+<h3>New Behavior</h3>
+
+<ul>
+<li>From MariaDB 11.2, ALTER TABLE is universally online.</li>
+<li>In most cases, unless explicitly specified otherwise, <code>ALTER TABLE</code> implicitly operates as if <code>ALGORITHM=COPY, LOCK=NONE</code> is set.</li>
+<li>This means it uses the <code>COPY</code> algorithm while simultaneously allowing concurrent DML statements on the altered table.</li>
+<li>A few exceptions to this rule are described under <a href="#limitations">Limitations</a>.</li>
+</ul>
+
+<h2>Mechanism</h2>
+
+<p><code>LOCK=NONE</code> adds one extra step to the copy algorithm. It introduces a new internal entity, the <strong>online change buffer</strong>.</p>
+
+<figure><img src="https://2988006611-files.gitbook.io/~/files/v0/b/gitbook-x-prod.appspot.com/o/spaces%2FSsmexDFPv2xG2OTyO5yV%2Fuploads%2Fgit-blob-de78379e3a7853d5f7d560a849d16c972ea08217%2Fimage.png?alt=media" alt=""><figcaption></figcaption></figure>
+
+<p>The online change buffer works like this:</p>
+
+<ol>
+<li>A new table is created using the old table content as it was like at the beginning of the <code>ALTER TABLE</code> statement. For InnoDB and other transactional engines, this means copying in <code>REPEATABLE READ</code> isolation mode.</li>
+<li>In the meantime, every concurrent change is written in the old table and is duplicated to the online change buffer.</li>
+<li>
+<code>ALTER TABLE</code> applies any accumulated changes to the online change buffer.</li>
+</ol>
+
+<p>While all copying and online changes application happens without blocking concurrent <code>DML</code>, <code>ALTER TABLE</code> acquires an <code>EXCLUSIVE</code> lock on the table for a short amount of time, which is necessary to synchronize with all parallel operations that have not yet finished.</p>
+
+<h3>Online Change Buffer Details</h3>
+
+<ul>
+<li>Storage and Scope: Despite the name, the buffer is not purely in-memory; it is implemented as a temporary file on the filesystem using MariaDB's <code>create_temp_file</code> function. It is created on a per-table basis, rather than globally or per-session. The file is typically stored in the directory defined by the <code>TMPDIR</code> environment variable, or the OS default temporary path (like <code>GetTempPath</code> on Windows).</li>
+<li>Size Limits: The online schema change reuses the temporary buffer mechanism used in the binlog for transaction/statement caches. There is no way to explicitly limit its maximum size via a system variable; it is only bounded by available disk space and OS-specific limits, such as a 4GB limit on a 32-bit machine.</li>
+<li>Disk Full Risks: Because there is no explicit size limit, heavy concurrent DML during a long schema change can fill up the disk hosting the temporary directory. This behaves similarly to a sort buffer for unindexed <code>SELECT</code>statements causing a disk full event, which could hang operations.</li>
+<li>Crash Behavior: If the server crashes during the <code>ALTER</code> statement, no manual cleanup is required. The temporary files are created with OS-level ephemeral flags (like <code>O_TMPFILE</code> on supported Linux systems or <code>O_TEMPORARY | O_SHORT_LIVED</code> on Windows) or are unlinked immediately upon creation. This ensures the operating system automatically reclaims the file space.</li>
+</ul>
+
+<h2>Monitoring and Troubleshooting</h2>
+
+<ul>
+<li>MariaDB does not provide a native mechanism to monitor or troubleshoot the online change buffer.</li>
+<li>There are no specific <code>STATUS</code> variables available to track the size or usage of this buffer.</li>
+<li>Furthermore, there are no corresponding tables in the <code>information_schema</code> or <code>performance_schema</code> to collect this data from a running server.</li>
+<li>Administrators must proactively monitor the available disk space of the filesystem hosting the temporary directory (<code>tmpdir</code>) during large <code>ALTER TABLE</code> operations to prevent disk exhaustion.</li>
+</ul>
+
+<h2>Supported Storage Engines</h2>
+
+<p>For the new behavior to work, engines must allow concurrent writes, while other connections can read and have a repeatable-read behavior.</p>
+
+<h3>MyISAM and Aria</h3>
+
+<p>MyISAM is capable of concurrent <a href="../../../data-manipulation/inserting-loading-data/insert.html">INSERTs </a>and also supports concurrent inserts while reading. It doesn't support a <a href="../../../transactions/transactions-repeatable-read.html">REPEATABLE READ</a> transaction isolation layer, but newly inserted data isn't visible to other (reading) clients until the end of the statement. Therefore, MyISAM and Aria satisfy the criterion, even though those engines aren't transactional.</p>
+
+<p>Statements that update or delete rows are blocked until the end of <code>ALTER TABLE</code> (or evaluate before <code>ALTER TABLE</code> acquires a lock, if it started earlier).</p>
+
+<h3>InnoDB</h3>
+
+<p>InnoDB supports <code>REPEATABLE READ</code> isolation layer and allows concurrent writes, which means online schema change works, greatly improving its online ability represented by <code>INPLACE</code> and <code>INSTANT</code> algorithms. By default, an engine-native algorithm is chosen whenever possible. If InnoDB isn't capable of holding the schema change natively, a <code>COPY</code> algorithm using online schema change is applied. This is described in detail <a href="#online-schema-change-vs.-innodb-inplace">here</a>.</p>
+
+<h3>Other Storage Engines</h3>
+
+<p>Many other storage engines do not support online schema change, for a variety of reasons:</p>
+
+<ul>
+<li>
+<a href="https://mariadb.com/docs/columnstore/">ColumnStore</a> does not support <code>REPEATABLE READ</code> isolation layer.</li>
+<li>
+<a href="https://mariadb.com/docs/server/server-usage/storage-engines/blackhole">Blackhole</a> and <a href="https://mariadb.com/docs/server/server-usage/storage-engines/sequence-storage-engine">Sequence</a> don't support <code>LOCK=NONE</code> , or are read-only, like <a href="https://mariadb.com/docs/server/server-usage/storage-engines/s3-storage-engine">S3</a>.</li>
+<li>
+<a href="https://mariadb.com/docs/server/server-usage/storage-engines/connect">Connect</a> cannot perform reads during write operations.</li>
+<li>
+<a href="https://mariadb.com/docs/server/server-usage/storage-engines/spider">Spider</a> does not perform table-copy operations, but rather reassigns a table with a new set of metadata.</li>
+</ul>
+
+<h2>Online Schema Change vs. InnoDB INPLACE</h2>
+
+<p>Everything that can be done by InnoDB’s <code>INPLACE</code> can also be done by online <code>COPY</code>. However, tables with foreign keys with cascade operations are not supported (see <a href="#limitations">Limitations</a>).</p>
+
+<ul>
+<li>Changing the column’s data type is possible.</li>
+<li>A column can be modified to <code>NOT NULL</code>.</li>
+<li>A column with non-constant <code>DEFAULT</code> value can be added.</li>
+<li>A <code>STORED</code> generated column can be added.</li>
+<li>A <code>CHECK</code> constraint can be added.</li>
+<li>A <code>PRIMARY KEY</code> can be dropped.</li>
+<li>No key is required in the resulting table.</li>
+<li>A table can be changed to be partitioned, and partitioning can be removed.</li>
+<li>
+<code>SYSTEM VERSIONING</code> can be added.</li>
+<li>
+<code>AUTO_INCREMENT</code> can be added to the existing column (however, see <a href="#limitations">Limitations</a>).</li>
+</ul>
+
+<h2>Limitations</h2>
+
+<p>The following limitations apply:</p>
+
+<ul>
+<li>
+<a href="../../../../data-types/auto_increment.html">AUTO_INCREMENT</a> columns cannot be <em>added</em>, neither can <code>DEFAULT (…NEXTVAL(…))</code>. Changing an existing column to <code>AUTO_INCREMENT</code> is allowed, though. The two following conditions should be met:
+
+<ul>
+<li>The column must be <code>NOT NULL</code> in the old schema.</li>
+<li>The <code>NO_AUTO_VALUE_ON_ZERO</code> mode must be unset.</li>
+<li>At least one <code>UNIQUE NOT NULL</code> key must be in the old schema, and remain unchanged.</li>
+</ul>
+</li>
+<li>
+<code>ALTER IGNORE TABLE</code> is not implemented. This operation can make the altered table have fewer rows than the original one (because duplicates are skipped), and the online copy algorithm doesn’t support operations that change the number of rows in the table.</li>
+<li>
+<code>ALTER TABLE DROP SYSTEM VERSIONING</code> is not supported either, for the same reason.</li>
+<li>Tables with foreign keys with <code>CASCADE/SET NULL/SET DEFAULT</code> operations can’t go online under <code>ALGORITHM=COPY</code> — similar to disallowing <code>CHECK</code> constraints and stored generated columns, cascade operations are done internally by the storage engine, so they bypass the online changes buffer. However, most operations are allowed by the InnoDB <code>INPLACE</code> algorithm. For each DDL[^2] request, the most optimal algorithm is chosen automatically.</li>
+<li>Transaction-versioned tables can only be changed under <code>INPLACE/INSTANT ALTER TABLE</code> algorithms.</li>
+<li>All the constraints (<code>CHECK, UNIQUE, FOREIGN KEY</code>) are evaluated for each row change that is applied from the online change buffer. This means that changes that are made during <code>ALTER TABLE’s</code> main phase must not violate the final table schema at any point in time. Checks can be disabled by setting <code>check_constraint_checks</code> and <code>FOREIGN_KEY_CHECKS</code> to <code>OFF</code>.</li>
+<li>
+<code>ALTER TABLE … ORDER BY</code> isn't supported because changes from the buffer are applied at the end, which might break the strict ordering of rows.</li>
+<li>Online schema change isn't available in embedded MariaDB Server due to replication libraries that are not present in that variant.</li>
+</ul>
+
+<h3>Switching Back</h3>
+
+<h4>Current</h4>
+
+<p>From MariaDB 11.2:</p>
+
+<p>Online copy is the default mode whenever <code>NOCOPY</code> does not apply. In case of any problem with it, it can be disabled by specifying <code>LOCK=SHARED</code> to force the usual <code>COPY</code> algorithm.</p>
+
+<p>Additionally, to better support existing workflows, there is a new <code>old_mode</code> flag. The following statement disables online copy by default:</p>
+
+<pre data-language="sql">SET old_mode= LOCK_ALTER_TABLE_COPY;
+</pre>
+
+<p>With that mode enabled, you can still use the new behavior, by explicitly specifying <code>LOCK=NONE</code> in the <code>ALTER TABLE</code> statement.</p>
+
+<p>Server-wide online schema change expands MariaDB Server’s capability for the <code>LOCK=NONE</code> approach broadly.</p>
+
+<h4>&lt; 11.2</h4>
+
+<p>Before MariaDB 11.2:</p>
+
+<p>Online copy is <strong>not</strong> the default mode.</p>
+
+<h2>See Also</h2>
+
+<p>For more information, read this blog post: <a href="https://mariadb.com/resources/blog/reduced-operational-downtime-with-new-alter-table-features/">Reduced operational downtime with new ALTER TABLE</a></p>
+
+<p><sub><em>This page is licensed: CC BY-SA / Gnu FDL</em></sub></p>
+
+<p>[^1]: Data Modification Language, a part of the SQL language.</p>
+
+<p>[^2]: Data Definition Language, a part of the SQL language.</p>

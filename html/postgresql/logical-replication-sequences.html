@@ -1,0 +1,158 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?> <h1>29.7. Replicating Sequences </h1>
+<div class="toc"><dl class="toc">
+<dt><a href="logical-replication-sequences.html#SEQUENCE-DEFINITION-MISMATCHES">29.7.1. Sequence Definition Mismatches</a></dt>
+<dt><a href="logical-replication-sequences.html#SEQUENCES-OUT-OF-SYNC">29.7.2. Refreshing Out-of-Sync Sequences</a></dt>
+<dt><a href="logical-replication-sequences.html#LOGICAL-REPLICATION-SEQUENCES-EXAMPLES">29.7.3. Examples</a></dt>
+</dl></div>
+<p> To synchronize sequences from a publisher to a subscriber, first publish them using <a class="link" href="sql-createpublication.html#SQL-CREATEPUBLICATION-PARAMS-FOR-ALL-SEQUENCES"> <code class="command">CREATE PUBLICATION ... FOR ALL SEQUENCES</code></a> and then on the subscriber: </p>
+
+<ul>
+<li><p> use <a class="link" href="sql-createsubscription.html" title="CREATE SUBSCRIPTION"><code class="command">CREATE SUBSCRIPTION</code></a> with <a class="link" href="sql-createsubscription.html#SQL-CREATESUBSCRIPTION-PARAMS-WITH-COPY-DATA"> <code class="literal">copy_data = true</code></a> (the default) to copy the initial sequence values from the publisher. </p></li>
+<li><p> use <a class="link" href="sql-altersubscription.html#SQL-ALTERSUBSCRIPTION-PARAMS-REFRESH-PUBLICATION"> <code class="command">ALTER SUBSCRIPTION ... REFRESH PUBLICATION</code></a> to synchronize only newly added sequences. </p></li>
+<li><p> use <a class="link" href="sql-altersubscription.html#SQL-ALTERSUBSCRIPTION-PARAMS-REFRESH-SEQUENCES"> <code class="command">ALTER SUBSCRIPTION ... REFRESH SEQUENCES</code></a> to re-synchronize all sequences currently known to the subscription. </p></li>
+</ul>
+
+<p> A <em class="firstterm">sequence synchronization worker</em> will be started after executing any of the above subscriber commands, and will exit once the sequences are synchronized. </p>
+<p> The ability to launch a sequence synchronization worker is limited by the <a class="link" href="runtime-config-replication.html#GUC-MAX-SYNC-WORKERS-PER-SUBSCRIPTION"> <code class="varname">max_sync_workers_per_subscription</code></a> configuration. </p>
+<blockquote class="note">
+<h3 class="title">Note</h3>
+<p> Sequence synchronization requires the publisher to be running PostgreSQL 19 or later. </p>
+</blockquote>
+<div class="sect2" id="SEQUENCE-DEFINITION-MISMATCHES">
+<h2 class="title">29.7.1. Sequence Definition Mismatches </h2>
+<p> The sequence synchronization worker validates that sequence definitions match between publisher and subscriber. If mismatches exist, the worker logs an error identifying them and exits. The apply worker continues respawning the sequence synchronization worker until synchronization succeeds. See also <a class="link" href="runtime-config-replication.html#GUC-WAL-RETRIEVE-RETRY-INTERVAL"><code class="varname">wal_retrieve_retry_interval</code></a>. </p>
+<p> To resolve this, use <a class="link" href="sql-altersequence.html" title="ALTER SEQUENCE"><code class="command">ALTER SEQUENCE</code></a> to align the subscriber's sequence parameters with those of the publisher. </p>
+</div>
+<div class="sect2" id="SEQUENCES-OUT-OF-SYNC">
+<h2 class="title">29.7.2. Refreshing Out-of-Sync Sequences </h2>
+<p> Subscriber sequence values will become out of sync as the publisher advances them. </p>
+<p> To detect this, compare the <a class="link" href="catalog-pg-subscription-rel.html" title="52.55. pg_subscription_rel">pg_subscription_rel</a>.<code class="structfield">srsublsn</code> on the subscriber with the <code class="structfield">page_lsn</code> obtained from the <a class="link" href="functions-sequence.html#FUNC-PG-GET-SEQUENCE-DATA"><code class="function">pg_get_sequence_data</code></a> function for the sequence on the publisher. Then run <a class="link" href="sql-altersubscription.html#SQL-ALTERSUBSCRIPTION-PARAMS-REFRESH-SEQUENCES"> <code class="command">ALTER SUBSCRIPTION ... REFRESH SEQUENCES</code></a> to re-synchronize if necessary. </p>
+<div class="warning">
+<h3 class="title">Warning</h3>
+<p> Each sequence caches a block of values (typically 32) in memory before generating a new WAL record, so its LSN advances only after the entire cached batch has been consumed. As a result, sequence value drift cannot be detected by LSN comparison when sequence increments fall within the same cached block (typically 32 values). </p>
+</div>
+</div>
+<div class="sect2" id="LOGICAL-REPLICATION-SEQUENCES-EXAMPLES">
+<h2 class="title">29.7.3. Examples </h2>
+<p> Create some sequences on the publisher. </p>
+<pre data-language="sql">
+/* pub # */ CREATE SEQUENCE s1 START WITH 10 INCREMENT BY 1;
+/* pub # */ CREATE SEQUENCE s2 START WITH 100 INCREMENT BY 10;
+</pre>
+<p> Create the same sequences on the subscriber. </p>
+<pre data-language="sql">
+/* sub # */ CREATE SEQUENCE s1 START WITH 10 INCREMENT BY 1;
+/* sub # */ CREATE SEQUENCE s2 START WITH 100 INCREMENT BY 10;
+</pre>
+<p> Advance the sequences on the publisher a few times. </p>
+<pre data-language="sql">
+/* pub # */ SELECT nextval('s1');
+ nextval
+---------
+      10
+(1 row)
+/* pub # */ SELECT nextval('s1');
+ nextval
+---------
+      11
+(1 row)
+/* pub # */ SELECT nextval('s2');
+ nextval
+---------
+     100
+(1 row)
+/* pub # */ SELECT nextval('s2');
+ nextval
+---------
+     110
+(1 row)
+</pre>
+<p> Check the sequence page LSNs on the publisher. </p>
+<pre data-language="sql">
+/* pub # */ SELECT * FROM pg_get_sequence_data('s1');
+ last_value | is_called |  page_lsn
+------------+-----------+------------
+         11 | t         | 0/0178F9E0
+(1 row)
+/* pub # */ SELECT * FROM pg_get_sequence_data('s2');
+ last_value | is_called |  page_lsn
+------------+-----------+------------
+        110 | t         | 0/0178FAB0
+(1 row)
+</pre>
+<p> Create a publication for the sequences. </p>
+<pre data-language="sql">
+/* pub # */ CREATE PUBLICATION pub1 FOR ALL SEQUENCES;
+</pre>
+<p> Subscribe to the publication. </p>
+<pre data-language="sql">
+/* sub # */ CREATE SUBSCRIPTION sub1
+/* sub - */ CONNECTION 'host=localhost dbname=test_pub application_name=sub1'
+/* sub - */ PUBLICATION pub1;
+</pre>
+<p> Verify that the initial sequence values are synchronized. </p>
+<pre data-language="sql">
+/* sub # */ SELECT last_value, is_called FROM s1;
+ last_value | is_called
+------------+-----------
+         11 | t
+(1 row)
+
+/* sub # */ SELECT last_value, is_called FROM s2;
+ last_value | is_called
+------------+-----------
+        110 | t
+(1 row)
+</pre>
+<p> Confirm that the sequence page LSNs on the publisher have been recorded on the subscriber. </p>
+<pre data-language="sql">
+/* sub # */ SELECT srrelid::regclass, srsublsn FROM pg_subscription_rel;
+ srrelid |  srsublsn
+---------+------------
+ s1      | 0/0178F9E0
+ s2      | 0/0178FAB0
+(2 rows)
+</pre>
+<p> Advance the sequences on the publisher 50 more times. </p>
+<pre data-language="sql">
+/* pub # */  SELECT nextval('s1') FROM generate_series(1,50);
+/* pub # */  SELECT nextval('s2') FROM generate_series(1,50);
+</pre>
+<p> Check the sequence page LSNs on the publisher. </p>
+<pre data-language="sql">
+/* pub # */ SELECT * FROM pg_get_sequence_data('s1');
+ last_value | is_called |  page_lsn
+------------+-----------+------------
+         61 | t         | 0/017CED28
+(1 row)
+
+/* pub # */ SELECT * FROM pg_get_sequence_data('s2');
+ last_value | is_called |  page_lsn
+------------+-----------+------------
+        610 | t         | 0/017CEDF8
+(1 row)
+</pre>
+<p> The difference between the sequence page LSNs on the publisher and the sequence page LSNs on the subscriber indicates that the sequences are out of sync. Re-synchronize all sequences known to the subscriber using <a class="link" href="sql-altersubscription.html#SQL-ALTERSUBSCRIPTION-PARAMS-REFRESH-SEQUENCES"> <code class="command">ALTER SUBSCRIPTION ... REFRESH SEQUENCES</code></a>. </p>
+<pre data-language="sql">
+/* sub # */ ALTER SUBSCRIPTION sub1 REFRESH SEQUENCES;
+</pre>
+<p> Recheck the sequences on the subscriber. </p>
+<pre data-language="sql">
+/* sub # */ SELECT last_value, is_called FROM s1;
+ last_value | is_called
+------------+-----------
+         61 | t
+(1 row)
+
+/* sub # */ SELECT last_value, is_called FROM s2;
+ last_value | is_called
+------------+-----------
+        610 | t
+(1 row)
+</pre>
+</div><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; 1996&ndash;2026 The PostgreSQL Global Development Group<br>Licensed under the PostgreSQL License.<br>
+    <a href="https://www.postgresql.org/docs/19/logical-replication-sequences.html" class="_attribution-link">https://www.postgresql.org/docs/19/logical-replication-sequences.html</a>
+  </p>
+</div>

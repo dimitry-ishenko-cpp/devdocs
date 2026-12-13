@@ -1,0 +1,234 @@
+<h1 id="instrumentation">Instrumentation </h1>
+<p>Watch what your server is doing — every method call, every publication, every DDP connection — as a stream of <strong>read-only</strong> events, without patching Meteor's internals. It is the supported foundation that observability tools (OpenTelemetry, APMs, custom logging) build on.</p>
+<p>Reach for it when you want to answer questions like:</p>
+<ul>
+<li>How long does a given method take, and which ones fail?</li>
+<li>Why is a subscription stuck, or erroring?</li>
+<li>How many clients are connected right now?</li>
+<li>Where does my OpenTelemetry / APM / tracing data come from?</li>
+</ul>
+<p>It is a <em>seam, not a stack</em>: core only emits events; what you do with them — log, count, trace, export — is up to you.</p>
+<p>To use it, add the <code>instrumentation</code> package to your project:</p>
+<pre data-language="bash">meteor add instrumentation</pre>
+<p>All the API lives on the server-only <code>Instrumentation</code> export:</p>
+<pre data-language="javascript">import { Instrumentation } from 'meteor/instrumentation';</pre>
+<h2 id="listening-to-events">Listening to events </h2>
+<p><code>Instrumentation.on(type, listener)</code> registers a listener for one event type and returns a handle with a <code>stop()</code> method.</p>
+<pre data-language="javascript">// Time every method, and log the ones that fail.
+Instrumentation.on('method.end', (e) =&gt; {
+  console.log(`✓ ${e.name} took ${e.durationMs}ms`);
+});
+
+const handle = Instrumentation.on('method.error', (e) =&gt; {
+  console.error(`✗ ${e.name} failed:`, e.error.message);
+});
+// handle.stop()</pre>
+<p>Listeners are <strong>read-only and best-effort</strong>: one that throws, or returns a rejected promise, can never break the method or publication it observes, and is never awaited. The same guarantee covers building the event itself: if a payload cannot be constructed (say, an application error whose getters throw), the event is emitted in a degraded form or dropped — never propagated into the observed call. A payload is built only when at least one listener is registered for that type, so events you don't listen to cost nothing — and with the package not added, the hooks don't exist at all.</p>
+<p>There are nine event types:</p>
+<table>
+<thead><tr>
+<th>Event</th>
+<th>Fires when</th>
+</tr></thead>
+<tbody>
+<tr>
+<td><code>method.start</code></td>
+<td>a method invocation begins (before the handler runs)</td>
+</tr>
+<tr>
+<td><code>method.end</code></td>
+<td>a method invocation resolves successfully</td>
+</tr>
+<tr>
+<td><code>method.error</code></td>
+<td>a method invocation throws</td>
+</tr>
+<tr>
+<td><code>publication.start</code></td>
+<td>a publication's handler begins</td>
+</tr>
+<tr>
+<td><code>publication.ready</code></td>
+<td>a publication signals it is ready (<code>this.ready()</code>)</td>
+</tr>
+<tr>
+<td><code>publication.stop</code></td>
+<td>a subscription is torn down</td>
+</tr>
+<tr>
+<td><code>publication.error</code></td>
+<td>a publication errors (<code>this.error()</code>)</td>
+</tr>
+<tr>
+<td><code>ddp.connection.open</code></td>
+<td>a client opens a DDP connection</td>
+</tr>
+<tr>
+<td><code>ddp.connection.close</code></td>
+<td>a DDP connection closes</td>
+</tr>
+</tbody>
+</table>
+<p>A method or publication event looks like this:</p>
+<pre data-language="javascript">{
+  type: 'method.start',           // canonical type — never prefixed
+  eventName: 'method.start',      // = type, optionally prefixed (see configure)
+  ts: 1750000000000,              // emit time, ms since epoch
+  traceId: 'jhqfY9ETQsPLCHxJg',   // identifies the invocation; shared start↔end
+  spanId: 'JhyAKkZmJDJzHkXH2',    // identifies this single event
+  name: 'orders.create',          // the method / publication name
+  connectionId: 'ML8NkBJoadu…',   // the client's DDP connection, or null
+  userId: 'abc123',               // the logged-in user, or null
+  argsCount: 1,                   // number of arguments passed
+}</pre>
+<p>The <code>traceId</code> is shared between an invocation's <code>start</code> and its <code>end</code>/<code>error</code>, so you can correlate them. Beyond the fields above:</p>
+<ul>
+<li>
+<code>durationMs</code> is added on <code>method.end</code>, <code>method.error</code>, <code>publication.ready</code>, <code>publication.stop</code> and <code>publication.error</code>.</li>
+<li>
+<code>subscriptionId</code> is added on every <code>publication.*</code> event.</li>
+<li>
+<code>args</code> and <code>result</code> appear only if you opt in — see <a href="#configuration">configuration</a>.</li>
+<li>
+<code>error</code> is a safe, structured summary on <code>*.error</code> (never the raw value): e.g. <code>{ name, message, error, reason }</code>, where <code>error</code>/<code>reason</code> come from <code>Meteor.Error</code>.</li>
+</ul>
+<p>Connection events are lighter — there is no invocation behind them. They carry <code>type</code>, <code>eventName</code>, <code>ts</code> and <code>connectionId</code>, plus <code>durationMs</code> (the connection's lifetime) on close. The client IP is <strong>opt-in</strong> — <code>clientAddress</code> appears on <code>ddp.connection.open</code> only after <code>configure({ captureClientAddress: true })</code>.</p>
+<h2 id="reading-the-current-context">Reading the current context </h2>
+<p>Inside a method handler or a publication, <code>Instrumentation.currentContext()</code> returns the identifiers of the running invocation — including the <strong>same <code>traceId</code></strong> its <code>*.start</code> event carried. Use it to tie your own logs to the emitted events.</p>
+<pre data-language="javascript">Meteor.methods({
+  async 'orders.create'(order) {
+    const { traceId } = Instrumentation.currentContext();
+    console.log(traceId, 'creating order'); // same traceId as the method.start event
+    // ...
+  },
+});</pre>
+<p>It returns <code>{ traceId, spanId, userId, connectionId, kind, name }</code>, where <code>kind</code> is <code>'method'</code> or <code>'publication'</code>. Called outside any invocation, every field is <code>null</code>.</p>
+<blockquote><p>A server-initiated <code>Meteor.callAsync</code> (no client behind it) reports <code>connectionId: null</code>, and for now <code>name: null</code>, in <code>currentContext()</code>. The event's <code>name</code> is always populated.</p></blockquote>
+<h2 id="configuration">Configuration </h2>
+<p><code>Instrumentation.configure(options)</code> sets global behaviour. Every option is optional, and you can call it more than once.</p>
+<pre data-language="javascript">Instrumentation.configure({
+  enabled: true,                  // master on/off switch
+  captureMethodArgs: 'preview',   // include a bounded preview of args
+  captureMethodResult: 'preview', // include a bounded preview of method results
+  captureClientAddress: false,    // include the client IP on ddp.connection.open (PII)
+  eventPrefix: 'orders-svc',      // namespace eventName per app/process/container
+  onListenerError: (error, event) =&gt; console.error('instrumentation:', error),
+});</pre>
+<ul>
+<li>
+<strong><code>enabled</code></strong> — when <code>false</code>, nothing is emitted, regardless of registered listeners. It defaults from the <code>METEOR_INSTRUMENTATION_DISABLED</code> environment variable (set it to <code>1</code>, <code>true</code>, <code>yes</code> or <code>on</code>), so an operator can ship the package and silence it in production without a code change.</li>
+<li>
+<strong><code>captureMethodArgs</code></strong> — <code>'preview'</code> adds a bounded <code>args</code> preview to method <strong>and publication</strong> events. Off by default.</li>
+<li>
+<strong><code>captureMethodResult</code></strong> — <code>'preview'</code> adds a bounded <code>result</code> preview to <code>method.end</code>. Off by default.</li>
+<li>
+<strong><code>captureClientAddress</code></strong> — when <code>true</code>, <code>ddp.connection.open</code> carries the client IP as <code>clientAddress</code>. Off by default, since the IP is personal data.</li>
+<li>
+<strong><code>eventPrefix</code></strong> — prefixes each event's <code>eventName</code> (e.g. <code>orders-svc.method.start</code>). The canonical <code>type</code> stays unprefixed so generic consumers still match on it.</li>
+<li>
+<strong><code>onListenerError</code></strong> — called with <code>(error, event)</code> when a listener throws or rejects, and when a payload could not be built at all (the second argument then only carries the event <code>type</code>). Silent by default.</li>
+</ul>
+<p>To override capture for a single method — for example to record only a safe projection of a sensitive payload — use <code>Instrumentation.configureMethod</code>:</p>
+<pre data-language="javascript">Instrumentation.configureMethod('orders.create', {
+  captureArgs: (args) =&gt; ({ orderId: args[0]?._id }),
+});</pre>
+<p>Whatever your function returns is still passed through the bounded preview, so a careless override can never produce an oversized or unserializable payload. The projector receives a defensive copy (<code>EJSON.clone</code>) of the arguments or result: inspect anything, but mutations never reach the live call. Overrides are method-scoped — a publication with the same name is not affected (publications follow only the global <code>captureMethodArgs</code> policy).</p>
+<h2 id="putting-it-to-work">Putting it to work </h2>
+<p>Register your listeners once, in server code that runs at startup — a file under <code>server/</code>, or inside <code>Meteor.startup</code>. A few common uses:</p>
+<p><strong>Spot slow methods</strong></p>
+<pre data-language="javascript">Instrumentation.on('method.end', (e) =&gt; {
+  if (e.durationMs &gt; 200) console.warn(`slow: ${e.name} (${e.durationMs}ms)`);
+});</pre>
+<p><strong>Catch failing publications</strong></p>
+<pre data-language="javascript">Instrumentation.on('publication.error', (e) =&gt; {
+  console.error(`publication ${e.name} failed:`, e.error.message);
+});</pre>
+<p><strong>Track how many clients are connected</strong></p>
+<pre data-language="javascript">let live = 0;
+Instrumentation.on('ddp.connection.open', () =&gt; { live += 1; });
+Instrumentation.on('ddp.connection.close', () =&gt; { live -= 1; });
+// expose `live` on a health check, a metric, a dashboard…</pre>
+<p><strong>Keep an audit trail of sensitive actions</strong> — pair a safe projection (so no secrets are stored) with the <code>userId</code> already on the event:</p>
+<pre data-language="javascript">Instrumentation.configureMethod('orders.refund', {
+  captureArgs: (args) =&gt; ({ orderId: args[0], amount: args[1] }),
+});
+
+Instrumentation.on('method.end', (e) =&gt; {
+  if (e.name === 'orders.refund') {
+    AuditLog.insertAsync({ at: new Date(), userId: e.userId, action: e.name, args: e.args });
+  }
+});</pre>
+<p><strong>Roll up per-method timing stats</strong> — turn the stream into your own lightweight metrics, no external service required:</p>
+<pre data-language="javascript">const stats = new Map(); // name -&gt; { count, totalMs, maxMs }
+
+Instrumentation.on('method.end', (e) =&gt; {
+  const s = stats.get(e.name) ?? { count: 0, totalMs: 0, maxMs: 0 };
+  s.count += 1;
+  s.totalMs += e.durationMs;
+  s.maxMs = Math.max(s.maxMs, e.durationMs);
+  stats.set(e.name, s);
+});
+// stats.get('orders.create') → { count, totalMs, maxMs }; average = totalMs / count</pre>
+<p><strong>Export to OpenTelemetry or an APM</strong> — because a method shares one <code>traceId</code> across <code>start</code> and <code>end</code>/<code>error</code>, turning the stream into spans is a few lines. This is how a tracing layer consumes the lifecycle without reaching into <code>Meteor.server</code>:</p>
+<pre data-language="javascript">const open = new Map();
+
+Instrumentation.on('method.start', (e) =&gt; open.set(e.traceId, e.ts));
+Instrumentation.on('method.end', (e) =&gt; {
+  open.delete(e.traceId);
+  reportSpan({ name: e.name, ok: true, durationMs: e.durationMs });
+});
+Instrumentation.on('method.error', (e) =&gt; {
+  open.delete(e.traceId);
+  reportSpan({ name: e.name, ok: false, durationMs: e.durationMs, error: e.error });
+});</pre>
+<p>The same shape applies to <code>publication.*</code> and <code>ddp.connection.*</code>.</p>
+<h2 id="spotting-anomalies">Spotting anomalies </h2>
+<p>Two ids let you correlate events: <code>traceId</code> ties one invocation's <code>start</code> to its <code>end</code>/<code>error</code>, and <code>connectionId</code> ties together every call from the same client. That is enough to catch things that <em>shouldn't</em> happen.</p>
+<p><strong>A server-only method invoked over DDP</strong> — server-initiated calls have <code>connectionId: null</code>, so a non-null one means a real client reached a method that was meant to be internal:</p>
+<pre data-language="javascript">Instrumentation.on('method.start', (e) =&gt; {
+  if (e.name === 'db.reindex' &amp;&amp; e.connectionId !== null) {
+    console.error(`⚠ ${e.name} called by a client (${e.connectionId})`);
+  }
+});</pre>
+<p><strong>A method that starts but never finishes</strong> — every <code>start</code> should be matched by an <code>end</code> or <code>error</code> with the same <code>traceId</code>; if it isn't, the method is hung:</p>
+<pre data-language="javascript">const inflight = new Map(); // traceId -&gt; timer
+
+Instrumentation.on('method.start', (e) =&gt; {
+  inflight.set(e.traceId, Meteor.setTimeout(() =&gt; {
+    console.error(`⚠ ${e.name} (${e.traceId}) still running after 30s`);
+  }, 30_000));
+});
+
+const settle = (e) =&gt; {
+  Meteor.clearTimeout(inflight.get(e.traceId));
+  inflight.delete(e.traceId);
+};
+Instrumentation.on('method.end', settle);
+Instrumentation.on('method.error', settle);</pre>
+<p><strong>A step that ran without its prerequisite</strong> — because <code>connectionId</code> is shared across a client's calls, you can spot a sequence that skipped a required step:</p>
+<pre data-language="javascript">// payment.capture must come after payment.authorize on the same connection.
+const authorized = new Set(); // connectionId
+
+Instrumentation.on('method.end', (e) =&gt; {
+  if (e.name === 'payment.authorize') authorized.add(e.connectionId);
+  if (e.name === 'payment.capture' &amp;&amp; !authorized.has(e.connectionId)) {
+    console.error(`⚠ capture without authorize on ${e.connectionId}`);
+  }
+});</pre>
+<h2 id="safety-and-privacy">Safety and privacy </h2>
+<p>The seam is designed so that turning it on cannot leak data or hurt performance:</p>
+<ul>
+<li>
+<strong>Nothing is captured by default.</strong> <code>args</code> and <code>result</code> are omitted unless you opt in.</li>
+<li>
+<strong>Captured values are always a bounded preview</strong>, never the raw object: depth, key count, string length and array length are capped, cycles are broken, and non-JSON values (functions, symbols, <code>bigint</code>, <code>Date</code>, <code>Error</code>) become short markers.</li>
+<li>
+<strong>Accounts methods are always redacted.</strong> <code>login</code>, <code>createUser</code>, <code>changePassword</code>, <code>resetPassword</code>, <code>verifyEmail</code>, <code>enableUser2fa</code>, <code>requestLoginTokenForUser</code> and <code>configureLoginService</code> never expose their args or result, no matter how capture is configured.</li>
+<li>
+<strong>Read-only and best-effort</strong>, as above.</li>
+</ul><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; 2011&ndash;2026 Meteor Software Ltd.<br>Licensed under the MIT License.<br>
+    <a href="https://docs.meteor.com/api/instrumentation" class="_attribution-link">https://docs.meteor.com/api/instrumentation</a>
+  </p>
+</div>

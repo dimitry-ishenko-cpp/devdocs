@@ -1,0 +1,585 @@
+<h1>Implement Authentication in React</h1>
+<p>Implement the authentication workflow in your React app, from sessions and sign-in to protected routes and authorization.</p>
+<p>To compare libraries and hosted services, read <a href="authentication-overview.html">Choose Authentication for React Apps</a>.</p>
+<h2 id="authentication-approaches">Authentication Approaches</h2>
+<p>You have several options for authentication in your TanStack Start application:</p>
+<p><strong>Hosted Solutions:</strong></p>
+<ol>
+<li>
+<strong><a href="https://clerk.dev" target="_blank" rel="noopener">Clerk</a></strong> - Complete authentication platform with UI components</li>
+<li>
+<strong><a href="https://workos.com" target="_blank" rel="noopener">WorkOS</a></strong> - Enterprise-focused with SSO and compliance features</li>
+<li>
+<strong><a href="https://www.better-auth.com/" target="_blank" rel="noopener">Better Auth</a></strong> - Open-source TypeScript library</li>
+<li>
+<strong><a href="https://authjs.dev/" target="_blank" rel="noopener">Auth.js</a></strong> - Open-source library supporting 80+ OAuth providers</li>
+</ol>
+<p><strong>DIY Implementation Benefits:</strong></p>
+<ul>
+<li>
+<strong>Full Control</strong>: Complete customization over authentication flow</li>
+<li>
+<strong>No Vendor Lock-in</strong>: Own your authentication logic and user data</li>
+<li>
+<strong>Custom Requirements</strong>: Implement specific business logic or compliance needs</li>
+<li>
+<strong>Cost Control</strong>: No per-user pricing or usage limits</li>
+</ul>
+<p>Authentication involves many considerations including password security, session management, rate limiting, CSRF protection, and various attack vectors.</p>
+<h2 id="core-concepts">Core Concepts</h2>
+<h3 id="authentication-vs-authorization">Authentication vs Authorization</h3>
+<ul>
+<li>
+<strong>Authentication</strong>: Who is this user? (Login/logout)</li>
+<li>
+<strong>Authorization</strong>: What can this user do? (Permissions/roles)</li>
+</ul>
+<p>TanStack Start provides server functions, request and cookie utilities, and route protection. Session storage and authentication come from your application or a library you choose.</p>
+<blockquote><p>Protect the data/API boundary first. Any server function, server route, or other API endpoint that returns or mutates private data must authorize the request itself. <code>beforeLoad</code> is useful for route UX: it keeps users out of screens they cannot use and avoids triggering work that would fail anyway. It is not the security boundary for the data. See <a href="authentication-server-primitives.html">Authentication Server Primitives</a> for the server-side pattern.</p></blockquote>
+<h2 id="essential-building-blocks">Essential Building Blocks</h2>
+<h3 id="1-server-functions-for-authentication">1. Server Functions for Authentication</h3>
+<p>Server functions handle sensitive authentication logic securely on the server:</p>
+<pre data-language="jsx">import { createServerFn } from '@tanstack/react-start'
+import { redirect } from '@tanstack/react-router'
+import { getAppSession } from '~/utils/session'
+
+// Login server function
+export const loginFn = createServerFn({ method: 'POST' })
+  .validator((data: { email: string; password: string }) =&gt; data)
+  .handler(async ({ data }) =&gt; {
+    // Verify credentials (replace with your auth logic)
+    const user = await authenticateUser(data.email, data.password)
+
+    if (!user) {
+      return { error: 'Invalid credentials' }
+    }
+
+    // Create session
+    const session = await getAppSession()
+    session.userId = user.id
+    await session.save()
+
+    // Redirect to protected area
+    throw redirect({ to: '/dashboard' })
+  })
+
+// Logout server function
+export const logoutFn = createServerFn({ method: 'POST' }).handler(async () =&gt; {
+  const session = await getAppSession()
+  session.destroy()
+  throw redirect({ to: '/' })
+})
+
+// Get current user
+export const getCurrentUserFn = createServerFn({ method: 'GET' }).handler(
+  async () =&gt; {
+    const session = await getAppSession()
+    const userId = session.userId
+
+    if (!userId) {
+      return null
+    }
+
+    const user = await getUserById(userId)
+    return user ? { id: user.id, email: user.email, role: user.role } : null
+  },
+)</pre>
+<h3 id="2-session-management">2. Session Management</h3>
+<p>Start does not provide a session API. This guide uses iron-session for encrypted cookie sessions. Start's cookie helpers connect it to server functions, server routes, and request middleware.</p>
+<p>For encrypted cookie sessions, install <a href="https://github.com/vvo/iron-session" target="_blank" rel="noopener">iron-session</a>:</p>
+<pre data-language="bash">pnpm add iron-session</pre>
+<p>This example uses iron-session 9's cookie adapter. Its Node runtime requires Node 22.13 or newer; check the library's runtime requirements for other deployment targets.</p>
+<pre data-language="jsx">// utils/session.ts — import only from server code
+import { getIronSession } from 'iron-session'
+import { getCookie, setCookie } from '@tanstack/react-start/server'
+
+type SessionData = {
+  userId: string
+  oauthState: string
+}
+
+export function getAppSession(ttl = 7 * 24 * 60 * 60) {
+  const password = process.env.SESSION_SECRET
+  if (!password || password.length &lt; 32) {
+    throw new Error('SESSION_SECRET must be at least 32 characters')
+  }
+
+  return getIronSession&lt;SessionData&gt;(
+    { read: getCookie, write: setCookie },
+    {
+      cookieName: 'app-session',
+      password,
+      ttl,
+      cookieOptions: {
+        secure: process.env.NODE_ENV === 'production',
+        sameSite: 'lax',
+        httpOnly: true,
+        path: '/',
+      },
+    },
+  )
+}</pre>
+<p>Read fields directly from the returned session, change them, then <code>await session.save()</code> before returning or redirecting. Missing or expired sessions have no user ID. <code>session.destroy()</code> removes the browser cookie. Keep one session object for the operation; another call to <code>getAppSession()</code> reads the incoming request again. For middleware, pass that object through request context when downstream code needs the same mutations.</p>
+<p>The <code>getAppSession</code> helper belongs to your application. Start does not cache sessions, choose expiration rules, or synchronize concurrent writes. Keep secrets and session objects in server code, and read request-specific configuration inside the active request.</p>
+<h3 id="3-authentication-context">3. Authentication Context</h3>
+<p>Load the current user in your root route's <code>beforeLoad</code> so the initial server render and child routes receive the same authentication state. <code>useServerFn</code> returns a callable function, not an object with <code>data</code>, <code>isLoading</code>, or <code>refetch</code>. You can call a server function directly from <code>beforeLoad</code>.</p>
+<p>Merge this pattern into your existing root route, keeping its metadata and document shell:</p>
+<pre data-language="jsx">// routes/__root.tsx
+import {
+  createRootRoute,
+  HeadContent,
+  Outlet,
+  Scripts,
+} from '@tanstack/react-router'
+import type { ReactNode } from 'react'
+import { getCurrentUserFn } from '../server/auth'
+
+export const Route = createRootRoute({
+  headers: () =&gt; ({ 'Cache-Control': 'private, no-store' }),
+  beforeLoad: async () =&gt; ({ user: await getCurrentUserFn() }),
+  component: Outlet,
+  shellComponent: RootDocument,
+})
+
+function RootDocument({ children }: { children: ReactNode }) {
+  return (
+    &lt;html&gt;
+      &lt;head&gt;
+        &lt;HeadContent /&gt;
+      &lt;/head&gt;
+      &lt;body&gt;
+        {children}
+        &lt;Scripts /&gt;
+      &lt;/body&gt;
+    &lt;/html&gt;
+  )
+}</pre>
+<p>The root includes session-specific data, so its responses use <code>Cache-Control: private, no-store</code>. Keep that policy on child routes that render this data, and do not override it with public caching at your CDN.</p>
+<p>Read that state from a descendant component:</p>
+<pre data-language="jsx">// components/AuthStatus.tsx
+import { Route } from '../routes/__root'
+
+export function AuthStatus() {
+  const { user } = Route.useRouteContext()
+  return &lt;span&gt;{user ? user.email : 'Signed out'}&lt;/span&gt;
+}</pre>
+<p>After login or logout changes the session, call <code>await router.invalidate()</code> to reload the current user and rerun route guards. Keep private-data authorization in the server function itself, even when a route already checks the user.</p>
+<h3 id="4-route-protection">4. Route Protection</h3>
+<p>Protect routes using <code>beforeLoad</code>:</p>
+<pre data-language="jsx">// routes/_authed.tsx - Layout route for protected pages
+import { createFileRoute, redirect } from '@tanstack/react-router'
+import { getCurrentUserFn } from '../server/auth'
+
+export const Route = createFileRoute('/_authed')({
+  beforeLoad: async ({ location }) =&gt; {
+    const user = await getCurrentUserFn()
+
+    if (!user) {
+      throw redirect({
+        to: '/login',
+        search: { redirect: location.href },
+      })
+    }
+
+    // Pass user to child routes
+    return { user }
+  },
+})</pre>
+<pre data-language="jsx">// routes/_authed/dashboard.tsx - Protected route
+import { createFileRoute } from '@tanstack/react-router'
+
+export const Route = createFileRoute('/_authed/dashboard')({
+  component: DashboardComponent,
+})
+
+function DashboardComponent() {
+  const { user } = Route.useRouteContext()
+
+  return (
+    &lt;div&gt;
+      &lt;h1&gt;Welcome, {user.email}!&lt;/h1&gt;
+      {/* Dashboard content */}
+    &lt;/div&gt;
+  )
+}</pre>
+<h2 id="implementation-patterns">Implementation Patterns</h2>
+<h3 id="basic-email-password-authentication">Basic Email/Password Authentication</h3>
+<pre data-language="jsx">// server/auth.ts
+import bcrypt from 'bcryptjs'
+import { createServerFn } from '@tanstack/react-start'
+
+// User registration
+export const registerFn = createServerFn({ method: 'POST' })
+  .validator((data: { email: string; password: string; name: string }) =&gt; data)
+  .handler(async ({ data }) =&gt; {
+    // Check if user exists
+    const existingUser = await getUserByEmail(data.email)
+    if (existingUser) {
+      return { error: 'User already exists' }
+    }
+
+    // Hash password
+    const hashedPassword = await bcrypt.hash(data.password, 12)
+
+    // Create user
+    const user = await createUser({
+      email: data.email,
+      password: hashedPassword,
+      name: data.name,
+    })
+
+    // Create session
+    const session = await getAppSession()
+    session.userId = user.id
+    await session.save()
+
+    return { success: true, user: { id: user.id, email: user.email } }
+  })
+
+async function authenticateUser(email: string, password: string) {
+  const user = await getUserByEmail(email)
+  if (!user) return null
+
+  const isValid = await bcrypt.compare(password, user.password)
+  return isValid ? user : null
+}</pre>
+<h3 id="role-based-access-control-rbac">Role-Based Access Control (RBAC)</h3>
+<pre data-language="jsx">// utils/auth.ts
+export const roles = {
+  USER: 'user',
+  ADMIN: 'admin',
+  MODERATOR: 'moderator',
+} as const
+
+type Role = (typeof roles)[keyof typeof roles]
+
+export function hasPermission(userRole: Role, requiredRole: Role): boolean {
+  const hierarchy = {
+    [roles.USER]: 0,
+    [roles.MODERATOR]: 1,
+    [roles.ADMIN]: 2,
+  }
+
+  return hierarchy[userRole] &gt;= hierarchy[requiredRole]
+}
+
+// Protected route with role check
+export const Route = createFileRoute('/_authed/admin/')({
+  beforeLoad: async ({ context }) =&gt; {
+    if (!hasPermission(context.user.role, roles.ADMIN)) {
+      throw redirect({ to: '/unauthorized' })
+    }
+  },
+})</pre>
+<h3 id="social-authentication-integration">Social Authentication Integration</h3>
+<pre data-language="jsx">// Example with OAuth providers
+export const authProviders = {
+  google: {
+    clientId: process.env.GOOGLE_CLIENT_ID!,
+    redirectUri: `${process.env.APP_URL}/auth/google/callback`,
+  },
+  github: {
+    clientId: process.env.GITHUB_CLIENT_ID!,
+    redirectUri: `${process.env.APP_URL}/auth/github/callback`,
+  },
+}
+
+export const initiateOAuthFn = createServerFn({ method: 'POST' })
+  .validator((data: { provider: 'google' | 'github' }) =&gt; data)
+  .handler(async ({ data }) =&gt; {
+    const provider = authProviders[data.provider]
+    const state = generateRandomState()
+
+    // Store state in session for CSRF protection
+    const session = await getAppSession()
+    session.oauthState = state
+    await session.save()
+
+    // Generate OAuth URL
+    const authUrl = generateOAuthUrl(provider, state)
+
+    throw redirect({ href: authUrl })
+  })</pre>
+<h3 id="password-reset-flow">Password Reset Flow</h3>
+<pre data-language="jsx">// Password reset request
+export const requestPasswordResetFn = createServerFn({ method: 'POST' })
+  .validator((data: { email: string }) =&gt; data)
+  .handler(async ({ data }) =&gt; {
+    const user = await getUserByEmail(data.email)
+    if (!user) {
+      // Don't reveal if email exists
+      return { success: true }
+    }
+
+    const token = generateSecureToken()
+    const expires = new Date(Date.now() + 60 * 60 * 1000) // 1 hour
+
+    await savePasswordResetToken(user.id, token, expires)
+    await sendPasswordResetEmail(user.email, token)
+
+    return { success: true }
+  })
+
+// Password reset confirmation
+export const resetPasswordFn = createServerFn({ method: 'POST' })
+  .validator((data: { token: string; newPassword: string }) =&gt; data)
+  .handler(async ({ data }) =&gt; {
+    const resetToken = await getPasswordResetToken(data.token)
+
+    if (!resetToken || resetToken.expires &lt; new Date()) {
+      return { error: 'Invalid or expired token' }
+    }
+
+    const hashedPassword = await bcrypt.hash(data.newPassword, 12)
+    await updateUserPassword(resetToken.userId, hashedPassword)
+    await deletePasswordResetToken(data.token)
+
+    return { success: true }
+  })</pre>
+<h2 id="security-best-practices">Security Best Practices</h2>
+<h3 id="1-password-security">1. Password Security</h3>
+<pre data-language="jsx">// Use strong hashing (bcrypt, scrypt, or argon2)
+import bcrypt from 'bcryptjs'
+
+const saltRounds = 12 // Adjust based on your security needs
+const hashedPassword = await bcrypt.hash(password, saltRounds)</pre>
+<h3 id="2-session-security">2. Session Security</h3>
+<p>Set the library's server-validated expiration as well as appropriate cookie attributes. In the iron-session example, <code>ttl</code> limits a sealed credential's lifetime from its latest save; saving again renews it. A numeric <code>cookieOptions.maxAge</code> controls browser retention. In iron-session 9, explicitly setting <code>maxAge: undefined</code> also disables seal expiry; omit the property to use the configured <code>ttl</code>. Use an application-validated timestamp or a server-side record if you also need an absolute lifetime that writes cannot extend.</p>
+<p>Use <code>httpOnly</code>, <code>sameSite</code>, and <code>path</code> deliberately, and require <code>secure: true</code> on HTTPS deployments. These cookie attributes complement server-side authorization and CSRF protections. Keep only the minimum session data and load current account permissions from their authoritative store. Logout removes a stateless cookie from the current browser; it cannot revoke a copy without server-side state.</p>
+<h3 id="3-rate-limiting">3. Rate Limiting</h3>
+<pre data-language="jsx">// Simple in-memory rate limiting (use Redis in production)
+const loginAttempts = new Map&lt;string, { count: number; resetTime: number }&gt;()
+
+export const rateLimitLogin = (ip: string): boolean =&gt; {
+  const now = Date.now()
+  const attempts = loginAttempts.get(ip)
+
+  if (!attempts || now &gt; attempts.resetTime) {
+    loginAttempts.set(ip, { count: 1, resetTime: now + 15 * 60 * 1000 }) // 15 min
+    return true
+  }
+
+  if (attempts.count &gt;= 5) {
+    return false // Too many attempts
+  }
+
+  attempts.count++
+  return true
+}</pre>
+<h3 id="4-input-validation">4. Input Validation</h3>
+<pre data-language="jsx">import { z } from 'zod'
+
+const loginSchema = z.object({
+  email: z.string().email().max(255),
+  password: z.string().min(8).max(100),
+})
+
+export const loginFn = createServerFn({ method: 'POST' })
+  .validator((data) =&gt; loginSchema.parse(data))
+  .handler(async ({ data }) =&gt; {
+    // data is now validated
+  })</pre>
+<h2 id="testing-authentication">Testing Authentication</h2>
+<h3 id="unit-testing-server-functions">Unit Testing Server Functions</h3>
+<pre data-language="jsx">// __tests__/auth.test.ts
+import { describe, it, expect, beforeEach } from 'vitest'
+import { loginFn } from '../server/auth'
+
+describe('Authentication', () =&gt; {
+  beforeEach(async () =&gt; {
+    await setupTestDatabase()
+  })
+
+  it('should login with valid credentials', async () =&gt; {
+    const result = await loginFn({
+      data: { email: 'test@example.com', password: 'password123' },
+    })
+
+    expect(result.error).toBeUndefined()
+    expect(result.user).toBeDefined()
+  })
+
+  it('should reject invalid credentials', async () =&gt; {
+    const result = await loginFn({
+      data: { email: 'test@example.com', password: 'wrongpassword' },
+    })
+
+    expect(result.error).toBe('Invalid credentials')
+  })
+})</pre>
+<h3 id="integration-testing">Integration Testing</h3>
+<pre data-language="jsx">// __tests__/auth-flow.test.tsx
+import { render, screen, fireEvent, waitFor } from '@testing-library/react'
+import { RouterProvider, createMemoryHistory } from '@tanstack/react-router'
+import { router } from '../router'
+
+describe('Authentication Flow', () =&gt; {
+  it('should redirect to login when accessing protected route', async () =&gt; {
+    const history = createMemoryHistory()
+    history.push('/dashboard') // Protected route
+
+    render(&lt;RouterProvider router={router} history={history} /&gt;)
+
+    await waitFor(() =&gt; {
+      expect(screen.getByText('Login')).toBeInTheDocument()
+    })
+  })
+})</pre>
+<h2 id="common-patterns">Common Patterns</h2>
+<h3 id="loading-states">Loading States</h3>
+<p>Call the function returned by <code>useServerFn</code> with <code>{ data }</code>. Track pending state in the component, handle invalid credentials, and refresh route context after a successful login. This form uses the <code>loginFn</code> from the server-functions example above. It requires JavaScript, so the fields stay disabled until hydration; <code>method="post"</code> also prevents credentials appearing in a native GET submission.</p>
+<pre data-language="jsx">// components/LoginForm.tsx
+import { useState } from 'react'
+import type { FormEvent } from 'react'
+import { useHydrated, useRouter } from '@tanstack/react-router'
+import { useServerFn } from '@tanstack/react-start'
+import { loginFn } from '../server/auth'
+
+export function LoginForm() {
+  const hydrated = useHydrated()
+  const [isLoading, setIsLoading] = useState(false)
+  const [error, setError] = useState('')
+  const login = useServerFn(loginFn)
+  const router = useRouter()
+
+  const handleSubmit = async (event: FormEvent&lt;HTMLFormElement&gt;) =&gt; {
+    event.preventDefault()
+    const formData = new FormData(event.currentTarget)
+    const email = formData.get('email')
+    const password = formData.get('password')
+    if (typeof email !== 'string' || typeof password !== 'string') {
+      return
+    }
+
+    setIsLoading(true)
+    setError('')
+    try {
+      const result = await login({ data: { email, password } })
+      if (result?.error) {
+        setError(result.error)
+        return
+      }
+      await router.invalidate()
+    } catch {
+      setError('Login failed. Please try again.')
+    } finally {
+      setIsLoading(false)
+    }
+  }
+
+  return (
+    &lt;form method="post" onSubmit={handleSubmit}&gt;
+      &lt;fieldset disabled={!hydrated || isLoading}&gt;
+        &lt;label&gt;
+          Email
+          &lt;input name="email" type="email" autoComplete="username" required /&gt;
+        &lt;/label&gt;
+        &lt;label&gt;
+          Password
+          &lt;input
+            name="password"
+            type="password"
+            autoComplete="current-password"
+            required
+          /&gt;
+        &lt;/label&gt;
+        &lt;button type="submit" disabled={isLoading}&gt;
+          {isLoading ? 'Logging in...' : 'Login'}
+        &lt;/button&gt;
+      &lt;/fieldset&gt;
+      &lt;p role="alert"&gt;{error}&lt;/p&gt;
+    &lt;/form&gt;
+  )
+}</pre>
+<h3 id="remember-me-functionality">Remember Me Functionality</h3>
+<pre data-language="jsx">export const loginFn = createServerFn({ method: 'POST' })
+  .validator(
+    (data: { email: string; password: string; rememberMe?: boolean }) =&gt; data,
+  )
+  .handler(async ({ data }) =&gt; {
+    const user = await authenticateUser(data.email, data.password)
+    if (!user) {
+      return { error: 'Invalid credentials' }
+    }
+
+    const ttl = data.rememberMe ? 30 * 24 * 60 * 60 : 8 * 60 * 60
+    const session = await getAppSession(ttl)
+    session.userId = user.id
+    await session.save()
+
+    return { success: true }
+  })</pre>
+<h2 id="working-examples">Working Examples</h2>
+<p>Study these implementations to understand different authentication patterns:</p>
+<ul>
+<li>
+<strong><a href="https://github.com/TanStack/router/tree/main/examples/react/start-basic-auth" target="_blank" rel="noopener">Basic Auth with Prisma</a></strong> - Complete DIY implementation with database and sessions</li>
+<li>
+<strong><a href="https://github.com/TanStack/router/tree/main/examples/react/start-supabase-basic" target="_blank" rel="noopener">Supabase Integration</a></strong> - Third-party service integration example</li>
+<li>
+<strong><a href="https://github.com/TanStack/router/tree/main/examples/react/authenticated-routes" target="_blank" rel="noopener">Client-side Context Auth</a></strong> - Client-only authentication patterns</li>
+</ul>
+<h2 id="migration-from-other-solutions">Migration from Other Solutions</h2>
+<h3 id="from-client-side-auth">From Client-Side Auth</h3>
+<p>If you're migrating from client-side authentication (localStorage, context only):</p>
+<ol>
+<li>Move authentication logic to server functions</li>
+<li>Replace localStorage with server sessions</li>
+<li>Update route protection to use <code>beforeLoad</code>
+</li>
+<li>Add proper security headers and CSRF protection</li>
+</ol>
+<h3 id="from-other-frameworks">From Other Frameworks</h3>
+<ul>
+<li>
+<strong>Next.js</strong>: Replace API routes with server functions, migrate NextAuth sessions</li>
+<li>
+<strong>SvelteKit</strong>: Move form actions to server functions, update route protection</li>
+</ul>
+<h2 id="production-considerations">Production Considerations</h2>
+<p>When choosing your authentication approach, consider these factors:</p>
+<h3 id="hosted-vs-diy-comparison">Hosted vs DIY Comparison</h3>
+<p><strong>Hosted Solutions (Clerk, WorkOS, Better Auth):</strong></p>
+<ul>
+<li>Pre-built security measures and regular updates</li>
+<li>UI components and user management features</li>
+<li>Compliance certifications and audit trails</li>
+<li>Support and documentation</li>
+<li>Per-user or subscription pricing</li>
+</ul>
+<p><strong>DIY Implementation:</strong></p>
+<ul>
+<li>Complete control over implementation and data</li>
+<li>No ongoing subscription costs</li>
+<li>Custom business logic and workflows</li>
+<li>Responsibility for security updates and monitoring</li>
+<li>Need to handle edge cases and attack vectors</li>
+</ul>
+<h3 id="security-considerations">Security Considerations</h3>
+<p>Authentication systems need to handle various security aspects:</p>
+<ul>
+<li>Password hashing and timing attack prevention</li>
+<li>Session management and fixation protection</li>
+<li>CSRF and XSS protection</li>
+<li>Rate limiting and brute force prevention</li>
+<li>OAuth flow security</li>
+<li>Compliance requirements (GDPR, CCPA, etc.)</li>
+</ul>
+<h2 id="next-steps">Next Steps</h2>
+<p>When implementing authentication, consider:</p>
+<ul>
+<li>
+<strong>Security Review</strong>: Review your implementation for security best practices</li>
+<li>
+<strong>Performance</strong>: Add caching for user lookups and session validation</li>
+<li>
+<strong>Monitoring</strong>: Add logging and monitoring for authentication events</li>
+<li>
+<strong>Compliance</strong>: Ensure compliance with relevant regulations if storing personal data</li>
+</ul>
+<p>For other authentication approaches, check the <a href="authentication-overview.html">Authentication Overview</a>. For specific integration help, explore our <a href="https://github.com/TanStack/router/tree/main/examples/react" target="_blank" rel="noopener">working examples</a>.</p><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; 2021-present Tanner Linsley<br>Licensed under the MIT License.<br>
+    <a href="https://tanstack.com/start/latest/docs/framework/react/guide/authentication" class="_attribution-link">https://tanstack.com/start/latest/docs/framework/react/guide/authentication</a>
+  </p>
+</div>

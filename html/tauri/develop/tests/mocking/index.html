@@ -1,0 +1,154 @@
+<h1>Mock Tauri APIs</h1> <p>When writing your frontend tests, having a “fake” Tauri environment to simulate windows or intercept IPC calls is common, so-called <em>mocking</em>. The <a href="../../../reference/javascript/api/namespacemocks/index.html"><code>@tauri-apps/api/mocks</code></a> module provides some helpful tools to make this easier for you:</p> <aside class="note note-warning"><div><p>Remember to clear mocks after each test run to undo mock state changes between runs! See <a href="../../../reference/javascript/api/namespacemocks/index.html#clearmocks"><code>clearMocks()</code></a> docs for more info.</p></div></aside> <h2 id="ipc-requests">IPC Requests</h2> <p>Most commonly, you want to intercept IPC requests; this can be helpful in a variety of situations:</p> <ul> <li>Ensure the correct backend calls are made</li> <li>Simulate different results from backend functions</li> </ul> <p>Tauri provides the mockIPC function to intercept IPC requests. You can find more about the specific API in detail <a href="../../../reference/javascript/api/namespacemocks/index.html#mockipc">here</a>.</p> <aside class="note"><div><p>The following examples use <a href="https://vitest.dev">Vitest</a>, but you can use any other frontend testing library such as jest.</p></div></aside> <h3 id="mocking-commands-for-invoke">Mocking Commands for <code>invoke</code>
+</h3> <p>With Vitest and <code>jsdom</code> installed, save this example as <code>src/tauri.test.ts</code> in your frontend project and run <code>npx vitest run src/tauri.test.ts</code>. The environment comment sets up a browser-like <code>window</code> for this test file. The test calls <code>invoke</code> and checks the mock’s result without starting Tauri or compiling the Rust backend.</p> <pre data-language="javascript">// @vitest-environment jsdom
+import { afterEach, beforeAll, expect, test } from 'vitest';
+import { randomFillSync } from 'crypto';
+
+import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
+import { invoke } from '@tauri-apps/api/core';
+
+// jsdom doesn't come with a WebCrypto implementation
+beforeAll(() =&gt; {
+  Object.defineProperty(window, 'crypto', {
+    value: {
+      // @ts-ignore
+      getRandomValues: (buffer) =&gt; {
+        return randomFillSync(buffer);
+      },
+    },
+  });
+});
+
+afterEach(() =&gt; clearMocks());
+
+test('invoke returns the result of a mocked command', async () =&gt; {
+  mockIPC((cmd, args) =&gt; {
+    if (cmd === 'add') {
+      const { a, b } = args as { a: number; b: number };
+      return a + b;
+    }
+  });
+
+  await expect(invoke&lt;number&gt;('add', { a: 12, b: 15 })).resolves.toBe(27);
+});</pre> <p>Sometimes you want to track more information about an IPC call; how many times was the command invoked? Was it invoked at all? You can use <a href="../../../reference/javascript/api/namespacemocks/index.html#mockipc"><code>mockIPC()</code></a> with other spying and mocking tools to test this:</p> <pre data-language="javascript">import { beforeAll, expect, test, vi } from 'vitest';
+import { randomFillSync } from 'crypto';
+
+import { mockIPC } from '@tauri-apps/api/mocks';
+import { invoke } from '@tauri-apps/api/core';
+
+// jsdom doesn't come with a WebCrypto implementation
+beforeAll(() =&gt; {
+  Object.defineProperty(window, 'crypto', {
+    value: {
+      // @ts-ignore
+      getRandomValues: (buffer) =&gt; {
+        return randomFillSync(buffer);
+      },
+    },
+  });
+});
+
+test('invoke', async () =&gt; {
+  mockIPC((cmd, args) =&gt; {
+    // simulated rust command called "add" that just adds two numbers
+    if (cmd === 'add') {
+      const { a, b } = args as { a: number; b: number };
+      return a + b;
+    }
+  });
+
+  // we can use the spying tools provided by vitest to track the mocked function
+  const spy = vi.spyOn(window.__TAURI_INTERNALS__, 'invoke');
+
+  expect(invoke('add', { a: 12, b: 15 })).resolves.toBe(27);
+  expect(spy).toHaveBeenCalled();
+});</pre> <p>To mock a sidecar or shell command, handle the commands the shell plugin invokes: <code>execute()</code> resolves with the process output, while <code>spawn()</code> receives a channel you can use to send the events the backend would emit:</p> <pre data-language="javascript">import { mockIPC } from '@tauri-apps/api/mocks';
+import type { Channel } from '@tauri-apps/api/core';
+
+mockIPC(async (cmd, args) =&gt; {
+  if (cmd === 'plugin:shell|execute') {
+    return {
+      code: 0,
+      signal: null,
+      stdout: 'some data sent from the process',
+      stderr: '',
+    };
+  }
+
+  if (cmd === 'plugin:shell|spawn') {
+    const { onEvent } = args as { onEvent: Channel&lt;unknown&gt; };
+
+    // 'Stdout' event can be called multiple times
+    onEvent.onmessage({
+      event: 'Stdout',
+      payload: 'some data sent from the process',
+    });
+
+    // 'Terminated' event must be called at the end to resolve the promise
+    onEvent.onmessage({
+      event: 'Terminated',
+      payload: {
+        code: 0,
+        signal: null,
+      },
+    });
+
+    // the process id
+    return 1;
+  }
+});</pre> <aside class="note"><p><strong>See also</strong></p>
+<div><p><code>mockIPC</code> fakes <code>invoke</code> under the mock runtime — no real webview or Rust backend runs. To mock the same commands in <strong>end-to-end</strong> tests, against a running app or your frontend in a browser, <a href="https://webdriver.io/docs/desktop-testing/tauri"><code>@wdio/tauri-service</code></a> provides an equivalent <code>browser.tauri.mock()</code>. See <a href="../webdriver/index.html">WebDriver testing</a>.</p></div></aside> <h3 id="mocking-events">Mocking Events</h3> <a href="https://v2.tauri.app/release/tauri/v2.7.0/">Since <code>2.7.0</code></a> <p>There is partial support of the <a href="../../calling-frontend/index.html#event-system">Event System</a> to simulate events emitted by your Rust code via the <code>shouldMockEvents</code> option:</p> <pre data-language="javascript">import { mockIPC, clearMocks } from '@tauri-apps/api/mocks';
+import { emit, listen } from '@tauri-apps/api/event';
+import { afterEach, expect, test, vi } from 'vitest';
+
+test('mocked event', () =&gt; {
+  mockIPC(() =&gt; {}, { shouldMockEvents: true }); // enable event mocking
+
+  const eventHandler = vi.fn();
+  listen('test-event', eventHandler);
+
+  emit('test-event', { foo: 'bar' });
+  expect(eventHandler).toHaveBeenCalledWith({
+    event: 'test-event',
+    payload: { foo: 'bar' },
+  });
+});</pre> <p><code>emitTo</code> and <code>emit_filter</code> are <strong>not</strong> supported yet.</p> <h2 id="windows">Windows</h2> <p>Sometimes you have window-specific code (a splash screen window, for example), so you need to simulate different windows. You can use the <a href="../../../reference/javascript/api/namespacemocks/index.html#mockwindows"><code>mockWindows()</code></a> method to create fake window labels. The first string identifies the “current” window (i.e., the window your JavaScript believes itself in), and all other strings are treated as additional windows.</p> <aside class="note"><div><p><a href="../../../reference/javascript/api/namespacemocks/index.html#mockwindows"><code>mockWindows()</code></a> only fakes the existence of windows but no window properties. To simulate window properties, you need to intercept the correct calls using <a href="../../../reference/javascript/api/namespacemocks/index.html#mockipc"><code>mockIPC()</code></a></p></div></aside> <pre data-language="javascript">import { beforeAll, expect, test } from 'vitest';
+import { randomFillSync } from 'crypto';
+
+import { mockIPC, mockWindows } from '@tauri-apps/api/mocks';
+
+// jsdom doesn't come with a WebCrypto implementation
+beforeAll(() =&gt; {
+  Object.defineProperty(window, 'crypto', {
+    value: {
+      // @ts-ignore
+      getRandomValues: (buffer) =&gt; {
+        return randomFillSync(buffer);
+      },
+    },
+  });
+});
+
+test('invoke', async () =&gt; {
+  mockWindows('main', 'second', 'third');
+  // `getAllWebviewWindows()` asks the backend for the window list
+  mockIPC((cmd) =&gt; {
+    if (cmd === 'plugin:window|get_all_windows') {
+      return ['main', 'second', 'third'];
+    }
+  });
+
+  const { getCurrentWebviewWindow, getAllWebviewWindows } =
+    await import('@tauri-apps/api/webviewWindow');
+
+  expect(getCurrentWebviewWindow()).toHaveProperty('label', 'main');
+  expect((await getAllWebviewWindows()).map((w) =&gt; w.label)).toEqual([
+    'main',
+    'second',
+    'third',
+  ]);
+});</pre><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; 2026 Tauri Programme within The Commons Conservancy<br>Licensed under the MIT License.<br>
+    <a href="https://v2.tauri.app/develop/tests/mocking/" class="_attribution-link">https://v2.tauri.app/develop/tests/mocking/</a>
+  </p>
+</div>

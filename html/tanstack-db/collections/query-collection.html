@@ -1,0 +1,1158 @@
+<h1>Query Collection</h1>
+<p>Query collections provide seamless integration between TanStack DB and TanStack Query, enabling automatic synchronization between your local database and remote data sources.</p>
+<h2 id="overview">Overview</h2>
+<p>The <code>@tanstack/query-db-collection</code> package allows you to create collections that:</p>
+<ul>
+<li>Automatically fetch remote data via TanStack Query</li>
+<li>Support optimistic updates with automatic rollback on errors</li>
+<li>Handle persistence through customizable mutation handlers</li>
+<li>Provide direct write capabilities for directly writing to the sync store</li>
+</ul>
+<h2 id="installation">Installation</h2>
+<pre data-language="bash">npm install @tanstack/query-db-collection @tanstack/query-core @tanstack/db</pre>
+<h2 id="basic-usage">Basic Usage</h2>
+<pre data-language="typescript">import { QueryClient } from "@tanstack/query-core"
+import { DbClient, collectionOptions } from "@tanstack/db"
+import { queryCollectionOptions } from "@tanstack/query-db-collection"
+
+const queryClient = new QueryClient()
+const db = new DbClient({ queryClient })
+
+const todosCollection = collectionOptions("todos", (client) =&gt;
+  queryCollectionOptions({
+    id: "todos",
+    queryKey: ["todos"],
+    queryFn: async () =&gt; {
+      const response = await fetch("/api/todos")
+      return response.json()
+    },
+    queryClient: client.requireDependency&lt;QueryClient&gt;("queryClient"),
+    getKey: (item) =&gt; item.id,
+  })
+)
+
+const todos = db.collection(todosCollection)</pre>
+<h2 id="configuration-options">Configuration Options</h2>
+<p>The <code>queryCollectionOptions</code> function accepts the following options:</p>
+<h3 id="required-options">Required Options</h3>
+<ul>
+<li>
+<code>queryKey</code>: The query key for TanStack Query. Can be a static array or a function that receives <code>LoadSubsetOptions</code> and returns a key. When using a function, all returned keys must share the base key (<code>queryKey({})</code>) as a prefix — see <a href="#query-key-prefix-convention">Query Key Prefix Convention</a>.</li>
+<li>
+<code>queryFn</code>: Function that fetches data from the server</li>
+<li>
+<code>queryClient</code>: TanStack Query client instance</li>
+<li>
+<code>getKey</code>: Function to extract the unique key from an item</li>
+</ul>
+<h3 id="request-scoped-queryclient">Request-scoped QueryClient</h3>
+<p><code>queryCollectionOptions</code> needs a <code>queryClient</code>. In SSR, TanStack Start, tests, or multi-tenant apps, that client is request-local rather than module-global. Put it on <code>DbClient</code>, then resolve it inside the collection descriptor factory:</p>
+<pre data-language="typescript">import { QueryClient } from "@tanstack/query-core"
+import { DbClient, collectionOptions } from "@tanstack/db"
+import { queryCollectionOptions } from "@tanstack/query-db-collection"
+
+interface Todo {
+  id: string
+  title: string
+}
+
+export const todoCollection = collectionOptions("todos", (client) =&gt;
+  queryCollectionOptions&lt;Todo&gt;({
+    id: "todos",
+    queryKey: ["todos"],
+    queryFn: async () =&gt; {
+      const response = await fetch("/api/todos")
+      return response.json() as Promise&lt;Array&lt;Todo&gt;&gt;
+    },
+    queryClient: client.requireDependency&lt;QueryClient&gt;("queryClient"),
+    getKey: (todo) =&gt; todo.id,
+  })
+)
+
+export function createRequestClients() {
+  const queryClient = new QueryClient()
+  const dbClient = new DbClient({ queryClient })
+  return { queryClient, dbClient }
+}</pre>
+<p><code>dbClient.collection(todoCollection)</code> memoizes one collection instance for that descriptor and client. A second <code>DbClient</code> materializes fresh adapter state and uses its own <code>QueryClient</code>.</p>
+<p>Passing <code>queryClient</code> directly to <code>queryCollectionOptions</code> remains supported for <code>createCollection(...)</code> and existing apps. When a descriptor is materialized, an explicit <code>DbClient</code> dependency takes precedence; the configured <code>queryClient</code> is the backwards-compatible fallback.</p>
+<h3 id="business-scoped-collection-factories">Business-Scoped Collection Factories</h3>
+<p>A tenant, project, account, or route parameter can define a <strong>business scope</strong>: the server resource that a collection represents. Include the scope in the descriptor id, Query key, and <code>queryFn</code>. This extends the <a href="#request-scoped-queryclient">request-scoped QueryClient pattern</a> with an explicit scope parameter:</p>
+<pre data-language="typescript">interface Todo {
+  id: string
+  title: string
+  projectId: string
+}
+
+async function fetchProjectTodos(projectId: string): Promise&lt;Array&lt;Todo&gt;&gt; {
+  const response = await fetch(`/api/projects/${projectId}/todos`)
+  return response.json()
+}
+
+function createProjectTodosDescriptor(
+  projectId: string,
+) {
+  return collectionOptions(`project:${projectId}:todos`, (client) =&gt;
+    queryCollectionOptions&lt;Todo&gt;({
+      id: `project:${projectId}:todos`,
+      queryKey: ["projects", projectId, "todos"],
+      queryFn: () =&gt; fetchProjectTodos(projectId),
+      queryClient: client.requireDependency&lt;QueryClient&gt;("queryClient"),
+      getKey: (todo) =&gt; todo.id,
+    })
+  )
+}</pre>
+<p>The scope is part of the descriptor identity. <code>DbClient</code> resolves separately created descriptors with the same id to the same collection, so a React hook can create the descriptor from its current parameters:</p>
+<pre data-language="typescript">export function useProjectTodos(projectId: string) {
+  return useDbClient().collection(createProjectTodosDescriptor(projectId))
+}</pre>
+<p>Only the first descriptor for an id is materialized. Include every scope value that changes the collection in both its descriptor id and Query key. Call <code>await dbClient.cleanup()</code> when the client scope ends.</p>
+<p>A business scope is separate from a <strong>relational subset</strong> requested by a live query. With <code>syncMode: "on-demand"</code>, <code>LoadSubsetOptions</code> describes predicates, ordering, limits, and offsets within one business-scoped collection. These options reach <code>queryFn</code> through <code>ctx.meta.loadSubsetOptions</code> and determine the subset Query keys. See <a href="#queryfn-and-predicate-push-down">QueryFn and Predicate Push-Down</a>.</p>
+<p>Do not create a collection for each <code>where</code>, <code>orderBy</code>, or <code>limit</code>. Reuse the business-scoped collection and let on-demand loading represent those subsets. Create separate collections only for distinct server resources.</p>
+<h3 id="query-options">Query Options</h3>
+<p>Query Collections use TanStack Query internally and expose supported Query observer options as top-level <code>queryCollectionOptions</code> fields.</p>
+<p>The following top-level Query Collection options are forwarded to the underlying Query observer:</p>
+<ul>
+<li>
+<code>select</code>: Function that extracts the row array TanStack DB materializes from a wrapped Query response</li>
+<li>
+<code>enabled</code>: Whether the query should automatically run (default: <code>true</code>)</li>
+<li>
+<code>refetchInterval</code>: Refetch interval in milliseconds</li>
+<li>
+<code>retry</code>: Retry configuration for failed queries</li>
+<li>
+<code>retryDelay</code>: Delay between retries</li>
+<li>
+<code>staleTime</code>: How long data is considered fresh</li>
+<li>
+<code>gcTime</code>: How long unused query data stays in the Query cache</li>
+<li>
+<code>refetchOnWindowFocus</code>: Whether to refetch when the window regains focus</li>
+<li>
+<code>refetchOnReconnect</code>: Whether to refetch when the network reconnects</li>
+<li>
+<code>refetchOnMount</code>: Whether to refetch when the observer mounts</li>
+<li>
+<code>networkMode</code>: Query network mode</li>
+<li>
+<code>initialData</code>: Initial Query response for eager collections</li>
+<li>
+<code>initialDataUpdatedAt</code>: Timestamp used by TanStack Query to determine initial data freshness</li>
+<li>
+<code>meta</code>: Metadata passed to the query function context. Query Collections may add <code>loadSubsetOptions</code> for on-demand queries.</li>
+</ul>
+<pre data-language="typescript">const todosCollection = createCollection(
+  queryCollectionOptions({
+    queryKey: ["todos"],
+    queryFn: fetchTodos,
+    queryClient,
+    getKey: (todo) =&gt; todo.id,
+    refetchOnWindowFocus: true,
+    refetchOnReconnect: true,
+    refetchOnMount: "always",
+    networkMode: "online",
+  })
+)</pre>
+<p>Top-level <code>meta</code> is always merged by Query Collection so it can add on-demand <code>loadSubsetOptions</code>. Other supported top-level Query options are only passed to TanStack Query when you define them. If you omit them, <code>QueryClient.defaultOptions</code> can still apply.</p>
+<p>Some fields are owned or reinterpreted by the collection adapter rather than treated as ordinary Query option pass-through:</p>
+<ul>
+<li>
+<code>queryKey</code>: Identifies the Query cache entry and, in on-demand mode, may be built from load-subset options.</li>
+<li>
+<code>queryFn</code>: Fetches the complete collection state or the requested on-demand subset.</li>
+<li>
+<code>select</code>: Extracts array rows from wrapped responses before they are stored in the collection. This is not the same contract as TanStack Query's <code>select</code> option.</li>
+<li>
+<code>queryClient</code>: Supplies the Query client instance used by the collection.</li>
+<li>
+<code>syncMode</code>: Controls whether the collection syncs eagerly or on demand.</li>
+<li>
+<code>getKey</code>: Extracts each row's stable TanStack DB key.</li>
+<li>Mutation handlers such as <code>onInsert</code>, <code>onUpdate</code>, and <code>onDelete</code>.</li>
+</ul>
+<p>Some TanStack Query fields are owned or reinterpreted by Query Collection and are intentionally not exposed as ordinary Query observer options:</p>
+<ul>
+<li>
+<code>queryKey</code>, <code>queryFn</code>, and <code>queryClient</code>
+</li>
+<li>
+<code>select</code> (Query Collection uses this for row extraction, not TanStack Query's observer-level <code>select</code> contract)</li>
+<li>
+<code>meta</code> (merged by Query Collection so on-demand <code>loadSubsetOptions</code> can be included)</li>
+<li>
+<code>subscribed</code> (Query Collection owns the observer subscription lifecycle)</li>
+<li>
+<code>structuralSharing</code> and <code>notifyOnChangeProps</code> (managed by Query Collection synchronization)</li>
+</ul>
+<p><code>placeholderData</code> is intentionally unsupported. TanStack Query treats placeholder data as observer-local presentation state rather than cached Query data. Materializing it would expose temporary UI data as collection-wide normalized rows. Render placeholders in the consuming UI instead.</p>
+<h3 id="request-cancellation-with-queryfunctioncontext-signal">Request Cancellation with <code>QueryFunctionContext.signal</code>
+</h3>
+<p>TanStack Query passes an <code>AbortSignal</code> to <code>queryFn</code> through the query function context. Forward <code>ctx.signal</code> to <code>fetch</code> or another abortable client to make the request cancellable:</p>
+<pre data-language="typescript">const todosCollection = createCollection(
+  queryCollectionOptions({
+    queryKey: ["todos"],
+    queryFn: async (ctx) =&gt; {
+      const response = await fetch("/api/todos", {
+        signal: ctx.signal,
+      })
+
+      if (!response.ok) {
+        throw new Error("Failed to fetch todos")
+      }
+
+      return response.json() as Promise&lt;Array&lt;Todo&gt;&gt;
+    },
+    queryClient,
+    getKey: (todo) =&gt; todo.id,
+  }),
+)</pre>
+<p>Explicit collection cleanup cancels each exact Query key the collection is currently tracking before removing it from the Query cache:</p>
+<pre data-language="typescript">await todosCollection.cleanup()</pre>
+<p>The underlying request is aborted only when its client consumes <code>ctx.signal</code>. A client that ignores the signal may continue its request even though the collection has been cleaned up.</p>
+<p>An unloaded on-demand subset is no longer tracked. A later explicit collection cleanup does not revisit its Query key.</p>
+<p>Query cache entries are shared within a <code>QueryClient</code>. Explicit cleanup can affect other consumers using the same exact Query keys.</p>
+<p>On-demand subset unloading does not explicitly call <code>queryClient.cancelQueries()</code>. It removes the subset's Query observer. If this was the final observer and the query function consumed <code>ctx.signal</code>, TanStack Query aborts the request. If the signal was ignored, or another observer still uses the same exact Query key, the request may finish and remain cached until <code>gcTime</code>.</p>
+<h3 id="using-with-queryoptions">Using with <code>queryOptions(...)</code>
+</h3>
+<p>If your app already uses TanStack Query's <code>queryOptions</code> helper (e.g. from <code>@tanstack/react-query</code>), you can spread compatible top-level options into <code>queryCollectionOptions</code>. Note that <code>queryFn</code> must be explicitly provided since query collections require it both in types and at runtime, and Query Collection's <code>select</code> option is for row extraction rather than TanStack Query observer-level selection:</p>
+<pre data-language="typescript">import { QueryClient } from "@tanstack/query-core"
+import { DbClient, collectionOptions } from "@tanstack/db"
+import { queryCollectionOptions } from "@tanstack/query-db-collection"
+import { queryOptions } from "@tanstack/react-query"
+
+const queryClient = new QueryClient()
+const db = new DbClient({ queryClient })
+
+const listOptions = queryOptions({
+  queryKey: ["todos"],
+  queryFn: async () =&gt; {
+    const response = await fetch("/api/todos")
+    return response.json() as Promise&lt;Array&lt;{ id: string; title: string }&gt;&gt;
+  },
+})
+
+const todosCollection = collectionOptions("todos", (client) =&gt;
+  queryCollectionOptions({
+    id: "todos",
+    ...listOptions,
+    queryFn: (context) =&gt; listOptions.queryFn!(context),
+    queryClient: client.requireDependency&lt;QueryClient&gt;("queryClient"),
+    getKey: (item) =&gt; item.id,
+  }),
+)
+
+const todos = db.collection(todosCollection)</pre>
+<p>If <code>queryFn</code> is missing at runtime, <code>queryCollectionOptions</code> throws <code>QueryFnRequiredError</code>.</p>
+<h3 id="initial-data">Initial Data</h3>
+<p>Eager Query Collections support TanStack Query's <code>initialData</code> and <code>initialDataUpdatedAt</code> options. Initial data has the original Query response shape and is stored in the Query cache. Without persistence, it is immediately materialized as normalized collection rows. A persisted Collection first loads its durable baseline, then reconciles the initial data and its query ownership. With the default initial-render strategy, await <code>preload()</code> before reading the reconciled result. Network-first rendering can expose saved rows at its deadline while source reconciliation continues. TanStack Query uses <code>initialDataUpdatedAt</code> together with <code>staleTime</code> to decide whether to fetch.</p>
+<pre data-language="typescript">const serverRenderedAt = Date.now()
+const initialTodos = [
+  { id: "1", title: "Write documentation" },
+  { id: "2", title: "Ship initial data support" },
+]
+
+const todosCollection = createCollection(
+  queryCollectionOptions({
+    queryKey: ["todos"],
+    queryFn: fetchTodos,
+    queryClient,
+    getKey: (todo) =&gt; todo.id,
+    initialData: initialTodos,
+    initialDataUpdatedAt: serverRenderedAt,
+    staleTime: 60_000,
+  }),
+)</pre>
+<p>An existing cached or hydrated Query response takes precedence over <code>initialData</code>. Query keys remain the cache identity: two collections using the same QueryClient and exact Query key observe one shared Query document, and a later collection's initializer does not replace it. Use distinct Query keys for independent documents.</p>
+<p>Initial data is supported only for eager collections. A collection-wide value cannot establish row membership for arbitrary on-demand predicates, ordering, limits, and offsets. For <code>syncMode: "on-demand"</code>, seed or hydrate the exact derived Query cache entries instead.</p>
+<p>If a stale initial response triggers a fetch, the initial rows remain available while it is in flight. A successful response reconciles them through the normal row ownership pipeline; an error retains the initial rows. Direct writes patch the eager Query cache in place when its row array can be updated. Collections sharing that Query project the same patched cache. On-demand direct writes patch existing cached row keys on a best-effort basis, as described below.</p>
+<h3 id="selecting-rows-from-wrapped-responses">Selecting Rows from Wrapped Responses</h3>
+<p>Many APIs return rows inside a response envelope that also contains metadata such as pagination cursors, totals, or request information. Use <code>select</code> to extract the row array that TanStack DB should materialize:</p>
+<pre data-language="typescript">interface TodosResponse {
+  items: Array&lt;{ id: string; title: string }&gt;
+  nextCursor?: string
+  total: number
+}
+
+const todosCollection = createCollection(
+  queryCollectionOptions({
+    queryKey: ["todos"],
+    queryFn: async (): Promise&lt;TodosResponse&gt; =&gt; {
+      const response = await fetch("/api/todos")
+      return response.json()
+    },
+    initialData: {
+      items: [{ id: "1", title: "Initial todo" }],
+      nextCursor: undefined,
+      total: 1,
+    },
+    select: (response) =&gt; response.items,
+    queryClient,
+    getKey: (item) =&gt; item.id,
+  }),
+)</pre>
+<p><code>select</code> is a query-db-collection row extraction hook. It tells TanStack DB which rows to materialize while the TanStack Query cache keeps the original query response shape. In the example above, <code>queryClient.getQueryData(["todos"])</code> still returns the full <code>TodosResponse</code>, including <code>nextCursor</code> and <code>total</code>.</p>
+<p>The same projection applies to <code>initialData</code>: provide the complete response envelope, and Query Collection materializes the rows returned by <code>select</code> while preserving the envelope in the Query cache.</p>
+<p>This differs from TanStack Query's observer-level <code>select</code>: query-db-collection uses this option to bridge Query's response object into DB's normalized row store.</p>
+<p>In eager mode, direct write utilities such as <code>writeInsert</code>, <code>writeUpdate</code>, and <code>writeDelete</code> make a best-effort attempt to update the matching row array inside wrapped Query cache entries while preserving wrapper metadata. Collections using that exact Query key project the patched cache, including a newly inserted row. In on-demand mode, direct writes patch rows already present in active raw arrays or arrays exposed as a direct response property by <code>select</code>. They remove inactive entries under the Collection's query-key prefix unless another Collection or observer retains them. They do not reconstruct a scoped result from the full collection. A retained outside observer can therefore keep an inactive cache entry with old rows.</p>
+<p>In both modes, a direct cache patch leaves Query's error, invalidation, and freshness state intact. A direct write is not a successful fetch: an eager query that failed still reports that error, and a stale eager query may fetch on remount. Use <code>utils.refetch({ throwOnError: true })</code> to retry after an error, or <code>utils.refetch()</code> when you need fresh server results.</p>
+<p>This works automatically when <code>select</code> returns the wrapper's array property itself, as in these simple wrappers:</p>
+<ul>
+<li><code>{ data: [...] }</code></li>
+<li><code>{ items: [...] }</code></li>
+<li><code>{ results: [...] }</code></li>
+</ul>
+<p>Derived projections, such as <code>select: (response) =&gt; response.edges.map((edge) =&gt; edge.node)</code>, are read-side row extraction only. query-db-collection cannot generally reconstruct the original response envelope from updated rows, so direct writes leave that cached envelope unchanged. The Collection still receives the direct write, and resubscribing does not replay the unchanged envelope over it. Refetch or invalidate the query if the wrapped cache must reflect that write. This also applies to derived arrays such as <code>select: (response) =&gt; response.data.filter(Boolean)</code>.</p>
+<h3 id="collection-options">Collection Options</h3>
+<ul>
+<li>
+<code>id</code>: Unique identifier for the collection</li>
+<li>
+<code>schema</code>: Schema for validating items</li>
+<li>
+<code>sync</code>: Custom sync configuration</li>
+<li>
+<code>startSync</code>: Whether to start syncing immediately (default: <code>true</code>)</li>
+</ul>
+<h3 id="persistence-handlers">Persistence Handlers</h3>
+<ul>
+<li>
+<code>onInsert</code>: Handler called before insert operations</li>
+<li>
+<code>onUpdate</code>: Handler called before update operations</li>
+<li>
+<code>onDelete</code>: Handler called before delete operations</li>
+</ul>
+<h2 id="extending-meta-with-custom-properties">Extending Meta with Custom Properties</h2>
+<p>The <code>meta</code> option allows you to pass additional metadata to your query function. By default, Query Collections automatically include <code>loadSubsetOptions</code> in the meta object, which contains filtering, sorting, and pagination options for on-demand queries.</p>
+<p><code>loadSubsetOptions</code> is request-scoped. Query functions can read it through <code>ctx.meta</code>, but it is excluded when Query metadata is serialized for SSR. Hydrated Query metadata therefore does not contain the server request options; new on-demand requests supply their own options. Other enumerable <code>meta</code> properties retain TanStack Query's normal dehydration behavior.</p>
+<p>Treat <code>ctx.meta.loadSubsetOptions</code> and its nested request data as read-only. Do not edit expression nodes, ordering options, Dates, byte arrays, or membership arrays. Build separate API parameters instead. Core retains request data without cloning it; changing submitted data can make the request disagree with its cache key. To change a query constant, supply a new value rather than mutating the old one. Cancellation through the request's <code>AbortSignal</code> remains supported. Use <code>ctx.signal</code> for the provider call. A sole acquisition's first fetch keeps its supplied <code>loadSubsetOptions.signal</code>. Once acquisitions or Collections share a Query, later fetches expose the Query fetch signal there because the acquisition that installed the query function can release first. If a peer joins during a fetch and that original signal aborts, a provider rejection with its abort reason or an <code>AbortError</code> gets one retry with the live Query signal while the peer still owns the Query. An unrelated <code>AbortError</code> raised after the same abort has no distinguishable cause and can also get that one retry.</p>
+<h3 id="type-safe-meta-access">Type-Safe Meta Access</h3>
+<p>The <code>ctx.meta.loadSubsetOptions</code> property is automatically typed as <code>LoadSubsetOptions</code> without requiring any additional imports or type assertions:</p>
+<pre data-language="typescript">import { parseLoadSubsetOptions } from "@tanstack/query-db-collection"
+
+const collection = createCollection(
+  queryCollectionOptions({
+    queryKey: ["products"],
+    syncMode: "on-demand",
+    queryFn: async (ctx) =&gt; {
+      // ✅ Type-safe access - no @ts-ignore needed!
+      const options = parseLoadSubsetOptions(ctx.meta?.loadSubsetOptions)
+
+      // Use the parsed options to fetch only what you need
+      return api.getProducts(options)
+    },
+    queryClient,
+    getKey: (item) =&gt; item.id,
+  })
+)</pre>
+<h3 id="adding-custom-meta-properties">Adding Custom Meta Properties</h3>
+<p>You can extend the meta type to include your own custom properties using TypeScript's module augmentation:</p>
+<pre data-language="typescript">// In a global type definition file (e.g., types.d.ts or global.d.ts)
+declare module "@tanstack/query-db-collection" {
+  interface QueryCollectionMeta {
+    // Add your custom properties here
+    userId?: string
+    includeDeleted?: boolean
+    cacheTTL?: number
+  }
+}</pre>
+<p>Once you've extended the interface, your custom properties are fully typed throughout your application:</p>
+<pre data-language="typescript">const collection = createCollection(
+  queryCollectionOptions({
+    queryKey: ["todos"],
+    queryFn: async (ctx) =&gt; {
+      // ✅ Both loadSubsetOptions and custom properties are typed
+      const { loadSubsetOptions, userId, includeDeleted } = ctx.meta
+
+      return api.getTodos({
+        ...parseLoadSubsetOptions(loadSubsetOptions),
+        userId,
+        includeDeleted,
+      })
+    },
+    queryClient,
+    getKey: (item) =&gt; item.id,
+    // Pass custom meta alongside Query Collection defaults
+    meta: {
+      userId: "user-123",
+      includeDeleted: false,
+    },
+  })
+)</pre>
+<h3 id="important-notes">Important Notes</h3>
+<ul>
+<li>The module augmentation pattern follows TanStack Query's official approach for typing meta</li>
+<li>
+<code>QueryCollectionMeta</code> is an interface (not a type alias), enabling proper TypeScript declaration merging</li>
+<li>Your custom properties are merged with the base <code>loadSubsetOptions</code> property</li>
+<li>All meta properties must be compatible with <code>Record&lt;string, unknown&gt;</code>
+</li>
+<li>The augmentation should be done in a file that's included in your TypeScript compilation</li>
+</ul>
+<h3 id="example-api-request-context">Example: API Request Context</h3>
+<p>A common use case is passing request context to your query function:</p>
+<pre data-language="typescript">// types.d.ts
+declare module "@tanstack/query-db-collection" {
+  interface QueryCollectionMeta {
+    authToken?: string
+    locale?: string
+    version?: string
+  }
+}
+
+// collections.ts
+const productsCollection = createCollection(
+  queryCollectionOptions({
+    queryKey: ["products"],
+    queryFn: async (ctx) =&gt; {
+      const { loadSubsetOptions, authToken, locale, version } = ctx.meta
+
+      return api.getProducts({
+        ...parseLoadSubsetOptions(loadSubsetOptions),
+        headers: {
+          Authorization: `Bearer ${authToken}`,
+          "Accept-Language": locale,
+          "API-Version": version,
+        },
+      })
+    },
+    queryClient,
+    getKey: (item) =&gt; item.id,
+    meta: {
+      authToken: session.token,
+      locale: "en-US",
+      version: "v1",
+    },
+  })
+)</pre>
+<h2 id="persistence-handlers-2">Persistence Handlers</h2>
+<p>Handlers persist changes to your backend and explicitly synchronize the confirmed state before returning. They return <code>Promise&lt;void&gt;</code>:</p>
+<pre data-language="typescript">const todosCollection = createCollection(
+  queryCollectionOptions&lt;{ id: string; text: string; completed: boolean }&gt;({
+    queryKey: ["todos"],
+    queryFn: fetchTodos,
+    queryClient,
+    getKey: (item) =&gt; item.id,
+    onInsert: async ({ transaction, collection }) =&gt; {
+      await api.createTodos(transaction.mutations.map((m) =&gt; m.modified))
+      await collection.utils.refetch()
+    },
+    onUpdate: async ({ transaction, collection }) =&gt; {
+      await api.updateTodos(transaction.mutations.map((m) =&gt; ({
+        id: m.key,
+        changes: m.changes,
+      })))
+      await collection.utils.refetch()
+    },
+    onDelete: async ({ transaction, collection }) =&gt; {
+      await api.deleteTodos(transaction.mutations.map((m) =&gt; m.key))
+      await collection.utils.refetch()
+    },
+  })
+)</pre>
+<h3 id="controlling-refetch-behavior">Controlling Refetch Behavior</h3>
+<p>Mutation handlers do not automatically refetch. Call and await <code>collection.utils.refetch()</code> to read back server state, or await the direct-write utilities to apply the confirmed server response without a request. If a handler does neither, its optimistic changes revert to the previous synced rows when the transaction settles. A successful server write alone does not update those rows.</p>
+<p>The <code>{ refetch: false }</code> return value has been removed. Handlers return <code>Promise&lt;void&gt;</code> and do not control synchronization through their return value. Query's configured polling, focus, reconnect, and invalidation triggers still operate independently of mutation handlers.</p>
+<h4 id="explicit-refetch-inside-a-handler">Explicit Refetch Inside a Handler</h4>
+<p>When no user mutation is persisting and no mutation handler is active, the <code>refetch()</code> promise resolves after every accepted result from that call has been applied to Collection rows. This is also the application barrier when the result has no row diff and therefore emits no change event. Rejection is fail-fast: with several tracked Queries, one failure may reject the call while independent work remains pending.</p>
+<p>While a user mutation is persisting or a Collection mutation handler is active, normal application is queued behind that transaction. To avoid a circular wait or an unrelated persistence delay, all overlapping <code>refetch()</code> calls resolve at the Query fetch boundary. This rule applies whether the mutation or the refetch starts first. It includes calls through the handler parameter, captured or external Collection references, manual transaction mutation functions, and <code>createOptimisticAction</code> mutation functions. Code can await the mutation's <code>when('settled')</code> when it needs the complete transaction and its queued Collection application. Utilities that refetch inherit the same phase boundary.</p>
+<p>The handler's <code>collection</code> parameter and every matching <code>transaction.mutations[n].collection</code> alias preserve the external Collection identity. Strict equality, <code>Map</code>, and <code>WeakMap</code> lookups therefore continue to work in shared persistence handlers. Phase tracking changes the refetch wait boundary without replacing the Collection, transaction, or mutation objects.</p>
+<p>At the application boundary, <code>throwOnError</code> applies to both Query fetch errors and errors applying an accepted result to Collection rows. With <code>throwOnError: true</code>, application failure or cancellation rejects the call; cancellation uses an <code>AbortError</code>. With <code>throwOnError: false</code> (the default), <code>refetch()</code> returns its Query results instead. At the mutation-phase fetch boundary, <code>throwOnError</code> applies only to the Query fetch because application happens after that call settles. A later application failure is recorded by the Collection's error utilities.</p>
+<h4 id="applying-a-server-response-without-refetching">Applying a Server Response Without Refetching</h4>
+<p>Use direct-write utilities when the server returns the confirmed rows or another source delivers them. Await the write before the handler returns:</p>
+<pre data-language="typescript">onInsert: async ({ transaction, collection }) =&gt; {
+  const rows = await api.createTodos(transaction.mutations.map((m) =&gt; m.modified))
+  await collection.utils.writeUpsert(rows)
+}</pre>
+<h2 id="utility-methods">Utility Methods</h2>
+<p>The collection provides these utility methods via <code>collection.utils</code>:</p>
+<ul><li>
+<code>refetch(opts?)</code>: Refetch every tracked Query and await the applicable fetch or application boundary<ul>
+<li>
+<code>opts.throwOnError</code>: Whether Query fetch or Collection application errors reject an application-boundary call (default: <code>false</code>); mutation-phase calls cover fetch errors only</li>
+<li>Bypasses <code>enabled: false</code> to support imperative/manual refetching patterns (similar to hook <code>refetch()</code> behavior)</li>
+<li>Returns the tracked Queries' <code>QueryObserverResult</code> values in tracked-key order</li>
+<li>Preserves an <code>undefined</code> slot if a tracked Query is removed while the refetch starts</li>
+</ul>
+</li></ul>
+<p>Failures appear in the health tree. Before the first successful result, a failed fetch fails the first load (<code>status: 'error'</code>). After the Collection is ready, a failed fetch or result application for any Query it observes sets the node's <code>failureReason</code>, because TanStack Query fetches again, and the next successful application clears it. Read it from <code>collection.health</code> or a live query's <code>health</code> tree. To retry a failed first load, call <code>collection.reload()</code>.</p>
+<h2 id="direct-writes">Direct Writes</h2>
+<p>Direct writes are intended for scenarios where the normal query/mutation flow doesn't fit your needs. They write directly to the synced data store and bypass the optimistic update system. Their Query cache behavior depends on the collection's sync mode.</p>
+<h3 id="understanding-the-data-stores">Understanding the Data Stores</h3>
+<p>Query Collections combine three layers:</p>
+<ol>
+<li>
+<strong>TanStack Query cache</strong> - The response document for each exact Query key. A successful <code>queryFn</code> fetch updates this cache, and Collections that acquire the Query project its rows.</li>
+<li>
+<strong>Synced Collection rows</strong> - Rows projected from acquired Query responses, together with accepted direct writes. A direct write can remain visible here when its response envelope cannot be patched in the Query cache.</li>
+<li>
+<strong>Optimistic mutations store</strong> - Temporary changes applied before a mutation handler settles.</li>
+</ol>
+<p>The Query cache is the source of truth for Query responses. A Collection also tracks which subsets own its fetched rows and can hold direct writes that have not been confirmed by a later fetch. See <a href="#direct-writes-and-query-sync">Direct Writes and Query Sync</a> for the rules that order these sources.</p>
+<p>Normal collection operations (insert, update, delete) create optimistic mutations that are:</p>
+<ul>
+<li>Applied immediately to the UI</li>
+<li>Sent to the server via persistence handlers</li>
+<li>Rolled back automatically if the server request fails</li>
+<li>Replaced with server data when the query refetches</li>
+</ul>
+<p>Direct writes bypass this system entirely and write directly to the synced data store, making them useful for handling real-time updates from alternative sources. They do not automatically refetch Query results. The caller is responsible for deciding when a scoped result needs fresh server authority.</p>
+<h3 id="when-to-use-direct-writes">When to Use Direct Writes</h3>
+<p>Direct writes should be used when:</p>
+<ul>
+<li>You need to sync real-time updates from WebSockets or server-sent events</li>
+<li>You're dealing with large datasets where refetching everything is too expensive</li>
+<li>You receive incremental updates or server-computed field updates</li>
+<li>You need to implement complex pagination or partial data loading scenarios</li>
+</ul>
+<h3 id="individual-write-operations">Individual Write Operations</h3>
+<pre data-language="typescript">// Insert a new item directly to the synced data store
+todosCollection.utils.writeInsert({
+  id: "1",
+  text: "Buy milk",
+  completed: false,
+})
+
+// Update an existing item in the synced data store
+todosCollection.utils.writeUpdate({ id: "1", completed: true })
+
+// Delete an item from the synced data store
+todosCollection.utils.writeDelete("1")
+
+// Upsert (insert or update) in the synced data store
+todosCollection.utils.writeUpsert({
+  id: "1",
+  text: "Buy milk",
+  completed: false,
+})</pre>
+<p>These operations:</p>
+<ul>
+<li>Write directly to the synced data store</li>
+<li>Do NOT create optimistic mutations</li>
+<li>Return a promise that resolves when the sync commit is accepted, including any configured persistence write. Await it in a mutation handler before returning so the server response is stored before the optimistic state drops.</li>
+<li>While a mutation handler is running, wait behind it and become visible when its optimistic transaction settles, in the same update that drops its optimistic state</li>
+<li>In eager mode, update representable full-result TanStack Query cache rows in place without refetching; Collections sharing the exact Query project those edits</li>
+<li>In on-demand mode, patch changed keys already present in active raw or directly selected Query cache arrays when no other Collection owns that Query. Remove inactive matching-prefix entries when no other Collection or observer retains them, without refetching</li>
+</ul>
+<p>The promise does not wait for a separately requested Query refetch. If a handler returns before it writes the server response, its optimistic state drops and the row shows the previous server value until the response arrives. An explicit <code>utils.refetch()</code> after a direct write may cancel an older request for the same Query key. Collection refetch callers follow the replacement. With Query Core 5.107.1, <code>queryClient.fetchQuery()</code> callers also follow a replacement after silent cancellation. Earlier supported Query Core versions can reject those callers with <code>CancelledError</code>. The raw <code>Query.promise</code> retains its cancellation behavior. Avoid sharing exact Query keys with callers that require the original request's result. After Collection cleanup starts, direct writes fail with <code>SyncNotInitializedError</code> until a new sync run starts.</p>
+<h3 id="batch-operations">Batch Operations</h3>
+<p>The <code>writeBatch</code> method allows you to perform multiple operations atomically. Any write operations called within the callback will be collected and executed as a single transaction:</p>
+<p>The batch includes writes to this Collection only. A synchronous callback may also write to another Collection, but that write has its own completion promise.</p>
+<pre data-language="typescript">todosCollection.utils.writeBatch(() =&gt; {
+  todosCollection.utils.writeInsert({ id: "1", text: "Buy milk" })
+  todosCollection.utils.writeInsert({ id: "2", text: "Walk dog" })
+  todosCollection.utils.writeUpdate({ id: "3", completed: true })
+  todosCollection.utils.writeDelete("4")
+})</pre>
+<p>Await <code>writeBatch(...)</code> to wait for the whole sync commit. The callback must be synchronous; the promises returned by writes inside it settle with the batch.</p>
+<h3 id="real-world-example-websocket-integration">Real-World Example: WebSocket Integration</h3>
+<p>This example assumes the collection stays loaded for the app's lifetime, so the listener can live at module scope.</p>
+<pre data-language="typescript">// Apply real-time changes from a WebSocket as direct writes
+ws.on("todos:update", (changes) =&gt; {
+  todosCollection.utils.writeBatch(() =&gt; {
+    changes.forEach((change) =&gt; {
+      switch (change.type) {
+        case "insert":
+          todosCollection.utils.writeInsert(change.data)
+          break
+        case "update":
+          todosCollection.utils.writeUpdate(change.data)
+          break
+        case "delete":
+          todosCollection.utils.writeDelete(change.id)
+          break
+      }
+    })
+  })
+})</pre>
+<ul>
+<li>Direct writes do not refetch. In eager mode, they patch a representable full-result cache, which other Collections sharing the Query project. In on-demand mode, they patch rows already present in active scoped caches. See <a href="#direct-writes-and-query-sync">Direct Writes and Query Sync</a>.</li>
+<li>A direct write is validated against the synced store after every earlier sync commit is accepted. <code>writeUpdate</code> and <code>writeDelete</code> reject their promise if the row is not in the synced store, and <code>writeInsert</code> rejects if the row is already there. They do not throw. An event can arrive before the first load finishes, or for a row the collection has not loaded. Handle the rejection, or use <code>writeUpsert</code> when events carry the full row.</li>
+<li>In a persisted collection, a direct write can wait for an earlier sync commit's durable write, so its rows can appear after the call returns. Await the returned promise before you read them.</li>
+</ul>
+<p>A direct write returns a promise. Await it to know that the write applied, and catch its rejection to handle a validation error:</p>
+<pre data-language="typescript">try {
+  await todosCollection.utils.writeUpdate({ id: change.id, done: true })
+} catch (error) {
+  if (error instanceof UpdateOperationItemNotFoundError) {
+    // The row is not in the synced store yet. Refetch, or skip this event.
+    await todosCollection.utils.refetch()
+  } else {
+    throw error
+  }
+}</pre>
+<p>Import <code>UpdateOperationItemNotFoundError</code>, <code>DeleteOperationItemNotFoundError</code> and <code>DuplicateKeyInBatchError</code> from <code>@tanstack/query-db-collection</code>, and <code>DuplicateKeySyncError</code> from <code>@tanstack/db</code>.</p>
+<h3 id="example-incremental-updates">Example: Incremental Updates</h3>
+<p>When the server returns computed fields (like server-generated IDs or timestamps), you can use direct writes to sync the server response without triggering a full refetch:</p>
+<pre data-language="typescript">const todosCollection = createCollection(
+  queryCollectionOptions&lt;{ id: string; text: string; completed: boolean }&gt;({
+    queryKey: ["todos"],
+    queryFn: fetchTodos,
+    queryClient,
+    getKey: (item) =&gt; item.id,
+
+    onInsert: async ({ transaction, collection }) =&gt; {
+      const newItems = transaction.mutations.map((m) =&gt; m.modified)
+
+      // Send to server and get back items with server-computed fields
+      const serverItems = await api.createTodos(newItems)
+
+      // Sync server-computed fields (like server-generated IDs, timestamps, etc.)
+      // to the collection's synced data store using direct writes
+      await collection.utils.writeBatch(() =&gt; {
+        serverItems.forEach((serverItem) =&gt; {
+          collection.utils.writeInsert(serverItem)
+        })
+      })
+
+      // No need to refetch - we've already synced the server response via direct writes
+      // (optimistic state is automatically replaced when handler completes)
+    },
+
+    onUpdate: async ({ transaction, collection }) =&gt; {
+      const updates = transaction.mutations.map((m) =&gt; ({
+        id: m.key,
+        changes: m.changes,
+      }))
+      const serverItems = await api.updateTodos(updates)
+
+      // Sync server-computed fields from the update response
+      await collection.utils.writeBatch(() =&gt; {
+        serverItems.forEach((serverItem) =&gt; {
+          collection.utils.writeUpdate(serverItem)
+        })
+      })
+
+      // No refetch needed since we used direct writes
+    },
+  })
+)
+
+// Usage is just like a regular collection
+todosCollection.insert({ id: crypto.randomUUID(), text: "Buy milk", completed: false })</pre>
+<h3 id="server-pagination-with-live-queries">Server pagination with live queries</h3>
+<p><code>useLiveInfiniteQuery</code> in React, Vue, and Svelte grows a local ordered query window. It does not run TanStack Query's <code>InfiniteQueryObserver</code>. Query Collections use <code>QueryObserver</code>, so <code>queryFn</code> receives <code>meta.loadSubsetOptions</code>, not <code>pageParam</code>.</p>
+<p><code>getNextPageParam</code> is not supported; passing it at runtime throws an error. <code>initialPageParam</code> labels result pages only. It does not set a remote offset or server cursor.</p>
+<p>For server loading, use <code>syncMode: 'on-demand'</code> and make <code>queryFn</code> fulfill the requested filter, order, offset, and limit. Use a deterministic total order (for example, a timestamp followed by a unique ID). Each sort expression must use one supported non-nullish value type throughout its source domain; null and undefined may accompany that type. Normalize numeric/textual mixtures before storing them, and keep the configured string collation consistent with the server's ordering. Collection keys may still mix numeric and string values when the authored sort expressions satisfy this requirement. The loader may request a prefix, a suffix, a tie group, or the full filtered source. A request is not necessarily one UI page: the hook fetches an extra row to determine <code>hasNextPage</code>. Returning one capped endpoint page can incorrectly make the query appear exhausted even when the server has more rows.</p>
+<h4 id="endpoints-with-fixed-size-pages">Endpoints with fixed-size pages</h4>
+<p>If your endpoint uses page numbers, drain enough server pages to fulfill each request. This example assumes a zero-based page API with a fixed size of 50. The endpoint must apply the supplied filters and sorts <strong>before</strong> pagination, keep a consistent ordered result while its pages are read, and return <code>nextPage: null</code> only when it has authoritatively exhausted that result. This example uses offset-based pagination. <code>api.listPosts</code> translates the full <code>where</code> expression and <code>orderBy</code> options into the endpoint's syntax, and rejects unsupported expressions. The separate <code>cursor</code> hints are deliberately unused; cursor-based adapters must handle those hints alongside <code>where</code>, not treat them as already included in it. See <a href="#queryfn-and-predicate-push-down">QueryFn and Predicate Push-Down</a> for translation helpers. Do not drop predicates or filter after paginating: either changes the requested window.</p>
+<pre data-language="typescript">import { createCollection } from '@tanstack/db'
+import { queryCollectionOptions } from '@tanstack/query-db-collection'
+
+type Post = { id: number; createdAt: number; title: string }
+const serverPageSize = 50
+
+const postsCollection = createCollection(
+  queryCollectionOptions({
+    queryKey: ['posts'],
+    queryClient,
+    syncMode: 'on-demand',
+    getKey: (post: Post) =&gt; post.id,
+    queryFn: async (ctx): Promise&lt;Array&lt;Post&gt;&gt; =&gt; {
+      const { where, orderBy, offset = 0, limit } = ctx.meta?.loadSubsetOptions ?? {}
+      const skip = offset % serverPageSize
+      let page: number | null = Math.floor(offset / serverPageSize)
+      const gathered: Array&lt;Post&gt; = []
+
+      while (page !== null &amp;&amp; (limit === undefined || gathered.length &lt; skip + limit)) {
+        ctx.signal.throwIfAborted()
+        const response: { rows: Array&lt;Post&gt;; nextPage: number | null } =
+          await api.listPosts({
+            page,
+            pageSize: serverPageSize,
+            where,
+            orderBy,
+            signal: ctx.signal,
+          })
+        gathered.push(...response.rows)
+        page = response.nextPage
+      }
+
+      return gathered.slice(skip, limit === undefined ? undefined : skip + limit)
+    },
+  }),
+)
+
+// React example; the collection protocol is the same for Vue and Svelte.
+const { data, fetchNextPage, hasNextPage } = useLiveInfiniteQuery(
+  (q) =&gt; q.from({ post: postsCollection })
+    .orderBy(({ post }) =&gt; post.createdAt)
+    .orderBy(({ post }) =&gt; post.id),
+  { pageSize: 20 },
+)</pre>
+<p>Reject failed requests instead of returning partial rows as success. An unlimited request must drain until the endpoint reports exhaustion. For an endpoint with opaque cursors, use <code>createCursorPager</code> as shown below. The hook does not maintain remote cursor history on its own.</p>
+<p>Manually appending rows with <code>writeUpsert</code> is a separate, lower-level loading strategy. It does not make an eager <code>queryFn</code> incremental: a later successful refetch still replaces its complete state and can remove appended rows. <code>staleTime: Infinity</code> does not prevent explicit refetch or invalidation.</p>
+<h4 id="endpoints-with-opaque-cursors">Endpoints with opaque cursors</h4>
+<p>Query Collections ask for arbitrary windows, such as rows 40–59. An opaque-cursor API cannot jump to row 40. It can only fetch the first page, then follow the continuation token returned with each page.</p>
+<p><code>createCursorPager</code> bridges those two protocols. It stores complete backend pages in your existing QueryClient and follows their cursors until it has enough rows for the requested <code>offset</code> and <code>limit</code>. A later request can reuse that fresh run of pages and fetch only the missing suffix. The hook still requests an extra row to decide <code>hasNextPage</code>; the pager just fulfills the resulting window.</p>
+<pre data-language="typescript">import { createCollection } from '@tanstack/db'
+import { createCursorPager, queryCollectionOptions } from '@tanstack/query-db-collection'
+
+type Post = { id: number; createdAt: number; title: string }
+
+const postsCollection = createCollection(
+  queryCollectionOptions({
+    queryClient,
+    queryKey: ['posts', 'rows'],
+    syncMode: 'on-demand',
+    getKey: (post: Post) =&gt; post.id,
+    queryFn: async (ctx) =&gt; {
+      const { where, orderBy, offset = 0, limit } = ctx.meta?.loadSubsetOptions ?? {}
+
+      // Translate every filter and sort, or reject unsupported expressions.
+      // This stable, serializable value identifies one ordered result sequence.
+      const request = api.translatePostQuery({ where, orderBy })
+
+      const pager = createCursorPager&lt;Post&gt;({
+        queryClient,
+        queryKey: ['posts', 'cursor-pages', request],
+        staleTime: 60_000,
+        gcTime: 5 * 60_000,
+        fetchPage: async (cursor, signal) =&gt; {
+          const response = await api.listPosts({ ...request, cursor, signal })
+
+          // Only null means that the source is exhausted.
+          return { rows: response.items, nextCursor: response.nextCursor ?? null }
+        },
+      })
+
+      return pager.read({ offset, limit }, ctx.signal)
+    },
+  }),
+)</pre>
+<h5 id="give-each-result-sequence-its-own-key">Give each result sequence its own key</h5>
+<p>The pager's query key identifies one ordered backend result, not one requested window. Leave <code>offset</code> and <code>limit</code> out of the key so wider reads can extend the same cached prefix. Include everything that changes the result—such as the tenant, source, filters, and order.</p>
+<p>Keep row data and cursor pages under sibling keys:</p>
+<pre data-language="plaintext">['posts', 'rows']                         QueryCollection row array
+['posts', 'cursor-pages', request]        backend pages and cursors</pre>
+<p>They cannot share a key because the two cache entries have different shapes. Do not put cursor pages beneath the row key either: manual collection writes target entries under the row prefix. A shared resource prefix such as <code>['posts']</code> still lets you cancel or invalidate both kinds of data together.</p>
+<p>The example creates a small pager object for each <code>queryFn</code> call. Those objects still share cached pages and in-flight fetches through QueryClient. Each pager serializes its own reads. Retain one pager per result sequence only if calls must also share that queue or you need to call <code>pager.reset()</code> later.</p>
+<h5 id="what-happens-when-the-collection-asks-for-rows">What happens when the collection asks for rows</h5>
+<p>For fresh data, the pager uses every cached page it can and fetches only the missing suffix. <code>nextCursor: null</code> is the sole exhaustion signal: a short or empty page with another cursor does not end the sequence. An omitted <code>limit</code> drains the source; a zero limit performs no fetch. Repeated continuation tokens throw instead of looping forever.</p>
+<p>Query owns freshness, garbage collection, retries, and invalidation. Pass <code>staleTime</code> and <code>gcTime</code> to the pager or let it inherit QueryClient defaults. Configure retries through QueryClient defaults for the page-key prefix; imperative Query fetches do not retry by default. The pager keeps every page in its original form, so Query defaults for <code>maxPages</code> and <code>select</code> do not apply.</p>
+<p>When cached pages are stale, the next read refetches every page loaded so far, starting with the first. It does this even for a shallow window because old continuation tokens belong to the old sequence. Staleness does not start a background timer. The page query has no lasting observer, so its <code>gcTime</code> may expire while the collection's published rows remain visible.</p>
+<p>A failed read rejects rather than returning a partial window. Query keeps the last successful pages, so a later read can retry. Treat their rows as immutable, just like other Query data. <code>read()</code> returns references from the cached pages, not detached copies, and does not promise the same array or object identity across calls.</p>
+<h5 id="refresh-or-cancel-the-sequence">Refresh or cancel the sequence</h5>
+<p>After a mutation—or whenever you need a forced refresh—cancel the shared resource prefix before invalidating it:</p>
+<pre data-language="typescript">await queryClient.cancelQueries({ queryKey: ['posts'] })
+await queryClient.invalidateQueries({ queryKey: ['posts'] })</pre>
+<p>Cancelling first stops an old page append from completing after invalidation and marking the old sequence fresh again. It rejects readers waiting on that fetch with an <code>AbortError</code> and prevents a late result from entering the cache. The backend must honor the signal if you also want to stop its network work.</p>
+<p>Aborting the signal passed to <code>read()</code> rejects only that reader; it does not cancel a page fetch shared with another reader. A cancelling Query refetch moves waiting readers to the replacement fetch. <code>collection.utils.refetch()</code> refreshes the row queries but may reuse fresh cursor pages. <code>pager.reset()</code> removes one pager's exact page key and cancels its queued reads, but does not refresh the collection's row query.</p>
+<h5 id="backend-contract">Backend contract</h5>
+<p>The helper handles cursor traversal only. Your adapter must:</p>
+<ul>
+<li>translate every requested <code>where</code> and <code>orderBy</code>, or reject unsupported expressions;</li>
+<li>apply filters and ordering before pagination;</li>
+<li>use a deterministic total order, including a unique tie-breaker;</li>
+<li>keep that ordered result consistent while its cursor sequence is read; and</li>
+<li>return <code>nextCursor: null</code> only when the result is authoritatively exhausted.</li>
+</ul>
+<p><code>LoadSubsetOptions.cursor</code> contains query-expression hints, not the backend's opaque token. <code>createCursorPager</code> therefore addresses the cursor sequence by offset and deliberately does not consume those hints. No client-side pager can make a stable snapshot from an endpoint whose ordering changes between pages; the endpoint must define its own consistency and cursor-expiry rules.</p>
+<h2 id="important-behaviors">Important Behaviors</h2>
+<h3 id="full-state-sync">Full State Sync</h3>
+<p>The query collection treats the <code>queryFn</code> result as the <strong>complete state</strong> of the collection. This means:</p>
+<ul>
+<li>Items present in the collection but not in the query result will be deleted</li>
+<li>Items in the query result but not in the collection will be inserted</li>
+<li>Items present in both will be updated if they differ</li>
+</ul>
+<p>This is important when the same entity type can be loaded from multiple REST endpoints. For example, do not point the same Query Collection at <code>/api/documents/preview</code> for one load and <code>/api/documents/deleted</code> for another unless each result represents the complete state for that collection scope. A narrower endpoint can otherwise remove rows that were loaded from a different endpoint.</p>
+<p>For multiple endpoint or subset-loading use cases, choose the pattern that matches your API semantics:</p>
+<ul>
+<li>Use <code>syncMode: 'on-demand'</code> when one logical collection can serve different subsets of data. In this mode, query predicates (<code>where</code>, <code>orderBy</code>, <code>limit</code>, and <code>offset</code>) are passed to your <code>queryFn</code> via <code>ctx.meta.loadSubsetOptions</code>, letting you translate them into API parameters.</li>
+<li>Use separate Query Collections when endpoints represent distinct server scopes whose results should not replace each other. Use <code>unionAll</code> to combine them into a single query when you need a unified view across endpoints.</li>
+<li>Use direct writes such as <code>writeUpsert</code>/<code>writeBatch</code> for lower-level incremental loading when you intentionally want to merge server responses into the synced store yourself.</li>
+</ul>
+<h3 id="empty-array-behavior">Empty Array Behavior</h3>
+<p>When <code>queryFn</code> returns an empty array, <strong>all items in the collection will be deleted</strong>. This is because the collection interprets an empty array as "the server has no items".</p>
+<pre data-language="typescript">// This will delete all items in the collection
+queryFn: async () =&gt; []</pre>
+<h3 id="handling-partial-incremental-fetches">Handling Partial/Incremental Fetches</h3>
+<p>Since the query collection expects <code>queryFn</code> to return the complete state, you can handle partial fetches by merging new data with existing data:</p>
+<pre data-language="typescript">const todosCollection = createCollection(
+  queryCollectionOptions({
+    queryKey: ["todos"],
+    queryFn: async ({ queryKey }) =&gt; {
+      // Get existing data from cache
+      const existingData = queryClient.getQueryData(queryKey) || []
+
+      // Fetch only new/updated items (e.g., changes since last sync)
+      const lastSyncTime = localStorage.getItem("todos-last-sync")
+      const newData = await fetch(`/api/todos?since=${lastSyncTime}`).then(
+        (r) =&gt; r.json()
+      )
+
+      // Merge new data with existing data
+      const existingMap = new Map(existingData.map((item) =&gt; [item.id, item]))
+
+      // Apply updates and additions
+      newData.forEach((item) =&gt; {
+        existingMap.set(item.id, item)
+      })
+
+      // Handle deletions if your API provides them
+      if (newData.deletions) {
+        newData.deletions.forEach((id) =&gt; existingMap.delete(id))
+      }
+
+      // Update sync time
+      localStorage.setItem("todos-last-sync", new Date().toISOString())
+
+      // Return the complete merged state
+      return Array.from(existingMap.values())
+    },
+    queryClient,
+    getKey: (item) =&gt; item.id,
+  })
+)</pre>
+<p>This pattern allows you to:</p>
+<ul>
+<li>Fetch only incremental changes from your API</li>
+<li>Merge those changes with existing data</li>
+<li>Return the complete state that the collection expects</li>
+<li>Avoid the performance overhead of fetching all data every time</li>
+</ul>
+<h3 id="direct-writes-and-query-sync">Direct Writes and Query Sync</h3>
+<p>Direct writes update the Collection when their sync commit is accepted, or when a running mutation handler settles. They do not start a Query refetch. The following boundaries determine what the Query cache and other Collections see:</p>
+<table>
+<thead><tr>
+<th>Event</th>
+<th>Query cache</th>
+<th>Collection rows</th>
+</tr></thead>
+<tbody>
+<tr>
+<td>Successful <code>queryFn</code> fetch</td>
+<td>Stores the response at its exact Query key.</td>
+<td>Collections that acquired that Query project its rows and reconcile subset ownership.</td>
+</tr>
+<tr>
+<td>Accepted eager direct write</td>
+<td>When the full-result response is representable, patches its changed keys and preserves unrelated rows.</td>
+<td>The writer receives the edit. Compatible eager Collections sharing that Query, and on-demand peers that already acquired it, project the cache patch.</td>
+</tr>
+<tr>
+<td>Accepted on-demand direct write</td>
+<td>When no other Collection owns the Query, patches changed keys already present in eligible active raw arrays or arrays exposed directly by <code>select</code>. Derived projections stay unchanged.</td>
+<td>The writer accepts the edit without inferring new subset membership or starting a request. An unacquired peer cannot treat the local cache edit alone as a new server result.</td>
+</tr>
+</tbody>
+</table>
+<p>Each on-demand Query cache entry may represent a different predicate, order, limit, or offset. Direct writes remove inactive entries under the Collection's query-key prefix when no other Collection or observer retains them; unrelated entries outside that prefix remain. A direct write cannot infer whether an inserted row belongs in a scoped result or which row replaces a deleted item in a limited window. A new direct insert has no inferred subset owner and survives subset unload.</p>
+<p>Fetch order applies per key. A fetch started before an accepted direct write cannot undo that write's claimed keys; a fetch started later may reconcile or replace them. While a row remains continuously owned by at least one loaded subset, if overlapping subset fetches both return that key, the later-started successful fetch controls its Collection value even when the older request settles last. Once all owners release the row, reacquiring a subset projects that Query's retained cache entry under the usual <code>staleTime</code> and <code>gcTime</code> rules. A cache patch is not a successful fetch: it does not clear a recorded Query error, pending invalidation, or staleness.</p>
+<p>A later successful complete, unbounded response for a matching scope can claim an ownerless direct row or remove it when omitted. A limited, offset, cursor, failed, or pre-write response cannot prove that omission. The absence claim belongs to that scope; it does not invalidate another subset's Query cache entry. For example, suppose on-demand scope A has loaded an empty result, and scope B overlaps A. Both scopes match row <code>x</code>:</p>
+<ol>
+<li>
+<code>writeInsert(x)</code> adds an ownerless row. B starts a fetch that will return <code>x</code>.</li>
+<li>An explicit refetch of A starts later and returns a complete empty result. A removes <code>x</code>.</li>
+<li>B's earlier-started fetch then returns <code>x</code>. B can project <code>x</code> again because A's empty response did not establish global absence across Query entries.</li>
+</ol>
+<p>This is a lower-level API. Use <code>collection.utils.refetch()</code> to request current server rows for tracked scopes, but do not treat one scope's result as a global snapshot. If an older request for the same Query is still in flight, that explicit refetch starts a new request.</p>
+<p>Deleting a fetched row ends its existing subset ownership. Inserting or upserting the same key afterward creates a new direct row without inheriting those old subset claims; it can survive their unload until a later Query result claims it or you delete it explicitly.</p>
+<p>An eager Collection that subscribes later can project a representable cached edit without starting a request, even with <code>enabled: false</code>. An on-demand Collection that has not acquired its scope may instead revalidate on acquisition; another Collection's local cache edit alone has no server-result authority for that scope. An unrelated later direct write does not change fetch order for an earlier written key.</p>
+<p>Dehydrating a patched Query cache does not carry its in-memory direct-write provenance into another QueryClient. A Collection loading that hydrated cache can see the local edit as cached data. Refetch after hydration when the new client needs a server-confirmed result.</p>
+<p>A fresh persisted Collection instance cannot recover the order of a stored direct write and a retained Query cache row with the same key, whether the row has a subset owner or not. It refetches that Query when the subset is acquired, then applies the new server result. The earlier direct write still starts no request by itself.</p>
+<p>Await direct writes inside persistence handlers to apply confirmed data before settlement. Handlers do not refetch automatically. An on-demand <code>queryFn</code> still needs to return the complete current result for its pushed-down predicate, order, limit, and offset when it does run. For robust real-time synchronization, use a collection backed by a sync engine that owns snapshot and change-stream ordering.</p>
+<h2 id="complete-direct-write-api-reference">Complete Direct Write API Reference</h2>
+<p>All direct write methods are available on <code>collection.utils</code>:</p>
+<ul>
+<li>
+<code>writeInsert(data)</code>: Insert one or more items directly</li>
+<li>
+<code>writeUpdate(data)</code>: Update one or more items directly</li>
+<li>
+<code>writeDelete(keys)</code>: Delete one or more items directly</li>
+<li>
+<code>writeUpsert(data)</code>: Insert or update one or more items directly</li>
+<li>
+<code>writeBatch(callback)</code>: Perform multiple operations atomically</li>
+<li>
+<code>refetch(opts?)</code>: Trigger a refetch of the query</li>
+</ul>
+<h2 id="queryfn-and-predicate-push-down">QueryFn and Predicate Push-Down</h2>
+<p>When using <code>syncMode: 'on-demand'</code>, the collection automatically pushes down query predicates (where clauses, orderBy, limit, and offset) to your <code>queryFn</code>. This allows you to fetch only the data needed for each specific query, rather than fetching the entire dataset.</p>
+<p>With a static <code>queryKey</code>, an active, successfully applied request for the entire source can also serve later filtered or windowed live queries without another <code>queryFn</code> call. The full Query stays active until those queries release their demand. A narrower scope with retained persisted ownership makes an exact-scope <code>queryFn</code> call to revalidate its rows and owners. An unfinished full request does not provide this coverage, and <code>refetch: true</code> still fetches the exact requested subset. Function-built <code>queryKey</code> values keep their own cache identity and do not use this reuse path. Your <code>queryFn</code> must return the complete requested result, including every row for an unbounded request. Refetching a narrower subset does not invalidate a still-active full Query; refresh the full Query when you need a new source-wide snapshot.</p>
+<h3 id="how-loadsubsetoptions-are-passed">How LoadSubsetOptions Are Passed</h3>
+<p>LoadSubsetOptions are passed to your <code>queryFn</code> via the query context's <code>meta</code> property:</p>
+<pre data-language="typescript">queryFn: async (ctx) =&gt; {
+  // Extract LoadSubsetOptions from the context
+  const { limit, offset, where, orderBy } = ctx.meta.loadSubsetOptions
+
+  // Use these to fetch only the data you need
+  // - where: filter expression (AST)
+  // - orderBy: sort expression (AST)
+  // - limit: maximum number of rows
+  // - offset: number of rows to skip (for pagination)
+  // ...
+}</pre>
+<p>The <code>where</code> and <code>orderBy</code> fields are expression trees (AST - Abstract Syntax Tree) that need to be parsed. TanStack DB provides helper functions to make this easy.</p>
+<h3 id="expression-helpers">Expression Helpers</h3>
+<pre data-language="typescript">import {
+  parseWhereExpression,
+  parseOrderByExpression,
+  extractSimpleComparisons,
+  parseLoadSubsetOptions,
+} from '@tanstack/db'
+// Or from '@tanstack/query-db-collection' (re-exported for convenience)</pre>
+<p>These helpers allow you to parse expression trees without manually traversing complex AST structures.</p>
+<h3 id="quick-start-simple-rest-api">Quick Start: Simple REST API</h3>
+<pre data-language="typescript">import { createCollection } from '@tanstack/react-db'
+import { queryCollectionOptions } from '@tanstack/query-db-collection'
+import { parseLoadSubsetOptions } from '@tanstack/db'
+import { QueryClient } from '@tanstack/query-core'
+
+const queryClient = new QueryClient()
+
+const productsCollection = createCollection(
+  queryCollectionOptions({
+    id: 'products',
+    queryKey: ['products'],
+    queryClient,
+    getKey: (item) =&gt; item.id,
+    syncMode: 'on-demand', // Enable predicate push-down
+
+    queryFn: async (ctx) =&gt; {
+      const { limit, offset, where, orderBy } = ctx.meta.loadSubsetOptions
+
+      // Parse the expressions into simple format
+      const parsed = parseLoadSubsetOptions({ where, orderBy, limit })
+
+      // Build query parameters from parsed filters
+      const params = new URLSearchParams()
+
+      // Add filters
+      parsed.filters.forEach(({ field, operator, value }) =&gt; {
+        const fieldName = field.join('.')
+        if (operator === 'eq') {
+          params.set(fieldName, String(value))
+        } else if (operator === 'lt') {
+          params.set(`${fieldName}_lt`, String(value))
+        } else if (operator === 'gt') {
+          params.set(`${fieldName}_gt`, String(value))
+        }
+      })
+
+      // Add sorting
+      if (parsed.sorts.length &gt; 0) {
+        const sortParam = parsed.sorts
+          .map(s =&gt; `${s.field.join('.')}:${s.direction}`)
+          .join(',')
+        params.set('sort', sortParam)
+      }
+
+      // Add limit
+      if (parsed.limit) {
+        params.set('limit', String(parsed.limit))
+      }
+
+      // Add offset for pagination
+      if (offset) {
+        params.set('offset', String(offset))
+      }
+
+      const response = await fetch(`/api/products?${params}`)
+      return response.json()
+    },
+  })
+)
+
+// Usage with live queries
+import { createLiveQueryCollection } from '@tanstack/react-db'
+import { eq, lt, and } from '@tanstack/db'
+
+const affordableElectronics = createLiveQueryCollection({
+  query: (q) =&gt;
+    q.from({ product: productsCollection })
+     .where(({ product }) =&gt; and(
+       eq(product.category, 'electronics'),
+       lt(product.price, 100)
+     ))
+     .orderBy(({ product }) =&gt; product.price, 'asc')
+     .limit(10)
+     .select(({ product }) =&gt; product)
+})
+
+// This triggers a queryFn call with:
+// GET /api/products?category=electronics&amp;price_lt=100&amp;sort=price:asc&amp;limit=10
+// When paginating, offset is included: &amp;offset=20</pre>
+<h3 id="custom-handlers-for-complex-apis">Custom Handlers for Complex APIs</h3>
+<p>For APIs with specific formats, use custom handlers:</p>
+<pre data-language="typescript">queryFn: async (ctx) =&gt; {
+  const { where, orderBy, limit } = ctx.meta.loadSubsetOptions
+
+  // Use custom handlers to match your API's format
+  const filters = parseWhereExpression(where, {
+    handlers: {
+      eq: (field, value) =&gt; ({
+        field: field.join('.'),
+        op: 'equals',
+        value
+      }),
+      lt: (field, value) =&gt; ({
+        field: field.join('.'),
+        op: 'lessThan',
+        value
+      }),
+      and: (...conditions) =&gt; ({
+        operator: 'AND',
+        conditions
+      }),
+      or: (...conditions) =&gt; ({
+        operator: 'OR',
+        conditions
+      }),
+    }
+  })
+
+  const sorts = parseOrderByExpression(orderBy)
+
+  return api.query({
+    filters,
+    sort: sorts.map(s =&gt; ({
+      field: s.field.join('.'),
+      order: s.direction.toUpperCase()
+    })),
+    limit
+  })
+}</pre>
+<h3 id="graphql-example">GraphQL Example</h3>
+<pre data-language="typescript">queryFn: async (ctx) =&gt; {
+  const { where, orderBy, limit } = ctx.meta.loadSubsetOptions
+
+  // Convert to a GraphQL where clause format
+  const whereClause = parseWhereExpression(where, {
+    handlers: {
+      eq: (field, value) =&gt; ({
+        [field.join('_')]: { _eq: value }
+      }),
+      lt: (field, value) =&gt; ({
+        [field.join('_')]: { _lt: value }
+      }),
+      and: (...conditions) =&gt; ({ _and: conditions }),
+      or: (...conditions) =&gt; ({ _or: conditions }),
+    }
+  })
+
+  // Convert to a GraphQL order_by format
+  const sorts = parseOrderByExpression(orderBy)
+  const orderByClause = sorts.map(s =&gt; ({
+    [s.field.join('_')]: s.direction
+  }))
+
+  const { data } = await graphqlClient.query({
+    query: gql`
+      query GetProducts($where: product_bool_exp, $orderBy: [product_order_by!], $limit: Int) {
+        product(where: $where, order_by: $orderBy, limit: $limit) {
+          id
+          name
+          category
+          price
+        }
+      }
+    `,
+    variables: {
+      where: whereClause,
+      orderBy: orderByClause,
+      limit
+    }
+  })
+
+  return data.product
+}</pre>
+<h3 id="expression-helper-api-reference">Expression Helper API Reference</h3>
+<h4 id="parseloadsubsetoptions-options"><code>parseLoadSubsetOptions(options)</code></h4>
+<p>Convenience function that parses all LoadSubsetOptions at once. Good for simple use cases.</p>
+<pre data-language="typescript">const { filters, sorts, limit, offset } = parseLoadSubsetOptions(ctx.meta?.loadSubsetOptions)
+// filters: [{ field: ['category'], operator: 'eq', value: 'electronics' }]
+// sorts: [{ field: ['price'], direction: 'asc', nulls: 'last' }]
+// limit: 10
+// offset: 20 (for pagination)</pre>
+<h4 id="parsewhereexpression-expr-options"><code>parseWhereExpression(expr, options)</code></h4>
+<p>Parses a WHERE expression using custom handlers for each operator. Use this for complete control over the output format.</p>
+<pre data-language="typescript">const filters = parseWhereExpression(where, {
+  handlers: {
+    eq: (field, value) =&gt; ({ [field.join('.')]: value }),
+    lt: (field, value) =&gt; ({ [`${field.join('.')}_lt`]: value }),
+    and: (...filters) =&gt; Object.assign({}, ...filters)
+  },
+  onUnknownOperator: (operator, args) =&gt; {
+    console.warn(`Unsupported operator: ${operator}`)
+    return null
+  }
+})</pre>
+<h4 id="parseorderbyexpression-orderby"><code>parseOrderByExpression(orderBy)</code></h4>
+<p>Parses an ORDER BY expression into a simple array.</p>
+<pre data-language="typescript">const sorts = parseOrderByExpression(orderBy)
+// Returns: [{ field: ['price'], direction: 'asc', nulls: 'last' }]</pre>
+<h4 id="extractsimplecomparisons-expr"><code>extractSimpleComparisons(expr)</code></h4>
+<p>Extracts simple AND-ed comparisons from a WHERE expression. Note: Only works for simple AND conditions.</p>
+<pre data-language="typescript">const comparisons = extractSimpleComparisons(where)
+// Returns: [
+//   { field: ['category'], operator: 'eq', value: 'electronics' },
+//   { field: ['price'], operator: 'lt', value: 100 }
+// ]</pre>
+<h3 id="supported-operators">Supported Operators</h3>
+<ul>
+<li>
+<code>eq</code> - Equality (=)</li>
+<li>
+<code>gt</code> - Greater than (&gt;)</li>
+<li>
+<code>gte</code> - Greater than or equal (&gt;=)</li>
+<li>
+<code>lt</code> - Less than (&lt;)</li>
+<li>
+<code>lte</code> - Less than or equal (&lt;=)</li>
+<li>
+<code>and</code> - Logical AND</li>
+<li>
+<code>or</code> - Logical OR</li>
+<li>
+<code>in</code> - IN clause</li>
+</ul>
+<h3 id="using-query-key-builders">Using Query Key Builders</h3>
+<p>With <code>syncMode: 'on-demand'</code>, a static key such as <code>queryKey: ['products']</code> automatically includes the subset demand identity. Filters, ordering, limits, offsets, and cursor hints distinguish cache entries when they change the requested data. Prefer a static key when you do not need a custom key structure.</p>
+<p>A function-based <code>queryKey</code> replaces that automatic key construction. Include all options that change the requested data; omitting <code>offset</code>, for example, can make different windows share a cache entry. Use <code>getLoadSubsetDemandKey</code> from <code>@tanstack/db</code> to retain the same subset identity as a static key, including <code>limit: 0</code>:</p>
+<pre data-language="typescript">import { getLoadSubsetDemandKey } from '@tanstack/db'
+
+const productsCollection = createCollection(
+  queryCollectionOptions({
+    id: 'products',
+    queryKey: (opts) =&gt; {
+      const demandKey = getLoadSubsetDemandKey(opts)
+      return demandKey === undefined ? ['products'] : ['products', demandKey]
+    },
+    queryClient,
+    getKey: (item) =&gt; item.id,
+    syncMode: 'on-demand',
+    queryFn: async (ctx) =&gt; { /* ... */ },
+  })
+)</pre>
+<h4 id="query-key-prefix-convention">Query Key Prefix Convention</h4>
+<p>When using a function-based <code>queryKey</code>, all derived keys <strong>must extend the base key as a prefix</strong>. The base key is what your function returns when called with no options (<code>queryKey({})</code>).</p>
+<p>TanStack Query uses prefix matching for cache operations internally. The query collection relies on this to find all cache entries belonging to a collection — including stale entries from destroyed query observers that are still held in cache due to <code>gcTime</code>. If derived keys don't share the base prefix, cache updates may silently miss entries, leading to stale data.</p>
+<p>The example above returns <code>['products']</code> for <code>queryKey({})</code> and keeps it as the prefix of every derived key. Avoid changing the prefix for subset demands:</p>
+<pre data-language="typescript">// ❌ Wrong: base key ['products-all'] is NOT a prefix of ['products-filtered', ...]
+queryKey: (opts) =&gt; {
+  const demandKey = getLoadSubsetDemandKey(opts)
+  return demandKey === undefined
+    ? ['products-all']
+    : ['products-filtered', demandKey]
+}</pre>
+<h3 id="tips">Tips</h3>
+<ol>
+<li>
+<strong>Start with <code>parseLoadSubsetOptions</code></strong> for simple use cases</li>
+<li>
+<strong>Use custom handlers</strong> via <code>parseWhereExpression</code> for APIs with specific formats</li>
+<li>
+<strong>Handle unsupported operators</strong> with the <code>onUnknownOperator</code> callback</li>
+<li>
+<strong>Log parsed results</strong> during development to verify correctness</li>
+</ol><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; 2021-present Tanner Linsley<br>Licensed under the MIT License.<br>
+    <a href="https://tanstack.com/db/latest/docs/collections/query-collection" class="_attribution-link">https://tanstack.com/db/latest/docs/collections/query-collection</a>
+  </p>
+</div>

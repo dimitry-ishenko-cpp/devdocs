@@ -1,0 +1,418 @@
+<nav aria-label="breadcrumb" id="breadcrumb" class="hide-for-print"><ol>
+<li><a href="../../../index.html">Chef Documentation</a></li>
+<li><a href="../../index.html">Solutions</a></li>
+<li><a href="../index.html">Chef Compliance</a></li>
+</ol></nav><div id="col-content" data-swiftype-index="true">
+<div id="the-chef-way-of-ssh-compliance"><h1>The Chef Way of SSH compliance</h1></div>
+<div class="prose">
+<p>Almost every security standard requires that administrators don’t log in directly as <code>root</code> and that servers don’t accept password authentication over SSH. Both requirements are set in the SSH daemon’s configuration, <code>/etc/ssh/sshd_config</code> and any files it includes, and both are undone by a one-line edit during an incident.</p>
+<p>Checking that file by hand doesn’t scale past a handful of hosts, and a spreadsheet of findings quickly goes stale.</p>
+<p>The steps below write a Chef InSpec profile that checks those requirements, run it against your servers, and read what comes back. It uses only core Chef InSpec resources, so you don’t need a resource pack or a Chef Automate server to complete it.</p>
+<h2 id="what-youll-build">What you’ll build</h2>
+<p>A Chef InSpec profile with four controls that assert:</p>
+<ul>
+<li>Direct <code>root</code> login over SSH is disabled.</li>
+<li>Password authentication is disabled, including through keyboard-interactive authentication.</li>
+<li>The daemon allows no more than four authentication attempts on a connection.</li>
+<li>The settings the daemon enforces match the file, so an included file can’t quietly turn password logins back on.</li>
+</ul>
+<p>By the end you’ll be able to run that profile against one host or many, get a pass or fail result for each control, save the results as a JSON file you can keep as evidence, and record an approved exception so it doesn’t show up as a failure.</p>
+<p>The same pattern works for any configuration requirement you can express as a check— SSH is the example, not the limit.</p>
+<h2 id="before-you-begin">Before you begin</h2>
+<p>You need:</p>
+<ul>
+<li>
+<strong>Chef InSpec</strong>, from <a href="https://docs.chef.io/workstation/latest/">Chef Workstation</a> or a <a href="https://docs.chef.io/inspec/latest/install/">standalone install</a>. Run <code>inspec version</code> to confirm it’s available. If you haven’t accepted the Chef license yet, the first run prompts you to.</li>
+<li>
+<strong>A Linux target to assess.</strong> This can be the machine you’re working on, or a remote host you can reach over SSH.</li>
+<li>
+<strong>For remote targets:</strong> SSH access, and an account that can escalate with <code>sudo</code>. On most distributions <code>/etc/ssh/sshd_config</code> is readable only by root, and reading the configuration the daemon enforces always requires root.</li>
+</ul>
+<p>You don’t need to install anything on the target. Chef InSpec connects over SSH and reads what it needs.</p>
+<h2 id="create-a-profile">Create a profile</h2>
+<p>A profile is a directory with a known layout. Generate one:</p>
+<div class="highlight"><pre tabindex="0" class="highlight" data-language="ruby"><code class="language-bash" data-lang="bash"><span style="display:flex"><span>inspec init profile ssh-baseline
+</span></span></code></pre></div>
+<div class="highlight"><pre tabindex="0" class="highlight" data-language="ruby"><code class="language-text" data-lang="text"><span style="display:flex"><span>─────────────────────────── InSpec Code Generator ───────────────────────────
+</span></span><span style="display:flex"><span>Creating new profile at /home/you/ssh-baseline
+</span></span><span style="display:flex"><span> • Creating file README.md
+</span></span><span style="display:flex"><span> • Creating directory /home/you/ssh-baseline/controls
+</span></span><span style="display:flex"><span> • Creating file controls/example.rb
+</span></span><span style="display:flex"><span> • Creating file inspec.yml
+</span></span></code></pre></div>
+<p><code>inspec.yml</code> holds the profile’s metadata and <code>controls/</code> holds the checks. Open <code>ssh-baseline/inspec.yml</code> and describe what this profile is for:</p>
+<div class="highlight"><pre tabindex="0" class="highlight" data-language="ruby"><code class="language-yaml" data-lang="yaml"><span style="display:flex"><span><span style="color:#062873;font-weight:700">name</span>:ssh-baseline</span></span><span style="display:flex"><span><span style="color:#062873;font-weight:700">title</span>:SSH configuration baseline</span></span><span style="display:flex"><span><span style="color:#062873;font-weight:700">maintainer</span>:Example Organization, Inc.</span></span><span style="display:flex"><span><span style="color:#062873;font-weight:700">copyright</span>:Example Organization, Inc.</span></span><span style="display:flex"><span><span style="color:#062873;font-weight:700">copyright_email</span>:compliance@example.com</span></span><span style="display:flex"><span><span style="color:#062873;font-weight:700">license</span>:Apache-2.0</span></span><span style="display:flex"><span><span style="color:#062873;font-weight:700">summary</span>:Verify that the OpenSSH daemon is configured to organization requirements</span></span><span style="display:flex"><span><span style="color:#062873;font-weight:700">version</span>:<span style="color:#40a070">0.1.0</span></span></span><span style="display:flex"><span><span style="color:#062873;font-weight:700">supports</span>:</span></span><span style="display:flex"><span>- <span style="color:#062873;font-weight:700">platform-family</span>:linux</span></span></code></pre></div>
+<p>The <code>supports</code> entry matters more than it looks. It tells Chef InSpec which platforms these controls apply to. Run the profile against something that isn’t Linux and Chef InSpec skips it instead of reporting misleading failures.</p>
+<p>For every field you can set here, see <a href="https://docs.chef.io/inspec/latest/profiles/inspec_yml/">the inspec.yml reference</a>.</p>
+<h2 id="write-the-controls">Write the controls</h2>
+<p>Delete the generated example and create <code>controls/ssh.rb</code>:</p>
+<div class="highlight"><pre tabindex="0" class="highlight" data-language="ruby"><code class="language-ruby" data-lang="ruby"><span style="display:flex"><span>control <span style="color:#4070a0">'ssh-01-no-root-login'</span> <span style="color:#007020;font-weight:700">do</span>
+</span></span><span style="display:flex"><span>  impact <span style="color:#4070a0">'critical'</span>
+</span></span><span style="display:flex"><span>  title <span style="color:#4070a0">'Disable direct root login over SSH'</span>
+</span></span><span style="display:flex"><span>  desc <span style="color:#4070a0">'Administrators must authenticate as themselves, then escalate.'</span>
+</span></span><span style="display:flex"><span>  desc <span style="color:#4070a0">'rationale'</span>, <span style="color:#4070a0">'Shared root logins make activity impossible to attribute to a person.'</span>
+</span></span><span style="display:flex"><span>  tag <span style="color:#4070a0">'ssh'</span>
+</span></span><span style="display:flex"><span>  describe sshd_config <span style="color:#007020;font-weight:700">do</span>
+</span></span><span style="display:flex"><span>    its(<span style="color:#4070a0">'PermitRootLogin'</span>) { should cmp <span style="color:#4070a0">'no'</span> }
+</span></span><span style="display:flex"><span>  <span style="color:#007020;font-weight:700">end</span>
+</span></span><span style="display:flex"><span><span style="color:#007020;font-weight:700">end</span>
+</span></span><span style="display:flex"><span>control <span style="color:#4070a0">'ssh-02-no-password-auth'</span> <span style="color:#007020;font-weight:700">do</span>
+</span></span><span style="display:flex"><span>  impact <span style="color:#4070a0">'high'</span>
+</span></span><span style="display:flex"><span>  title <span style="color:#4070a0">'Require key-based authentication'</span>
+</span></span><span style="display:flex"><span>  desc <span style="color:#4070a0">'The SSH daemon must not accept passwords, either directly or through keyboard-interactive authentication.'</span>
+</span></span><span style="display:flex"><span>  tag <span style="color:#4070a0">'ssh'</span>
+</span></span><span style="display:flex"><span>  describe sshd_config <span style="color:#007020;font-weight:700">do</span>
+</span></span><span style="display:flex"><span>    its(<span style="color:#4070a0">'PasswordAuthentication'</span>) { should cmp <span style="color:#4070a0">'no'</span> }
+</span></span><span style="display:flex"><span>    its(<span style="color:#4070a0">'KbdInteractiveAuthentication'</span>) { should cmp <span style="color:#4070a0">'no'</span> }
+</span></span><span style="display:flex"><span>  <span style="color:#007020;font-weight:700">end</span>
+</span></span><span style="display:flex"><span><span style="color:#007020;font-weight:700">end</span>
+</span></span><span style="display:flex"><span>control <span style="color:#4070a0">'ssh-03-limit-attempts'</span> <span style="color:#007020;font-weight:700">do</span>
+</span></span><span style="display:flex"><span>  impact <span style="color:#4070a0">'medium'</span>
+</span></span><span style="display:flex"><span>  title <span style="color:#4070a0">'Limit authentication attempts per connection'</span>
+</span></span><span style="display:flex"><span>  desc <span style="color:#4070a0">'The SSH daemon must not allow more than four authentication attempts.'</span>
+</span></span><span style="display:flex"><span>  tag <span style="color:#4070a0">'ssh'</span>
+</span></span><span style="display:flex"><span>  describe sshd_config <span style="color:#007020;font-weight:700">do</span>
+</span></span><span style="display:flex"><span>    its(<span style="color:#4070a0">'MaxAuthTries'</span>) { should cmp <span style="color:#666">&lt;=</span> <span style="color:#40a070">4</span> }
+</span></span><span style="display:flex"><span>  <span style="color:#007020;font-weight:700">end</span>
+</span></span><span style="display:flex"><span><span style="color:#007020;font-weight:700">end</span>
+</span></span><span style="display:flex"><span>control <span style="color:#4070a0">'ssh-04-effective-auth'</span> <span style="color:#007020;font-weight:700">do</span>
+</span></span><span style="display:flex"><span>  impact <span style="color:#4070a0">'high'</span>
+</span></span><span style="display:flex"><span>  title <span style="color:#4070a0">'Confirm the authentication settings the daemon enforces'</span>
+</span></span><span style="display:flex"><span>  desc <span style="color:#4070a0">'The running configuration, including any included files, must disable root login and passwords.'</span>
+</span></span><span style="display:flex"><span>  tag <span style="color:#4070a0">'ssh'</span>
+</span></span><span style="display:flex"><span>  describe parse_config(command(<span style="color:#4070a0">'sshd -T'</span>)<span style="color:#666">.</span>stdout, <span style="color:#517918">assignment_regex</span>: <span style="color:#235388">/^(\S+)\s+(.*)$/</span>) <span style="color:#007020;font-weight:700">do</span>
+</span></span><span style="display:flex"><span>    its(<span style="color:#4070a0">'permitrootlogin'</span>) { should cmp <span style="color:#4070a0">'no'</span> }
+</span></span><span style="display:flex"><span>    its(<span style="color:#4070a0">'passwordauthentication'</span>) { should cmp <span style="color:#4070a0">'no'</span> }
+</span></span><span style="display:flex"><span>    its(<span style="color:#4070a0">'kbdinteractiveauthentication'</span>) { should cmp <span style="color:#4070a0">'no'</span> }
+</span></span><span style="display:flex"><span>  <span style="color:#007020;font-weight:700">end</span>
+</span></span><span style="display:flex"><span><span style="color:#007020;font-weight:700">end</span>
+</span></span></code></pre></div>
+<p>Each part of a control does a specific job:</p>
+<dl>
+<dt id="control-ssh-01-no-root-login"><code>control 'ssh-01-no-root-login'</code></dt>
+<dd>The identifier that follows this check through every report. Make it a meaningful kebab-case or snake_case string that states the control’s intent. A reviewer reading <code>ssh-01-no-root-login</code> in a report knows what failed; <code>ssh-01</code> tells them nothing without the profile open beside it. The leading number is optional, but it keeps related controls ordered in a report and lets you select a whole group with a pattern, such as <code>--controls /^ssh-0/</code>. Keep identifiers stable once you have results that refer to them. Renumbering costs you the ability to compare this month’s results against last month’s, and it quietly redirects any waiver that names the old identifier— see <a href="index.html#waive-an-exception-youve-accepted">Waive an exception you’ve accepted</a>.</dd>
+<dt id="impact"><code>impact</code></dt>
+<dd>How serious a failure is. Accepts <code>none</code>, <code>low</code>, <code>medium</code>, <code>high</code>, and <code>critical</code>, or a float from <code>0.0</code> to <code>1.0</code>. This is what lets a reviewer sort hundreds of findings by what matters.</dd>
+<dt id="title-and-desc">
+<code>title</code> and <code>desc</code>
+</dt>
+<dd>What the control checks and why. The two-argument form, <code>desc 'rationale', '...'</code>, adds a labeled section that a reviewer sees alongside the result.</dd>
+<dt id="describe-sshd_config"><code>describe sshd_config</code></dt>
+<dd>The <a href="https://docs.chef.io/inspec/latest/resources/core/sshd_config/"><code>sshd_config</code> resource</a>. It parses <code>/etc/ssh/sshd_config</code> and exposes each setting as a property, so you don’t have to write text parsing. Pass a path—<code>sshd_config('/etc/ssh/sshd_config.d/10-custom.conf')</code>— to read a different file. It reads only the one file: it doesn’t follow <code>Include</code> lines or evaluate <code>Match</code> blocks. That makes it the right check for what the file records, but not proof of what the daemon enforces.</dd>
+<dt id="itskbdinteractiveauthentication"><code>its('KbdInteractiveAuthentication')</code></dt>
+<dd>Turning off <code>PasswordAuthentication</code> doesn’t stop every password prompt. When the daemon uses PAM, keyboard-interactive authentication can still ask for an account password, so <code>ssh-02-no-password-auth</code> checks both settings. Older OpenSSH releases call this setting <code>ChallengeResponseAuthentication</code>.</dd>
+<dt id="describe-parse_configcommandsshd--tstdout-"><code>describe parse_config(command('sshd -T').stdout, ...)</code></dt>
+<dd>
+<code>sshd -T</code> prints the configuration the daemon enforces, after it has read every included file, with each setting name in lowercase. The <a href="https://docs.chef.io/inspec/latest/resources/core/parse_config/"><code>parse_config</code> resource</a> turns that output into properties, so <code>ssh-04-effective-auth</code> checks the result rather than the file. Many distributions start <code>sshd_config</code> with <code>Include /etc/ssh/sshd_config.d/*.conf</code>, and the daemon keeps the first value it reads for a setting, so a file in that directory overrides the main file. Running <code>sshd -T</code> requires root, so run this control with <code>--sudo</code>.</dd>
+<dt id="itspermitrootlogin--should-cmp-no-"><code>its('PermitRootLogin') { should cmp 'no' }</code></dt>
+<dd>The assertion. Use <code>cmp</code> rather than <code>eq</code> for configuration values: it compares without caring whether the value came back as <code>'no'</code>, <code>'No'</code>, or <code>'NO'</code>, and it handles numeric comparison, as <code>ssh-03-limit-attempts</code> does with <code>should cmp &lt;= 4</code>.</dd>
+</dl>
+<p>Chef InSpec includes a large set of core resources for packages, services, files, users, ports, and databases. See the <a href="https://docs.chef.io/inspec/latest/resources/">resource reference</a> for the full list, and <a href="https://docs.chef.io/inspec/latest/profiles/controls/">the controls reference</a> for control syntax.</p>
+<h2 id="validate-the-profile">Validate the profile</h2>
+<p>Before running the profile anywhere, check that it’s well-formed:</p>
+<div class="highlight"><pre tabindex="0" class="highlight" data-language="ruby"><code class="language-bash" data-lang="bash"><span style="display:flex"><span>inspec check ssh-baseline
+</span></span></code></pre></div>
+<div class="highlight"><pre tabindex="0" class="highlight" data-language="ruby"><code class="language-text" data-lang="text"><span style="display:flex"><span>Location :   ssh-baseline
+</span></span><span style="display:flex"><span>Profile :    ssh-baseline
+</span></span><span style="display:flex"><span>Controls :   4
+</span></span><span style="display:flex"><span>Timestamp :  2026-11-11T16:36:13+05:30
+</span></span><span style="display:flex"><span>Valid :      true
+</span></span><span style="display:flex"><span>No errors, warnings, or offenses
+</span></span></code></pre></div>
+<p><code>Controls : 4</code> confirms Chef InSpec found all four controls. If you have a syntax error or a missing required field, this is where it surfaces— not halfway through a run against production.</p>
+<h2 id="run-the-assessment">Run the assessment</h2>
+<p>Against the machine you’re on:</p>
+<div class="highlight"><pre tabindex="0" class="highlight" data-language="ruby"><code class="language-bash" data-lang="bash"><span style="display:flex"><span>inspec <span style="color:#007020">exec</span> ssh-baseline
+</span></span></code></pre></div>
+<p>Against a remote host over SSH:</p>
+<div class="highlight"><pre tabindex="0" class="highlight" data-language="ruby"><code class="language-bash" data-lang="bash"><span style="display:flex"><span>inspec <span style="color:#007020">exec</span> ssh-baseline --target ssh://admin@web01.example.com --key-files ~/.ssh/id_rsa --sudo
+</span></span></code></pre></div>
+<p>Against several hosts, loop over your inventory:</p>
+<div class="highlight"><pre tabindex="0" class="highlight" data-language="ruby"><code class="language-bash" data-lang="bash"><span style="display:flex"><span><span style="color:#007020;font-weight:700">for</span> host in web01 web02 db01; <span style="color:#007020;font-weight:700">do</span>
+</span></span><span style="display:flex"><span>  inspec <span style="color:#007020">exec</span> ssh-baseline <span style="color:#4070a0;font-weight:700">\
+</span></span></span><span style="display:flex"><span>    --target <span style="color:#4070a0">"ssh://admin@</span><span style="color:#70a0d0">${</span><span style="color:#bb60d5">host</span><span style="color:#70a0d0">}</span><span style="color:#4070a0">.example.com"</span> <span style="color:#4070a0;font-weight:700">\
+</span></span></span><span style="display:flex"><span>    --key-files ~/.ssh/id_rsa <span style="color:#4070a0;font-weight:700">\
+</span></span></span><span style="display:flex"><span>    --sudo <span style="color:#4070a0;font-weight:700">\
+</span></span></span><span style="display:flex"><span>    --reporter <span style="color:#4070a0">"json:results-</span><span style="color:#70a0d0">${</span><span style="color:#bb60d5">host</span><span style="color:#70a0d0">}</span><span style="color:#4070a0">.json"</span>
+</span></span><span style="display:flex"><span><span style="color:#007020;font-weight:700">done</span>
+</span></span></code></pre></div>
+<p>Flags worth knowing while you’re developing:</p>
+<table>
+<thead><tr>
+<th>Flag</th>
+<th>What it does</th>
+</tr></thead>
+<tbody>
+<tr>
+<td>
+<code>--target</code>, <code>-t</code>
+</td>
+<td>The target to assess, as <code>ssh://user@host</code>, <code>winrm://</code>, or <code>docker://</code>
+</td>
+</tr>
+<tr>
+<td>
+<code>--key-files</code>, <code>-i</code>
+</td>
+<td>SSH private key to authenticate with</td>
+</tr>
+<tr>
+<td><code>--sudo</code></td>
+<td>Escalate privileges on the target</td>
+</tr>
+<tr>
+<td><code>--controls</code></td>
+<td>Run named controls only, such as <code>--controls ssh-01-no-root-login</code>
+</td>
+</tr>
+<tr>
+<td><code>--reporter</code></td>
+<td>Choose output format and destination</td>
+</tr>
+</tbody>
+</table>
+<p>The full list is in the <a href="https://docs.chef.io/inspec/latest/reference/cli/">CLI reference</a>.</p>
+<h3 id="scale-the-loop-with-inspec-parallel">Scale the loop with InSpec Parallel</h3>
+<p>The loop above runs hosts one after another, so a hundred hosts take a hundred times as long as one. <a href="https://docs.chef.io/inspec/latest/configure/parallel/">InSpec Parallel</a> does the same job concurrently.</p>
+<p>List one set of options for each run in an option file, <code>hosts.txt</code>:</p>
+<div class="highlight"><pre tabindex="0" class="highlight" data-language="ruby"><code class="language-text" data-lang="text"><span style="display:flex"><span>-t ssh://admin@web01.example.com -i ~/.ssh/id_rsa --sudo --reporter cli:reports/web01.txt
+</span></span><span style="display:flex"><span>-t ssh://admin@web02.example.com -i ~/.ssh/id_rsa --sudo --reporter cli:reports/web02.txt
+</span></span></code></pre></div>
+<p>Then run them together:</p>
+<div class="highlight"><pre tabindex="0" class="highlight" data-language="ruby"><code class="language-bash" data-lang="bash"><span style="display:flex"><span>inspec parallel <span style="color:#007020">exec</span> ssh-baseline --option-file hosts.txt --jobs <span style="color:#40a070">2</span>
+</span></span></code></pre></div>
+<p>Each line holds only options—the profile is named once on the command line. Give every run its own <code>--reporter</code> destination, otherwise the concurrent runs overwrite each other’s output. Use <code>--dry-run</code> to print the commands without running them.</p>
+<p>This is also where control naming pays off a second time: <code>--controls /^ssh-0/</code> splits a large profile across processes by ID pattern, which works because the IDs follow a deliberate scheme.</p>
+<div class="admonition-warning">
+<p class="admonition-warning-title">Warning</p>
+<div class="admonition-warning-text">
+<code>inspec parallel</code> exits <code>0</code> once it has run every job, even when individual runs failed their controls. Check the per-run reports or the child exit codes in the log rather than the exit code of the parallel command.</div>
+</div>
+<p>InSpec Parallel requires Chef InSpec 6 or later.</p>
+<h2 id="read-the-results">Read the results</h2>
+<p>A run against a freshly launched Amazon Linux 2023 host, before any changes, looks like this:</p>
+<div class="highlight"><pre tabindex="0" class="highlight" data-language="ruby"><code class="language-text" data-lang="text"><span style="display:flex"><span>Profile:   SSH configuration baseline (ssh-baseline)
+</span></span><span style="display:flex"><span>Version:   0.1.0
+</span></span><span style="display:flex"><span>Target:    ssh://admin@web01.example.com:22
+</span></span><span style="display:flex"><span>Target ID: fcd9806d-9c9b-5c6d-8d8f-5598b25b985b
+</span></span><span style="display:flex"><span>  ×  ssh-01-no-root-login: Disable direct root login over SSH
+</span></span><span style="display:flex"><span>     ×  SSHD Configuration PermitRootLogin is expected to cmp == "no"
+</span></span><span style="display:flex"><span>     expected: no
+</span></span><span style="display:flex"><span>          got:
+</span></span><span style="display:flex"><span>     (compared using `cmp` matcher)
+</span></span><span style="display:flex"><span>  ×  ssh-02-no-password-auth: Require key-based authentication (1 failed)
+</span></span><span style="display:flex"><span>     ✔  SSHD Configuration PasswordAuthentication is expected to cmp == "no"
+</span></span><span style="display:flex"><span>     ×  SSHD Configuration KbdInteractiveAuthentication is expected to cmp == "no"
+</span></span><span style="display:flex"><span>     expected: no
+</span></span><span style="display:flex"><span>          got:
+</span></span><span style="display:flex"><span>     (compared using `cmp` matcher)
+</span></span><span style="display:flex"><span>  ×  ssh-03-limit-attempts: Limit authentication attempts per connection
+</span></span><span style="display:flex"><span>     ×  SSHD Configuration MaxAuthTries is expected to cmp &lt;= 4
+</span></span><span style="display:flex"><span>     expected it to be &lt;= 4
+</span></span><span style="display:flex"><span>          got:
+</span></span><span style="display:flex"><span>     (compared using `cmp` matcher)
+</span></span><span style="display:flex"><span>  ×  ssh-04-effective-auth: Confirm the authentication settings the daemon enforces (1 failed)
+</span></span><span style="display:flex"><span>     ×  Parse Config  permitrootlogin is expected to cmp == "no"
+</span></span><span style="display:flex"><span>     expected: no
+</span></span><span style="display:flex"><span>          got: without-password
+</span></span><span style="display:flex"><span>     (compared using `cmp` matcher)
+</span></span><span style="display:flex"><span>     ✔  Parse Config  passwordauthentication is expected to cmp == "no"
+</span></span><span style="display:flex"><span>     ✔  Parse Config  kbdinteractiveauthentication is expected to cmp == "no"
+</span></span><span style="display:flex"><span>Profile Summary: 0 successful controls, 4 control failures, 0 controls skipped
+</span></span><span style="display:flex"><span>Test Summary: 3 successful, 4 failures, 0 skipped
+</span></span><span style="display:flex"><span>exit 100
+</span></span></code></pre></div>
+<p>Read it this way:</p>
+<ul>
+<li>
+<code>×</code> is a failure, <code>✔</code> is a pass, and <code>↺</code> is a skip.</li>
+<li>Each failure names the control, the property checked, what was expected, and what was found. A control that has more than one test reports how many failed, such as <code>(1 failed)</code>.</li>
+<li>An empty <code>got:</code> from <code>sshd_config</code> means the setting isn’t present in the file at all. This is the common case and a real finding: the daemon falls back to a default or to an included file, which may or may not satisfy your requirement, and the main file records no intent.</li>
+<li>
+<code>ssh-04-effective-auth</code> shows what the daemon enforces. Here <code>permitrootlogin</code> is <code>without-password</code>, the built-in default, which still allows <code>root</code> to log in with a key.</li>
+</ul>
+<p>The two kinds of check also disagree on keyboard-interactive authentication. The main file doesn’t set it, so <code>ssh-02-no-password-auth</code> fails, but the daemon enforces <code>no</code> because an included file on this distribution sets it. Neither result is wrong: one reports what the file records, the other what the daemon does.</p>
+<h3 id="check-the-exit-code">Check the exit code</h3>
+<p><code>inspec exec</code> returns a specific exit code, which is what you use in a pipeline:</p>
+<div class="highlight"><pre tabindex="0" class="highlight" data-language="ruby"><code class="language-bash" data-lang="bash"><span style="display:flex"><span>inspec <span style="color:#007020">exec</span> ssh-baseline
+</span></span><span style="display:flex"><span><span style="color:#007020">echo</span> <span style="color:#bb60d5">$?</span>
+</span></span></code></pre></div>
+<table>
+<thead><tr>
+<th>Exit code</th>
+<th>Meaning</th>
+</tr></thead>
+<tbody>
+<tr>
+<td><code>0</code></td>
+<td>Every control passed</td>
+</tr>
+<tr>
+<td><code>1</code></td>
+<td>Usage or general error</td>
+</tr>
+<tr>
+<td><code>2</code></td>
+<td>Plugin system error</td>
+</tr>
+<tr>
+<td><code>3</code></td>
+<td>A fatal deprecation was encountered</td>
+</tr>
+<tr>
+<td><code>4</code></td>
+<td>A gem dependency failed to load</td>
+</tr>
+<tr>
+<td><code>100</code></td>
+<td>At least one control failed</td>
+</tr>
+<tr>
+<td><code>101</code></td>
+<td>At least one control was skipped, and none failed</td>
+</tr>
+<tr>
+<td><code>130</code></td>
+<td>The run was terminated with Ctrl-C</td>
+</tr>
+<tr>
+<td><code>172</code></td>
+<td>The license wasn’t accepted</td>
+</tr>
+<tr>
+<td><code>173</code></td>
+<td>The license isn’t entitled to run Chef InSpec</td>
+</tr>
+<tr>
+<td><code>174</code></td>
+<td>No license was set</td>
+</tr>
+</tbody>
+</table>
+<p>Treat <code>0</code>, <code>100</code>, and <code>101</code> as assessment outcomes and everything else as a problem with the run itself. A pipeline that only checks for a non-zero exit treats a licensing or plugin failure as if it were a compliance failure, so branch on the specific code.</p>
+<p>A <code>101</code> can mean the profile’s <code>supports</code> didn’t match the target. Running this Linux profile against a macOS machine reports <code>Skipping profile: 'ssh-baseline' on unsupported platform</code> and exits <code>101</code>— which is why the profile you created set <code>supports</code> rather than leaving the default.</p>
+<h3 id="keep-the-results">Keep the results</h3>
+<p>The CLI output is for you. For evidence, write a structured file:</p>
+<div class="highlight"><pre tabindex="0" class="highlight" data-language="ruby"><code class="language-bash" data-lang="bash"><span style="display:flex"><span>inspec <span style="color:#007020">exec</span> ssh-baseline --reporter cli json:results.json
+</span></span></code></pre></div>
+<p>That prints to the terminal and writes <code>results.json</code> at the same time. The JSON includes each control’s ID, its impact as a number, and the status of every test, so you can feed it into a ticketing system or keep it as a dated record. Only one reporter can write to standard output at a time.</p>
+<p>Other formats, including <code>html2</code>, <code>junit2</code>, and <code>yaml</code>, are in the <a href="https://docs.chef.io/inspec/latest/configure/reporters/">reporters reference</a>.</p>
+<h2 id="fix-the-finding-and-reassess">Fix the finding and reassess</h2>
+<p>The file-based failures above are all settings missing from <code>sshd_config</code>. Add them on the target:</p>
+<div class="highlight"><pre tabindex="0" class="highlight" data-language="ruby"><code class="language-text" data-lang="text"><span style="display:flex"><span>PermitRootLogin no
+</span></span><span style="display:flex"><span>KbdInteractiveAuthentication no
+</span></span><span style="display:flex"><span>MaxAuthTries 4
+</span></span></code></pre></div>
+<p>Check the syntax, then reload the daemon so the running configuration matches the file:</p>
+<div class="highlight"><pre tabindex="0" class="highlight" data-language="ruby"><code class="language-bash" data-lang="bash"><span style="display:flex"><span>sudo sshd -t
+</span></span><span style="display:flex"><span>sudo systemctl reload sshd
+</span></span></code></pre></div>
+<p><code>sshd -t</code> prints nothing when the configuration is valid, so run it before every reload.</p>
+<div class="admonition-note">
+<p class="admonition-note-title">Note</p>
+<div class="admonition-note-text">Keep a second session open while you change SSH configuration. If you lock yourself out, an open session is the way back in.</div>
+</div>
+<p>Run the same profile again:</p>
+<div class="highlight"><pre tabindex="0" class="highlight" data-language="ruby"><code class="language-bash" data-lang="bash"><span style="display:flex"><span>inspec <span style="color:#007020">exec</span> ssh-baseline --target ssh://admin@web01.example.com --key-files ~/.ssh/id_rsa --sudo
+</span></span></code></pre></div>
+<div class="highlight"><pre tabindex="0" class="highlight" data-language="ruby"><code class="language-text" data-lang="text"><span style="display:flex"><span>  ✔  ssh-01-no-root-login: Disable direct root login over SSH
+</span></span><span style="display:flex"><span>     ✔  SSHD Configuration PermitRootLogin is expected to cmp == "no"
+</span></span><span style="display:flex"><span>  ✔  ssh-02-no-password-auth: Require key-based authentication
+</span></span><span style="display:flex"><span>     ✔  SSHD Configuration PasswordAuthentication is expected to cmp == "no"
+</span></span><span style="display:flex"><span>     ✔  SSHD Configuration KbdInteractiveAuthentication is expected to cmp == "no"
+</span></span><span style="display:flex"><span>  ✔  ssh-03-limit-attempts: Limit authentication attempts per connection
+</span></span><span style="display:flex"><span>     ✔  SSHD Configuration MaxAuthTries is expected to cmp &lt;= 4
+</span></span><span style="display:flex"><span>  ✔  ssh-04-effective-auth: Confirm the authentication settings the daemon enforces
+</span></span><span style="display:flex"><span>     ✔  Parse Config  permitrootlogin is expected to cmp == "no"
+</span></span><span style="display:flex"><span>     ✔  Parse Config  passwordauthentication is expected to cmp == "no"
+</span></span><span style="display:flex"><span>     ✔  Parse Config  kbdinteractiveauthentication is expected to cmp == "no"
+</span></span><span style="display:flex"><span>Profile Summary: 4 successful controls, 0 control failures, 0 controls skipped
+</span></span><span style="display:flex"><span>Test Summary: 7 successful, 0 failures, 0 skipped
+</span></span><span style="display:flex"><span>exit 0
+</span></span></code></pre></div>
+<div class="admonition-warning">
+<p class="admonition-warning-title">Warning</p>
+<div class="admonition-warning-text">Keep <code>--sudo</code> on the re-run. Without it, the three <code>sshd_config</code> controls report as skipped with <code>Can't read file: /etc/ssh/sshd_config</code>, and <code>ssh-04-effective-auth</code> fails with an empty <code>got:</code> because <code>sshd -T</code> can’t run. That’s not a finding about the host—nothing was assessed.</div>
+</div>
+<p>Running the profile again is what demonstrates the fix worked. The first run found the gap, the second run is the evidence that it’s closed, and both are dated.</p>
+<h3 id="catch-an-override-from-an-included-file">Catch an override from an included file</h3>
+<p><code>ssh-04-effective-auth</code> earns its place when something else changes the configuration. Suppose a provisioning tool leaves <code>/etc/ssh/sshd_config.d/40-legacy-access.conf</code> on the host, containing one line:</p>
+<div class="highlight"><pre tabindex="0" class="highlight" data-language="ruby"><code class="language-text" data-lang="text"><span style="display:flex"><span>PasswordAuthentication yes
+</span></span></code></pre></div>
+<p>The main file still says <code>PasswordAuthentication no</code>, but the daemon reads the included file first and keeps its value. After a reload, the same run reports:</p>
+<div class="highlight"><pre tabindex="0" class="highlight" data-language="ruby"><code class="language-text" data-lang="text"><span style="display:flex"><span>  ✔  ssh-01-no-root-login: Disable direct root login over SSH
+</span></span><span style="display:flex"><span>     ✔  SSHD Configuration PermitRootLogin is expected to cmp == "no"
+</span></span><span style="display:flex"><span>  ✔  ssh-02-no-password-auth: Require key-based authentication
+</span></span><span style="display:flex"><span>     ✔  SSHD Configuration PasswordAuthentication is expected to cmp == "no"
+</span></span><span style="display:flex"><span>     ✔  SSHD Configuration KbdInteractiveAuthentication is expected to cmp == "no"
+</span></span><span style="display:flex"><span>  ✔  ssh-03-limit-attempts: Limit authentication attempts per connection
+</span></span><span style="display:flex"><span>     ✔  SSHD Configuration MaxAuthTries is expected to cmp &lt;= 4
+</span></span><span style="display:flex"><span>  ×  ssh-04-effective-auth: Confirm the authentication settings the daemon enforces (1 failed)
+</span></span><span style="display:flex"><span>     ✔  Parse Config  permitrootlogin is expected to cmp == "no"
+</span></span><span style="display:flex"><span>     ×  Parse Config  passwordauthentication is expected to cmp == "no"
+</span></span><span style="display:flex"><span>     expected: no
+</span></span><span style="display:flex"><span>          got: yes
+</span></span><span style="display:flex"><span>     (compared using `cmp` matcher)
+</span></span><span style="display:flex"><span>     ✔  Parse Config  kbdinteractiveauthentication is expected to cmp == "no"
+</span></span><span style="display:flex"><span>Profile Summary: 3 successful controls, 1 control failure, 0 controls skipped
+</span></span><span style="display:flex"><span>Test Summary: 6 successful, 1 failure, 0 skipped
+</span></span><span style="display:flex"><span>exit 100
+</span></span></code></pre></div>
+<p>Every file-based control passes, and password logins are enabled. Only the check against <code>sshd -T</code> shows the problem. Remove or correct the included file, reload the daemon, and run the profile again.</p>
+<p><code>sshd -T</code> reports the configuration for connections that no <code>Match</code> block applies to. Settings inside a <code>Match</code> block apply only to the connections it matches, so pass the connection details with <code>-C</code> to see them:</p>
+<div class="highlight"><pre tabindex="0" class="highlight" data-language="ruby"><code class="language-bash" data-lang="bash"><span style="display:flex"><span>sudo sshd -T -C <span style="color:#bb60d5">user</span><span style="color:#666">=</span>deploy,host<span style="color:#666">=</span>web01.example.com,addr<span style="color:#666">=</span>192.0.2.10
+</span></span></code></pre></div>
+<p>With a <code>Match User deploy</code> block that sets <code>PasswordAuthentication yes</code>, <code>sshd -T</code> alone reports <code>passwordauthentication no</code>, and the command above reports <code>passwordauthentication yes</code>. To check a <code>Match</code> rule in a control, use the same command with the connection details you need to verify.</p>
+<h2 id="waive-an-exception-youve-accepted">Waive an exception you’ve accepted</h2>
+<p>Some findings are accepted rather than fixed—a documented exception, or a system that can’t be changed yet. Recording that in a waiver file keeps it visible as an exception, instead of hiding it or leaving it in the report as an unexplained failure.</p>
+<p>Take a second host that meets the authentication requirements but runs legacy automation needing six authentication attempts, so <code>ssh-03-limit-attempts</code> fails there and has an approved exception on file.</p>
+<p>Create <code>waivers.yml</code>:</p>
+<div class="highlight"><pre tabindex="0" class="highlight" data-language="ruby"><code class="language-yaml" data-lang="yaml"><span style="display:flex"><span><span style="color:#062873;font-weight:700">ssh-03-limit-attempts</span>:</span></span><span style="display:flex"><span><span style="color:#062873;font-weight:700">justification</span>:<span style="color:#4070a0">"Approved exception CHG-4821; legacy automation requires six attempts."</span></span></span><span style="display:flex"><span><span style="color:#062873;font-weight:700">expiration_date</span>:2027-06-30</span></span><span style="display:flex"><span><span style="color:#062873;font-weight:700">run</span>:<span style="color:#007020;font-weight:700">false</span></span></span></code></pre></div>
+<p>Apply it:</p>
+<div class="highlight"><pre tabindex="0" class="highlight" data-language="ruby"><code class="language-bash" data-lang="bash"><span style="display:flex"><span>inspec <span style="color:#007020">exec</span> ssh-baseline --target ssh://admin@web01.example.com --key-files ~/.ssh/id_rsa --sudo --waiver-file waivers.yml
+</span></span></code></pre></div>
+<div class="highlight"><pre tabindex="0" class="highlight" data-language="ruby"><code class="language-text" data-lang="text"><span style="display:flex"><span>  ✔  ssh-01-no-root-login: Disable direct root login over SSH
+</span></span><span style="display:flex"><span>     ✔  SSHD Configuration PermitRootLogin is expected to cmp == "no"
+</span></span><span style="display:flex"><span>  ✔  ssh-02-no-password-auth: Require key-based authentication
+</span></span><span style="display:flex"><span>     ✔  SSHD Configuration PasswordAuthentication is expected to cmp == "no"
+</span></span><span style="display:flex"><span>     ✔  SSHD Configuration KbdInteractiveAuthentication is expected to cmp == "no"
+</span></span><span style="display:flex"><span>  ↺  ssh-03-limit-attempts: No-op
+</span></span><span style="display:flex"><span>     ↺  Skipped control due to waiver condition: Approved exception CHG-4821; legacy automation requires six attempts.
+</span></span><span style="display:flex"><span>  ✔  ssh-04-effective-auth: Confirm the authentication settings the daemon enforces
+</span></span><span style="display:flex"><span>     ✔  Parse Config  permitrootlogin is expected to cmp == "no"
+</span></span><span style="display:flex"><span>     ✔  Parse Config  passwordauthentication is expected to cmp == "no"
+</span></span><span style="display:flex"><span>     ✔  Parse Config  kbdinteractiveauthentication is expected to cmp == "no"
+</span></span><span style="display:flex"><span>Profile Summary: 3 successful controls, 0 control failures, 1 control skipped
+</span></span><span style="display:flex"><span>Test Summary: 6 successful, 0 failures, 1 skipped
+</span></span><span style="display:flex"><span>exit 101
+</span></span></code></pre></div>
+<p>The control reports as skipped and carries your justification into the report. It’s listed as <code>No-op</code> rather than by its title, because <code>run: false</code> stops the control body from executing at all. Set <code>run</code> to <code>true</code> to keep running the control and collecting its result while still marking it as waived.</p>
+<p>Waivers are one of the strongest reasons to give controls meaningful IDs. A waiver file matches on the control ID and nothing else, so if controls are renumbered later—what was <code>ssh-02</code> becomes <code>ssh-03</code>— a waiver still keyed on the old number silently waives whichever control now holds that ID. The exception is applied to the wrong requirement, and the report still looks orderly.</p>
+<p>The reverse is also silent. If the waiver names an ID that no longer exists, Chef InSpec doesn’t warn you: the waiver simply never applies, the control runs, and an approved exception reappears as a failure. An ID like <code>ssh-03-limit-attempts</code> describes what’s being waived, so the file keeps meaning something as the profile changes.</p>
+<div class="admonition-note">
+<p class="admonition-note-title">Note</p>
+<div class="admonition-note-text">
+<code>expiration_date</code> must be in the future. Once it passes, the waiver stops applying and the control reports as a failure again. That’s the intended behavior—an expired exception is one that needs re-approval— but it does mean a waiver can start failing a pipeline on a date nobody is watching for.</div>
+</div>
+<p>Waivers also accept JSON and CSV. See <a href="https://docs.chef.io/inspec/latest/configure/waivers/">the waivers reference</a>.</p>
+<h2 id="where-to-go-next">Where to go next</h2>
+<p><strong>Run it on a schedule instead of by hand.</strong> Turn on the <a href="https://docs.chef.io/client/latest/features/chef_compliance_phase/">Compliance Phase</a> so Chef Infra Client runs your profile on every node as part of its normal run, or create a <a href="../../../automate/scan_jobs/index.html">scan job</a> in Chef Automate for nodes and cloud accounts. A check you run once answers a question; a check you run on a schedule is what catches configuration drift.</p>
+<p><strong>Collect results centrally.</strong> Point runs at Chef Automate to get <a href="../../../automate/reports/index.html">compliance reporting</a> across your fleet, with history by node, profile, and control.</p>
+<p><strong>Start from a published benchmark instead of your own controls.</strong> Writing your own controls makes sense for organization-specific requirements. For CIS Benchmarks and DISA STIGs, Chef publishes prebuilt audit content— see <a href="../index.html#supported-compliance-standards-and-platforms">supported compliance standards and platforms</a> to find your platform.</p>
+<p><strong>Fix findings with remediation content.</strong> For benchmarks Chef covers, remediation content corrects the configuration behind a failing control. See <a href="../index.html#compliance-remediation">compliance remediation</a>.</p>
+<p><strong>Check technologies beyond the operating system.</strong> Core resources cover much of a host. For cloud accounts, Kubernetes clusters, and container runtimes, see <a href="../custom_compliance_checks/index.html">The Chef Way of custom compliance checks</a>.</p>
+<h2 id="related">Related</h2>
+<ul>
+<li><a href="https://docs.chef.io/inspec/latest/">Chef InSpec documentation</a></li>
+<li><a href="https://docs.chef.io/inspec/latest/resources/">Chef InSpec resources</a></li>
+<li><a href="https://docs.chef.io/inspec/latest/profiles/">Profile structure</a></li>
+<li><a href="https://docs.chef.io/inspec/latest/reference/cli/">Chef InSpec CLI reference</a></li>
+<li><a href="../index.html">Compliance solution overview</a></li>
+</ul>
+</div>
+</div><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; Chef Software, Inc.<br>Licensed under the Creative Commons Attribution 3.0 Unported License.<br>The Chef&trade; Mark and Chef Logo are either registered trademarks/service marks or trademarks/servicemarks of Chef, in the United States and other countries and are used with Chef Inc's permission.<br>We are not affiliated with, endorsed or sponsored by Chef Inc.<br>
+    <a href="https://docs.chef.io/solutions/compliance/ssh_baseline/" class="_attribution-link">https://docs.chef.io/solutions/compliance/ssh_baseline/</a>
+  </p>
+</div>

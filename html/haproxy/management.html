@@ -167,8 +167,22 @@ list of options is :
     condition is false or 2 if an error is encountered.
 
   -d : enable debug mode. This disables daemon mode, forces the process to stay
-    in foreground and to show incoming and outgoing events. It must never be
-    used in an init script.
+    in foreground and to show incoming and outgoing events. It also forcefully
+    enables "set-dumpable" in order to produce core dumps on crashes. This is
+    essentially meant to be used by developers. It must never be used in an
+    init script.
+
+  -dA[file] : dump an archive of all dependencies detected at boot time in the
+    designated file in tar format, immediately after the configuration is done
+    loading. This is equivalent to "set-dumpable libs", but instead of keeping
+    the libs in memory, it dumps them into a file. This may be used after a
+    core dump, in order to provide all necessary libraries to developers to
+    permit them to exploit the core. This may not be available on all operating
+    systems. It is highly recommended to use this with the regular
+    configuration files, and optionally with "-c" when used manually, to make
+    haproxy immediately exit after the dump, without starting. Example:
+
+       $ haproxy -dA/tmp/libs.tar -c -f /etc/haproxy/haproxy.cfg
 
   -dC[key] : dump the configuration file. It is performed after the lines are
     tokenized, so comments are stripped and indenting is forced. If a non-zero
@@ -180,8 +194,18 @@ list of options is :
     key. Please also see the CLI's "<a href="#set%20anon">set anon</a>" command.
 
   -dD : enable diagnostic mode. This mode will output extra warnings about
-    suspicious configuration statements. This will never prevent startup even in
-    "zero-warning" mode nor change the exit status code.
+    suspicious configuration statements. Some outputs will prevent startup
+    in "zero-warning" mode.
+
+    Please note that such diagnostics are essentially meant to raise
+    awareness of humans about some potential latent problems which might
+    be totally intentional, and are subject to change including within a
+    stable branch as well as between machines running the exact same
+    configurations. As such they *will* regularly report valid statements
+    as suspicious, and should only be used combined with "-c" to perform
+    a more in-depth diagnostic. Their result should never be used to
+    prevent a service from starting (what happens when combined with
+    "zero-warning" or "-dW").
 
   -dF : disable data fast-forward. It is a mechanism to optimize the data
     forwarding by passing data directly from a side to the other one without
@@ -195,6 +219,10 @@ list of options is :
     This option was made available because many bogus implementations of
     getaddrinfo() exist on various systems and cause anomalies that are
     difficult to troubleshoot.
+
+  -dH[&lt;class&gt;[,...]] : dump HTTP specific settings. It can be used to dump HTTP
+   hardening profiles using "-dHharden", all HTTP information using "-dHall",
+   or help about other HTTP specific information using "-dHhelp".
 
   -dI : enable the insecure fork. This is the equivalent of the
     "insecure-fork-wanted" in the global section. It can be useful when running
@@ -1285,6 +1313,16 @@ Here is the list of static fields using the proxy statistics domain:
       since the worker process started
  112. proto [L...]: protocol
  113. priv_idle_cur [...S]: current number of private idle connections
+ 114. reqbin [LFBS]: total number of request bytes received since the worker
+      process started
+ 115. reqbout [LFBS]: total number of request bytes sent since the worker
+      process started
+ 116. resbin [LFBS]: total number of response bytes received since the worker
+      process started
+ 117. resbout [LFBS]: total number of response bytes sent since the worker
+      process started
+ 118. cache_hint_hits [.FB.]: cumulative number of cache hits having served
+      early hints
 
 For all other statistics domains, the presence or the order of the fields are
 not guaranteed. In this case, the header line should always be used to parse
@@ -1570,19 +1608,33 @@ a payload, it needs to end with an empty line.
 
 The payload pattern can be customized in order to change the way the payload
 ends. In order to end a payload with something else than an empty line, a
-customized pattern can be set between '&lt;&lt;' and '\n'. Only 7 characters can be
-used in addiction to '&lt;&lt;', otherwise this won't be considered a payload.
-For example, to use a PEM file that contains empty lines and comments:
+customized pattern can be set between '&lt;&lt;' and '\n'. Up to 64 characters can be
+used in addition to '&lt;&lt;', otherwise this won't be considered a payload. It
+should be enough to use random payload patterns. For example, to use a PEM file
+that contains empty lines and comments:
 
   # echo -e "set ssl cert common.pem &lt;&lt;%EOF%\n$(cat common.pem)\n%EOF%\n" | \
   socat /var/run/haproxy.stat -
 
-Limitations do exist: the length of the whole buffer passed to the CLI must
-not be greater than tune.bfsize and the pattern "&lt;&lt;" must not be glued to the
-last word of the line.
+Limitations do exist: The pattern "&lt;&lt;" must not be glued to the last word of the
+line. The length of a command line must not be greater than tune.bufsize,
+including the pattern starting the payload, but excluding the payload
+itself. The payload size is limited to 128KB by default. This can be changed by
+setting "tune.cli.max-payload-size" global parameter, with some cautions. Note
+the pattern marking the end of the payload is part of this limit.
 
 When entering a payload while in interactive mode, the prompt will change from
 "&gt; " to "+ ".
+
+Most commands should run rapidly before reporting their final status. Some
+commands though may take longer to wait for external events. By default, the
+handler is interrupted as soon as the CLI client disconnects which is the
+safest behavior. However, this causes issues with utilities such as 'socat'
+which close their output channel only, as haproxy is unable to differentiate
+between a full and a partial close. These commands may support an extra
+argument to run in the so-called uninterruptible execution mode. To prevent
+excessive usage, the number of concurrent uninterruptible jobs is fixed to a
+low value and extra requests will be rejected with an error.
 
 It is important to understand that when multiple haproxy processes are started
 on the same sockets, any process may pick up the request and will output its
@@ -1618,6 +1670,23 @@ See also "<a href="#set%20ssl%20cert">set ssl cert</a>" and "<a href="#commit%20
 <pre class="text">Abort and destroy a temporary CRL file update transaction.
 
 See also "<a href="#set%20ssl%20crl-file">set ssl crl-file</a>" and "<a href="#commit%20ssl%20crl-file">commit ssl crl-file</a>".
+</pre>
+<div class="keyword" id="acme challenge_ready">
+<b>acme challenge_ready</b> <span>&lt;certificate&gt;</span> domain <span>&lt;domain&gt;</span>
+</div>
+<pre class="text">Acknowledge deployment of one authorization for a certificate configured
+with "challenge-ready cli". The domain is an exact identifier: "example.com"
+selects the non-wildcard authorization, while "*.example.com" selects only
+the wildcard authorization.
+
+For dns-01, publish the required TXT value before acknowledging it. When
+both authorizations are pending, preserve both values in the same
+"_acme-challenge.example.com" TXT RRset and acknowledge each separately.
+The response reports the number still awaiting acknowledgement. Configured
+delays and DNS pre-checks still apply after the final acknowledgement.
+
+Available on the master CLI and stats socket at admin level. Quote the
+command when passing it through a shell to prevent pathname expansion.
 </pre>
 <div class="keyword" id="acme renew">
 <b>acme renew</b> <span>&lt;certificate&gt;</span>
@@ -1658,6 +1727,30 @@ operation is performed on them. They may however be consulted using the
 "show acl @&lt;ver&gt;" command, and cleared using a "clear acl @&lt;ver&gt;" command.
 This command cannot be used if the reference &lt;acl&gt; is a name also used with
 a map. In this case, the "<a href="#add%20map">add map</a>" command must be used instead.
+</pre>
+<div class="keyword" id="add backend">
+<b>add backend</b> <span>&lt;name&gt;</span> from <span>&lt;defproxy&gt;</span> <span>[mode &lt;mode&gt;]</span> <span>[guid &lt;guid&gt;]</span>
+</div>
+<pre class="text">Instantiate a new backend proxy with the name &lt;name&gt;.
+
+Only TCP or HTTP proxies can be created. All of the settings are inherited
+from &lt;defproxy&gt; default proxy instance. By default, it is mandatory to
+specify the backend mode via the argument of the same name, unless &lt;defproxy&gt;
+already defines it explicitly. It is also possible to use an optional GUID
+argument if wanted.
+
+Servers can be added via the command "<a href="#add%20server">add server</a>". The backend is initialized
+in the unpublished state. Once considered ready for traffic, use "publish
+backend" to expose the newly created instance.
+
+All named default proxies can be used, given that they validate the same
+inheritance rules applied during configuration parsing. There is some
+exceptions though, for example when the mode is neither TCP nor HTTP. The
+available default proxy instances can be listed via the "<a href="#show%20defaults">show defaults</a>"
+additional command.
+
+This command is restricted and can only be issued on sockets configured for
+level "admin".
 </pre>
 <div class="keyword" id="add map">
 <b>add map</b> <span>[@&lt;ver&gt;]</span> <span>&lt;map&gt;</span> <span>&lt;key&gt;</span> <span>&lt;value&gt;</span>
@@ -1701,8 +1794,12 @@ The &lt;server&gt; name must not be already used in the backend. A special
 restriction is put on the backend which must used a dynamic load-balancing
 algorithm. A subset of keywords from the server config file statement can be
 used to configure the server behavior (see "<a href="#add%20server%20help">add server help</a>" to list them).
-Also note that no settings will be reused from an hypothetical
-'default-server' statement in the same backend.
+
+By default, 'default-server' is ignored by a dynamically created server.
+However, it is possible to use the 'from' server positional keyword to
+explicitely preset the settings of the newly created server from another
+server or a default-server instance, either named or unnamed. The additional
+command "<a href="#show%20default-server">show default-server</a>" lists the available entries.
 
 Currently a dynamic server is statically initialized with the "none"
 init-addr method. This means that no resolution will be undertaken if a FQDN
@@ -1784,7 +1881,8 @@ with the "name" keyword.
 
 Necessitates an OpenSSL version that supports ECH, and HAProxy must be
 compiled with USE_ECH=1. This command is only supported on a CLI connection
-running in experimental mode (see "experimental-mode on").
+running in experimental mode (see "experimental-mode on"). Not available
+when HAProxy is built with AWS-LC.
 
 See also "<a href="#show%20ssl%20ech">show ssl ech</a>" and "ech" in the Section 5.1 of the configuration
 manual.
@@ -1816,6 +1914,32 @@ only be issued on sockets configured for levels "<a href="#operator">operator</a
 <pre class="text">Clear all statistics counters in each proxy (frontend &amp; backend) and in each
 server. This has the same effect as restarting. This command is restricted
 and can only be issued on sockets configured for level "admin".
+</pre>
+<div class="keyword" id="clear counters server">
+<b>clear counters server</b> <span>&lt;backend&gt;</span>/<span>&lt;server&gt;</span> <span>[force]</span>
+</div>
+<pre class="text">Reset the statistics counters of a single server. This command is useful when
+a server slot is being reused to represent a different logical entity (e.g.
+a different Kubernetes pod occupying the same slot after a rename via
+"set server &lt;b&gt;/&lt;s&gt; name") and per-entity counter attribution is required.
+It behaves like "<a href="#clear%20counters%20all">clear counters all</a>" but scoped to one server rather than the
+whole process.
+
+The reset covers both accumulated counters (bytes, sessions, requests,
+errors, response codes) and max values, as well as the extra counters
+registered by modules (e.g. mux stats) for that server. As for the plain
+"<a href="#clear%20counters">clear counters</a>", only clearable modules are reset. It does not affect the
+server's runtime state (address, weight, admin state) or health checks.
+
+When the server's counters are stored in a shared-memory stats file (see
+"shm-stats-file"), clearing them breaks the monotonicity that monitoring
+tools consuming the shared stats rely on, and the reset is visible to every
+process attached to the same object. For this reason the command refuses to
+clear such a server unless the "force" keyword is appended.
+
+Because it clears accumulated counters, this command is restricted and can
+only be issued on sockets configured for level "admin", like "clear counters
+all".
 </pre>
 <div class="keyword" id="clear acl">
 <b>clear acl</b> <span>[@&lt;ver&gt;]</span> <span>&lt;acl&gt;</span>
@@ -2056,6 +2180,30 @@ this command delete only the listed reference. The reference can be found with
 listing the content of the acl. Note that if the reference &lt;acl&gt; is a name and
 is shared with a map, the entry will be also deleted in the map.
 </pre>
+<div class="keyword" id="del backend">
+<b>del backend</b> <span>&lt;name&gt;</span>
+</div>
+<pre class="text">Removes the backend proxy with the name &lt;name&gt;.
+
+This operation is only possible for TCP or HTTP proxies. To succeed, the
+backend instance must have been first unpublished. Also, all of its servers
+must first be removed (via "<a href="#del%20server">del server</a>" CLI). Finally, no stream must still
+be attached to the backend instance.
+
+There is additional restrictions which prevent backend removal. First, a
+backend cannot be removed if it is explicitly referenced by config elements,
+for example via a use_backend rule or in sample expressions. Some proxies
+options are also incompatible with runtime deletion. Currently, a backend
+cannot be removed if there is a stick-table declared in it. Finally, it is
+impossible for now to remove a backend if QUIC servers were present in it.
+
+It can be useful to use "wait be-removable" prior to this command to check
+for the aforementioned requisites. This also provides a method to wait for
+the final closure of the streams attached to the target backend.
+
+This command is restricted and can only be issued on sockets configured for
+level "admin".
+</pre>
 <div class="keyword" id="del map">
 <b>del map</b> <span>&lt;map&gt;</span> <span>[&lt;key&gt;|#&lt;ref&gt;]</span>
 </div>
@@ -2098,8 +2246,8 @@ entry in the frontends. If a certificate is used several time in a crt-list,
 you will need to provide which line you want to delete. To display the line
 numbers, use "show ssl crt-list -n &lt;crtlist&gt;".
 </pre>
-<div class="keyword" id="det ssl ech">
-<b>det ssl ech</b> <span>&lt;bind&gt;</span>
+<div class="keyword" id="del ssl ech">
+<b>del ssl ech</b> <span>&lt;bind&gt;</span>
 </div>
 <pre class="text">Delete the ECH keys of a bind line.
 
@@ -2109,7 +2257,8 @@ with the "name" keyword.
 
 Necessitates an OpenSSL version that supports ECH, and HAProxy must be
 compiled with USE_ECH=1. This command is only supported on a CLI connection
-running in experimental mode (see "experimental-mode on").
+running in experimental mode (see "experimental-mode on"). Not available
+when HAProxy is built with AWS-LC.
 
 See also "<a href="#show%20ssl%20ech">show ssl ech</a>", "<a href="#add%20ssl%20ech">add ssl ech</a>" and "ech" in the Section 5.1 of the
 configuration manual.
@@ -2143,6 +2292,13 @@ possible to speed up their termination using "<a href="#shutdown%20sessions%20se
 is highly recommended to use "wait srv-removable" before "<a href="#del%20server">del server</a>" to
 ensure that all active or idle connections are closed and that the command
 succeeds.
+
+When the command succeeds, the server has been removed from all its attach
+points and becomes invisible to any CLI interactions. Its name and GUID can
+be reused immediately when creating new instances. The deleted instance may
+still be preserved some time in the process memory for internal management
+only until it is finally freed. In this state the server is guaranteed to
+never handle any outside traffic anymore.
 </pre>
 <div class="keyword" id="disable agent">
 <b>disable agent</b> <span>&lt;backend&gt;</span>/<span>&lt;server&gt;</span>
@@ -2416,10 +2572,20 @@ It's only meant for debugging. The httpclient is able to resolve a server
 name in the URL using the "default" resolvers section, which is populated
 with the DNS servers of your /etc/resolv.conf by default. However it won't be
 able to resolve an host from /etc/hosts if you don't use a local dns daemon
-which can resolve those.
+which can resolve those. If an internal error occurs (e.g. connection failure,
+timeout, etc.), the status code will be set to 0.
 
 The --htx option allow to use the haproxy internal htx representation using
 the htx_dump() function, mainly used for debugging.
+</pre>
+<div class="keyword" id="kill">
+<b>kill</b> <span>&lt;target&gt;</span>
+</div>
+<pre class="text">Interrupts execution of currently running CLI commands. The mandatory
+argument acts as a filter on which jobs to stop. Only the value "unintr" is
+supported, which selects commands running as an uninterruptible job.
+
+This command requires level "admin".
 </pre>
 <div class="keyword" id="new ssl ca-file">
 <b>new ssl ca-file</b> <span>&lt;cafile&gt;</span>
@@ -2493,6 +2659,41 @@ The prompt mode is more suited to human users, the interactive mode to
 advanced scripts, and the non-interactive mode (default) to basic scripts.
 Note that the non-interactive mode is not available for the master socket.
 </pre>
+<div class="keyword" id="publish backend">
+<b>publish backend</b> <span>&lt;backend&gt;</span>
+</div>
+<pre class="text">Activates content switching to a backend instance. This is the reverse
+operation of "<a href="#unpublish%20backend">unpublish backend</a>" command. This command is restricted and can
+only be issued on sockets configured for levels "<a href="#operator">operator</a>" or "admin".
+</pre>
+<div class="keyword" id="purge backend">
+<b>purge backend</b> <span>&lt;backend&gt;</span>
+</div>
+<pre class="text">This is an alternative command to "<a href="#del%20backend">del backend</a>". Its main difference is that
+if the backend cannot be immediately removed due to remaining connections, it
+is flagged for background deletion instead of rejecting the command. This
+requires that all remaining servers in it are already removed or at least
+also flagged for background deletion (see "<a href="#purge%20all%20servers">purge all servers</a>"). A scheduled
+backend deletion is cancelled if publish/unpublish operations are performed
+again on it.
+</pre>
+<div class="keyword" id="purge all servers">
+<b>purge all servers</b> <span>&lt;backend&gt;</span>
+</div>
+<pre class="text">Removes or schedules deletion of all servers in a target backend. This is
+equivalent to using "<a href="#purge%20server">purge server</a>" on each entry. If a server cannot be
+removed due to configuration limitation, it is skipped.
+</pre>
+<div class="keyword" id="purge server">
+<b>purge server</b> <span>&lt;backend&gt;</span>/<span>&lt;server&gt;</span>
+</div>
+<pre class="text">This is an alternative command to "<a href="#del%20server">del server</a>". Its main difference is that
+if the server cannot be immediately removed due to remaining active or idle
+connections, the server is flagged for background deletion instead of
+rejecting the command. To succeed, this also automatically puts the server
+into maintenance if needed. A scheduled deletion is cancelled if the server
+state is explicitly reset, even if still in maintenance mode.
+</pre>
 <div class="keyword" id="quit"><b>quit</b></div>
 <pre class="text">Close the connection when in interactive mode.
 </pre>
@@ -2526,6 +2727,21 @@ This will break the existing sessions.
 <pre class="text">This sets the global anonymizing key to &lt;key&gt;, which must be a 32-bit
 integer between 0 and 4294967295 (0 disables the global key). This command
 requires admin privilege.
+</pre>
+<div class="keyword" id="set http-hardening">
+<b>set http-hardening</b> <span>&lt;name&gt;</span> <span>{ &lt;option&gt; | &lt;number&gt; }</span> <span>{ on | off }</span>
+</div>
+<pre class="text">Enables or disables the hardening option &lt;option&gt; in the http-hardening
+profile &lt;name&gt;, which may be "untrusted" and "trusted" even if not declared.
+Alternately, the option may be designated by its &lt;number&gt; which corresponds
+to the one reported by "<a href="#show%20http-hardening">show http-hardening</a>". The special option "all"
+changes all options at once, which may be used to quickly relax or restore
+everything in an emergency. The change applies to all connections and servers
+using this profile and is not persistent: it is lost on reload, so the
+configuration must be updated as well. The profile being only updated while
+all threads are isolated, this command may momentarily delay processing. This
+command requires the admin level. See also "<a href="#show%20http-hardening">show http-hardening</a>" and section
+12.10 of the configuration manual.
 </pre>
 <div class="keyword" id="set map">
 <b>set map</b> <span>&lt;map&gt;</span> <span>[&lt;key&gt;|#&lt;ref&gt;]</span> <span>&lt;value&gt;</span>
@@ -2562,17 +2778,27 @@ the current number of connections, new connections acceptation will be
 delayed until the threshold is reached. A value of zero restores the initial
 setting.
 </pre>
-<div class="keyword" id="set profiling">
-<b>set profiling</b> <span>{ tasks | memory }</span> <span>{ auto | on | off }</span>
+<div class="keyword" id="set profiling memory">
+<b>set profiling memory</b> <span>{ on | off }</span>
 </div>
-<pre class="text">Enables or disables CPU or memory profiling for the indicated subsystem. This
-is equivalent to setting or clearing the "profiling" settings in the "global"
-section of the configuration file. Please also see "<a href="#show%20profiling">show profiling</a>". Note
-that manually setting the tasks profiling to "on" automatically resets the
-scheduler statistics, thus allows to check activity over a given interval.
-The memory profiling is limited to certain operating systems (known to work
-on the linux-glibc target), and requires USE_MEMORY_PROFILING to be set at
-compile time.
+<div class="keyword" id="set profiling tasks">
+<b>set profiling tasks</b> <span>{ auto | on | off | lock | no-lock | memory | no-memory }</span>
+</div>
+<pre class="text">  Enables or disables CPU or memory profiling for the indicated subsystem. This
+  is equivalent to setting or clearing the "profiling" settings in the "global"
+  section of the configuration file. Please also see "<a href="#show%20profiling">show profiling</a>". Note
+  that manually setting the tasks profiling to "on" automatically resets the
+  scheduler statistics, thus allows to check activity over a given interval.
+  The memory profiling is limited to certain operating systems (known to work
+  on the linux-glibc target), and requires USE_MEMORY_PROFILING to be set at
+  compile time.
+
+. For tasks profiling, it is possible to enable or disable the collection of
+  per-task lock and memory timings at runtime, but the change is only taken
+  into account next time the profiler switches from off/auto to on (either
+  automatically or manually). Thus when using "no-lock" to disable per-task
+  lock profiling and save CPU cycles, it is recommended to flip the task
+  profiling off then on to commit the change.
 </pre>
 <div class="keyword" id="set rate-limit connections global">
 <b>set rate-limit connections global</b> <span>&lt;value&gt;</span>
@@ -2693,6 +2919,48 @@ changed.
 This command is deprecated, create a new server dynamically with or without
 SSL instead, using the "<a href="#add%20server">add server</a>" command.
 </pre>
+<div class="keyword" id="set server">
+<b>set server</b> <span>&lt;backend&gt;</span>/<span>&lt;server&gt;</span> name <span>&lt;newname&gt;</span>
+</div>
+<pre class="text">Change the name of a server at runtime.
+
+Two preconditions are enforced:
+  - the server must be administratively in maintenance mode (set first
+    via "set server &lt;b&gt;/&lt;s&gt; state maint" or "disable server &lt;b&gt;/&lt;s&gt;");
+  - the server's name must not be statically referenced by a
+    "use-server" rule, a "track" directive, or a sample-fetch argument
+    of type ARGT_SRV. Such references are recorded at configuration
+    load time and renaming the target would leave the running state
+    inconsistent with the configuration text.
+
+Like "<a href="#add%20server">add server</a>" and "<a href="#del%20server">del server</a>", this command is not gated by a
+per-backend opt-in directive: availability is determined entirely by
+the server's runtime properties.
+
+The new name must be syntactically valid (non-empty, must pass
+invalid_char(), i.e. only [A-Za-z0-9_:.-]) and must be unique among
+all servers in the backend. The change is effective immediately for
+all runtime operations, stats, and logs, but is not persisted to the
+configuration file and will be lost on reload. Some features that
+rely on static server names (such as stick-tables or external
+monitoring) may not recognize the new name until restart.
+
+A successful rename publishes an EVENT_HDL_SUB_SERVER_NAME event
+carrying the old and new names, which Lua scripts and other event
+consumers can subscribe to.
+
+There is no strict requirement that no sessions are active before
+renaming. However, if there are active sessions, log entries for
+those sessions may use either the old or new name, depending on when
+the rename occurs relative to logging. This may result in split or
+inconsistent logs for in-flight requests. If strict log consistency
+is required, it is the user's responsibility to ensure all sessions
+have finished before renaming (e.g. by draining via maintenance mode
+and waiting for all connections to close).
+</pre>
+<div class="separator"> <span class="label label-success">Example:</span> <pre class="prettyprint">
+<code>set server myapp/s1 name blue
+</code></pre> </div>
 <div class="keyword" id="set severity-output">
 <b>set severity-output</b> <span>[ none | number | string ]</span>
 </div>
@@ -2786,7 +3054,8 @@ with the "name" keyword.
 
 Necessitates an OpenSSL version that supports ECH, and HAProxy must be
 compiled with USE_ECH=1. This command is only supported on a CLI connection
-running in experimental mode (see "experimental-mode on").
+running in experimental mode (see "experimental-mode on"). Not available
+when HAProxy is built with AWS-LC.
 
 See also "<a href="#show%20ssl%20ech">show ssl ech</a>", "<a href="#add%20ssl%20ech">add ssl ech</a>" and "ech" in the Section 5.1 of the
 configuration manual.
@@ -2935,6 +3204,15 @@ Permission denied
 increased. It also drops expert and experimental mode. See also "show cli
 level".
 </pre>
+<div class="keyword" id="unpublish backend">
+<b>unpublish backend</b> <span>&lt;backend&gt;</span>
+</div>
+<pre class="text">Marks the backend as unqualified for future traffic selection. In effect,
+use_backend / default_backend rules which reference it are ignored and the
+next content switching rules are evaluated. Contrary to disabled backends,
+servers health checks remain active. This command is restricted and can only
+be issued on sockets configured for levels "<a href="#operator">operator</a>" or "admin".
+</pre>
 <div class="keyword" id="user"><b>user</b></div>
 <pre class="text">Decrease the CLI level of the current CLI session to user. It can't be
 increased. It also drops expert and experimental mode. See also "show cli
@@ -2999,6 +3277,18 @@ $ echo 'show cache' | socat stdio /tmp/sock1
 5. number of blocks used for the object
 6. number of transactions using the entry
 7. expiration time, can be negative if already expired
+</pre>
+<div class="keyword" id="show default-server">
+<b>show default-server</b> <span>[&lt;backend&gt;]</span>
+</div>
+<pre class="text">Dump the list of default-server instances still present in a backend after
+configuration parsing. These instances can be referenced via the server
+keyword from during "<a href="#add%20server">add server</a>".
+</pre>
+<div class="keyword" id="show defaults"><b>show defaults</b></div>
+<pre class="text">Dump the list of named defaults proxies instances still present after
+configuration parsing. These instances can be reused with "<a href="#add%20backend">add backend</a>"
+command to serve as configuration for the newly created proxy.
 </pre>
 <div class="keyword" id="show dev"><b>show dev</b></div>
 <pre class="text">This command is meant to centralize some information that HAProxy developers
@@ -3112,54 +3402,151 @@ error was at byte 23. This is the slash ('/') in header name
 "header/bizarre", which is not a valid HTTP character for a header name.
 </code></pre> </div>
 <div class="keyword" id="show events">
-<b>show events</b> <span>[&lt;sink&gt;]</span> <span>[-w]</span> <span>[-n]</span> <span>[-0]</span>
+<b>show events</b> <span>[-[wun0rs]*]</span> <span>[&lt;sink&gt;]</span>
 </div>
-<pre class="text">With no option, this lists all known event sinks and their types. With an
-option, it will dump all available events in the designated sink if it is of
-type buffer. If option "-w" is passed after the sink name, then once the end
-of the buffer is reached, the command will wait for new events and display
-them. It is possible to stop the operation by entering any input (which will
-be discarded) or by closing the session. Finally, option "-n" is used to
-directly seek to the end of the buffer, which is often convenient when
-combined with "-w" to only report new events. For convenience, "-wn" or "-nw"
-may be used to enable both options at once. By default, all events are
-delimited by a line feed character ('\n' or 10 or 0x0A). It is possible to
-change this to the NUL character ('\0' or 0) by passing the "-0" argument.
+<pre class="text">With no option, this lists all known event sinks and their types. Arguments
+not starting with "-" are taken for a sink name, whose events will be dumped
+if it is of type buffer. The command also supports a variety of options
+beginning with "-", and optionally grouped together behind the same "-":
+
+  -0  by default, all events are delimited on output by a line feed character
+      ('\n' or 10 or 0x0A). Option "-0" changes this delimiter to the NUL
+      character ('\0' or 0), which might be more convenient for external
+      tools.
+
+  -h  show the help message.
+
+  -n  directly seeks to the end of the buffer, which is generally combined
+      with "-w" to only report new events (like "tail -f").
+
+  -r  undoes "-s", i.e. switches the output to raw mode in case it was
+      already in sanitized mode (via a previous option). This is recommended
+      for tools that want to be future-proof in case the default format
+      eventually changes.
+
+  -s  sanitizes the output, so that binary contents resulting from captured
+      or decoded data do not alter the terminal's rendering. Whitespace
+      characters (spaces and tabs) are replaced with a space so that each
+      record stays on a single line, and the other control characters (0x00
+      to 0x1F and 0x7F) as well as non-ASCII chars (0x80 and above) are
+      replaced with a '?'. The output length is preserved. This way, dumping
+      a ring cannot inject ANSI escape sequences nor writing direction codes
+      into the operator's terminal, which is useful when dumping to a
+      terminal, or to a program whose input must not be interpreted as
+      special (e.g. monitoring scripts whose output is copied verbatim into
+      reports).
+
+  -w  once the end of the buffer is reached, the command will wait for new
+      events and display them. It is possible to stop the operation by
+      entering any input (which will be discarded) or by closing the session.
+      Note that using "echo show events -w | socat ..." does close the input
+      and interrupt the dump; see '-u' option instead in this case.
+
+  -u  executes the command as an uninterruptible job. This is useful when
+      using utilities such as 'socat' to continue running after a half-close
+      of the CLI input. The command will still be stopped in this case if a
+      send error occurs while dumping new events or if no events are detected
+      after a delay based on the configured stats timeout.
 </pre>
+<div class="separator"> <span class="label label-success">Example :</span> <pre class="prettyprint">
+<code>$ echo "show events -u buf0" | socat -t10 - /var/run/haproxy.sock
+</code></pre> </div>
 <div class="keyword" id="show fd">
-<b>show fd</b> <span>[-!plcfbsd]</span>* <span>[&lt;fd&gt;]</span>
+<b>show fd</b> <span>[-!plcfbs]</span>* <span>[[&lt;tgid&gt;]/[&lt;fd&gt;] | &lt;fd&gt;]</span>
 </div>
 <pre class="text">Dump the list of either all open file descriptors or just the one number &lt;fd&gt;
-if specified. A set of flags may optionally be passed to restrict the dump
-only to certain FD types or to omit certain FD types. When '-' or '!' are
-encountered, the selection is inverted for the following characters in the
-same argument. The inversion is reset before each argument word delimited by
-white spaces. Selectable FD types include 'p' for pipes, 'l' for listeners,
-'c' for connections (any type), 'f' for frontend connections, 'b' for backend
-connections (any type), 's' for connections to servers, 'd' for connections
-to the "dispatch" address or the backend's transparent address. With this,
-'b' is a shortcut for 'sd' and 'c' for 'fb' or 'fsd'. 'c!f' is equivalent to
-'b' ("any connections except frontend connections" are indeed backend
-connections). This is only aimed at developers who need to observe internal
-states in order to debug complex issues such as abnormal CPU usages. One fd
-is reported per lines, and for each of them, its state in the poller using
-upper case letters for enabled flags and lower case for disabled flags, using
-"P" for "polled", "R" for "ready", "A" for "active", the events status using
-"H" for "hangup", "E" for "error", "O" for "output", "P" for "priority" and
-"I" for "input", a few other flags like "N" for "<a href="#new">new</a>" (just added into the fd
-cache), "U" for "updated" (received an update in the fd cache), "L" for
-"linger_risk", "C" for "cloned", then the cached entry position, the pointer
-to the internal owner, the pointer to the I/O callback and its name when
-known. When the owner is a connection, the connection flags, and the target
-are reported (frontend, proxy or server). When the owner is a listener, the
-listener's state and its frontend are reported. There is no point in using
-this command without a good knowledge of the internals. It's worth noting
-that the output format may evolve over time so this output must not be parsed
-by tools designed to be durable. Some internal structure states may look
-suspicious to the function listing them, in this case the output line will be
-suffixed with an exclamation mark ('!'). This may help find a starting point
-when trying to diagnose an incident.
+if specified. The form "&lt;tgid&gt;/&lt;fd&gt;" is also accepted, where either side may
+be empty as a wildcard ("/&lt;fd&gt;" for fd &lt;fd&gt; across thread groups, "&lt;tgid&gt;/"
+for all fds of &lt;tgid&gt;). The &lt;tgid&gt; is currently parsed but ignored, pending
+future support for per-thread-group fd tables. A set of flags may optionally
+be passed to restrict the dump only to certain FD types or to omit certain FD
+types. When '-' or '!' are encountered, the selection is inverted for the
+following characters in the same argument. The inversion is reset before each
+argument word delimited by white spaces. Selectable FD types include 'p' for
+pipes, 'l' for listeners, 'c' for connections (any type, shortcut for 'fb'),
+'f' for frontend connections, 'b' or 's' for backend connections to servers.
+'c!f' is equivalent to 'b' ("any connections except frontend connections" are
+indeed backend connections). This is only aimed at developers who need to
+observe internal states in order to debug complex issues such as abnormal CPU
+usages. One fd is reported per lines, and for each of them, its state in the
+poller using upper case letters for enabled flags and lower case for disabled
+flags, using "P" for "polled", "R" for "ready", "A" for "active", the events
+status using "H" for "hangup", "E" for "error", "O" for "output", "P" for
+"priority" and "I" for "input", a few other flags like "N" for "<a href="#new">new</a>" (just
+added into the fd cache), "U" for "updated" (received an update in the fd
+cache), "L" for "linger_risk", "C" for "cloned", then the cached entry
+position, the pointer to the internal owner, the pointer to the I/O callback
+its name when known. When the owner is a connection, the connection and
+flags, and the target are reported (frontend, proxy or server). When the
+owner is a listener, the listener's state and its frontend are reported.
+There is no point in using this command without a good knowledge of the
+internals. It's worth noting that the output format may evolve over time so
+this output must not be parsed by tools designed to be durable. Some internal
+structure states may look suspicious to the function listing them, in this
+case the output line will be suffixed with an exclamation mark ('!'). This
+may help find a starting point when trying to diagnose an incident.
 </pre>
+<div class="keyword" id="show filter classes">
+<b>show filter classes</b> <span>[global|request|response]</span>
+</div>
+<pre class="text">Dump the list of the registered filter classes in the requested evaluation
+order. Without argument, the global, request and response orders are dumped,
+one per line. The classes are separated by "&gt;" characters and are dumped in
+their evaluation order. The global order is used for the side-independent
+filter operations (configuration checks, initialization and destruction),
+while the request and response orders define the order in which the filters
+are evaluated on the corresponding channel. See <a href="#9">section 9</a> of the
+configuration manual for details about the filter classes and their
+declaration modes.
+</pre>
+<div class="keyword" id="show filter instance">
+<b>show filter instance</b> <span>&lt;px&gt;</span> <span>&lt;class&gt;</span><span>[/&lt;id&gt;]</span>
+</div>
+<pre class="text">Dump the configuration of the filter instance &lt;class&gt;[/&lt;id&gt;] attached to the
+proxy &lt;px&gt;, which may be a regular proxy or a named defaults section. The
+output reports the filter class, the instance id, its state (enabled or
+disabled, implicit or inherited), the sides its class is placed on, the
+location of its declaration and its raw arguments. An error is reported if
+the instance does not exist, or if no id is given while several instances of
+the class exist in the proxy. Only filter instances are reported; filters
+declared with the legacy "filter" directive are not listed.
+</pre>
+<div class="keyword" id="show filter instances">
+<b>show filter instances</b> <span>&lt;px&gt;</span> <span>[global|request|response]</span>
+</div>
+<pre class="text">Dump the filter instances attached to the proxy &lt;px&gt; in the requested
+evaluation order. Without argument, one line is dumped for each of the
+global, request and response orders. The instances are separated by "&gt;"
+characters and the "&lt;none&gt;" string is printed for an empty order. Only
+filter instances are reported: in legacy mode, the filters declared with the
+"filter" directive are not listed. Only filters implicitly declared by other
+directives, which are mirrored as filter instances, may then appear. See
+<a href="#9">section 9</a> of the configuration manual for details about the filters
+declaration modes.
+</pre>
+<div class="keyword" id="show http-hardening">
+<b>show http-hardening</b> <span>[&lt;name&gt;]</span>
+</div>
+<pre class="text">Without argument, lists the names of all known http-hardening profiles, the
+implicit "untrusted" and "trusted" ones being marked "(implicit)" when they were
+not declared in the configuration. When a profile name is passed, shows each
+known hardening option of this profile, followed by the direction it applies
+to ("req" for requests, "res" for responses, "-" for both), and by "on" or
+"off" depending on whether it is enabled. Options that cover a set of several
+options, such as "all", are not shown. See also <a href="#12.10">section 12.10</a> of the
+configuration manual.
+</pre>
+<div class="separator"> <span class="label label-success">Example :</span> <pre class="prettyprint">
+<code>$ echo "<a href="#show%20http-hardening">show http-hardening</a>" | socat - /tmp/haproxy.sock
+custom
+trusted
+untrusted
+
+$ echo "show http-hardening custom" | socat - /tmp/haproxy.sock
+ 1 reject-duplicate-host-header             req on
+ 2 reject-status-out-of-range               res off
+ 3 delete-underscore-in-header-name         -   on
+</code></pre> </div>
 <div class="keyword" id="show info">
 <b>show info</b> <span>[typed|json]</span> <span>[desc]</span> <span>[float]</span>
 </div>
@@ -3401,7 +3788,7 @@ the filtering criteria. Example:
   Total: 15 pools, 109578176 bytes allocated, 109578176 used ...
 </pre>
 <div class="keyword" id="show profiling">
-<b>show profiling</b> <span>[{all | status | tasks | memory}]</span> <span>[byaddr|bytime|aggr|&lt;max_lines&gt;]</span>*</div>
+<b>show profiling</b> <span>[{all | status | tasks | memory}]</span> <span>[byaddr|bytime|byctx|aggr|&lt;max_lines&gt;]</span>*</div>
 <pre class="text">Dumps the current profiling settings, one per line, as well as the command
 needed to change them. When tasks profiling is enabled, some per-function
 statistics collected by the scheduler will also be emitted, with a summary
@@ -3410,14 +3797,15 @@ memory profiling is enabled, some information such as the number of
 allocations/releases and their sizes will be reported. It is possible to
 limit the dump to only the profiling status, the tasks, or the memory
 profiling by specifying the respective keywords; by default all profiling
-information are dumped. It is also possible to limit the number of lines
+information are dumped. It is also possible to limit the number of lines of
 of output of each category by specifying a numeric limit. If is possible to
-request that the output is sorted by address or by total execution time
-instead of usage, e.g. to ease comparisons between subsequent calls or to
-check what needs to be optimized, and to aggregate task activity by called
-function instead of seeing the details. Please note that profiling is
-essentially aimed at developers since it gives hints about where CPU cycles
-or memory are wasted in the code. There is nothing useful to monitor there.
+request that the output is sorted by address, by total execution time, or by
+calling context instead of usage, e.g. to ease comparisons between subsequent
+calls or to check what needs to be optimized, and to aggregate task activity
+by called function instead of seeing the details. Please note that profiling
+is essentially aimed at developers since it gives hints about where CPU
+cycles or memory are wasted in the code. There is nothing useful to monitor
+there.
 </pre>
 <div class="keyword" id="show resolvers">
 <b>show resolvers</b> <span>[&lt;resolvers section id&gt;]</span>
@@ -3738,7 +4126,7 @@ The rest of the line starting after the first colon follows the "typed output
 format" described in the section above. In short, the second column (after the
 first ':') indicates the origin, nature, scope and persistence state of the
 variable. The third column indicates the field type, among "s32", "s64",
-"u32", "u64", "flt' and "str". Then the fourth column is the value itself,
+"u32", "u64", "flt" and "str". Then the fourth column is the value itself,
 which the consumer knows how to parse thanks to column 3 and how to process
 thanks to column 2.
 
@@ -4002,7 +4390,8 @@ restarted.
 Necessitates an OpenSSL version that supports ECH, and HAProxy must be
 compiled with USE_ECH=1.
 This command is only supported on a CLI connection running in experimental
-mode (see "experimental-mode on").
+mode (see "experimental-mode on"). Not available when HAProxy is built with
+AWS-LC.
 
 See also "ech" in the Section 5.1 of the configuration manual.
 </pre>
@@ -4623,15 +5012,30 @@ local tree, its contents will be displayed on the standard output. The format
 is the same as the one described in "<a href="#show%20ssl%20ocsp-response">show ssl ocsp-response</a>".
 </pre>
 <div class="keyword" id="wait">
-<b>wait</b> <span>{ -h | &lt;delay&gt; }</span> <span>[&lt;condition&gt; [&lt;args&gt;...]]</span>
+<b>wait</b> <span>{ -h | [-u] &lt;delay&gt; }</span> <span>[&lt;condition&gt; [&lt;args&gt;...]]</span>
 </div>
 <pre class="text">In its simplest form without any condition, this simply waits for the
 requested delay before continuing. This can be used to collect metrics around
 a specific interval.
 
+Passing "-h" as the first or second argument provides the command's usage.
+
 With a condition and optional arguments, the command will wait for the
 specified condition to be satisfied, to unrecoverably fail, or to remain
 unsatisfied for the whole &lt;delay&gt; duration. The supported conditions are:
+
+- be-removable &lt;proxy&gt; : this will wait for the specified proxy backend to be
+  removable by the "<a href="#del%20backend">del backend</a>" command. Some conditions will never be
+  accepted (e.g. backend not yet unpublished or with servers in it) and will
+  cause the report of a specific error message indicating what condition is
+  not met. If everything is OK before the delay, a success is returned and
+  the operation is terminated.
+
+- be-unknown &lt;proxy&gt; : this will wait for the specified backend name to be
+  available for a new instance to be created. This will fail if a proxy with
+  this name already exists, unless if this is a backend flagged for
+  background deletion, in which case a success will be returned if the
+  deletion is completed before the delay.
 
 - srv-removable &lt;proxy&gt;/&lt;server&gt; : this will wait for the specified server to
   be removable by the "<a href="#del%20server">del server</a>" command, i.e. be in maintenance and no
@@ -4642,19 +5046,30 @@ unsatisfied for the whole &lt;delay&gt; duration. The supported conditions are:
   everything is OK before the delay, a success is returned and the operation
   is terminated.
 
+- srv-unknown &lt;proxy&gt;/&lt;server&gt; : this will wait for the specified server name
+  to be available for a new instance to be created. This will fail if the
+  server already exists, unless if it is flagged for background deletion, in
+  which case a success will be returned if the deletion is completed before
+  the delay.
+
 The default unit for the delay is milliseconds, though other units are
-accepted if suffixed with the usual timer units (us, ms, s, m, h, d). When
-used with the 'socat' utility, do not forget to extend socat's close timeout
-to cover the wait time. Passing "-h" as the first or second argument provides
-the command's usage.
+accepted if suffixed with the usual timer units (us, ms, s, m, h, d).
+
+By default, the command handler is interrupted as soon as the CLI input has
+been closed which is the safest behavior. However, this causes issues with
+utilities such as 'socat' which close their output channel only, as haproxy
+is unable to differentiate between a full and a partial closure. Extra
+argument '-u' can be specified to run the command in uninterruptible
+execution mode. This is especially useful when using 'socat', at the
+condition of the 'socat' close timeout being extended to cover the wait time.
 </pre>
 <div class="separator"> <span class="label label-success">Example:</span> <pre class="prettyprint">
-<code>$ socat -t20 /path/to/socket - &lt;&lt;&lt; "show activity; wait 10s; show activity"
+<code>$ socat -t20 /path/to/socket - &lt;&lt;&lt; "show activity; wait -u 10s; show activity"
 
 $ socat -t5 /path/to/socket - &lt;&lt;&lt; "
     disable server px/srv1
     shutdown sessions server px/srv1
-    wait 2s srv-removable px/srv1
+    wait -u 2s srv-removable px/srv1
     del server px/srv1"
 </code></pre> </div>
 </div>  <h3 id="chapter-9.4">
@@ -5194,6 +5609,15 @@ were lost in the network stack because the application doesn't process them
 fast enough. This can happen during some attacks as well. Tx-Drp means that
 the output queues were full and packets had to be dropped. When using TCP it
 should be very rare, but will possibly indicate a saturated outgoing link.
+
+For more advanced debugging (e.g. crashes), core dumps might be needed. The
+global "set-dumpable" directive helps to re-enable them despite certain uid/gid
+and chroot changes. When editing the configuration is not an option, such as
+when dealing with generated configurations or regression tests, it is possible
+to set the HAPROXY_FORCE_DUMPABLE environment variable to one of the values
+accepted by "set-dumpable". For developers who rely a lot on "-d", it also
+automatically enables "set-dumpable". Please consult the configuration manual
+for more information on this topic.
 </pre>
 </div>  <h2 id="chapter-13">
 <small>13.</small> Security considerations</h2> <div><pre class="text">HAProxy is designed to run with very limited privileges. The standard way to
@@ -5319,6 +5743,6 @@ binary capabilities set.
 </div><div class="_attribution">
   <p class="_attribution-p">
     &copy; 2025 Willy Tarreau, HAProxy contributors<br>Licensed under the GNU General Public License version 2.<br>
-    <a href="https://docs.haproxy.org/3.3/management.html" class="_attribution-link">https://docs.haproxy.org/3.3/management.html</a>
+    <a href="https://docs.haproxy.org/3.5/management.html" class="_attribution-link">https://docs.haproxy.org/3.5/management.html</a>
   </p>
 </div>

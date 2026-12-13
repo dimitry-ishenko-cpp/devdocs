@@ -1,0 +1,695 @@
+<h1>SSR and Hydration</h1>
+<p>TanStack DB SSR transports the smallest useful snapshot for the work the server performed:</p>
+<ul>
+<li>Explicitly preloaded collections dehydrate as normalized collection rows.</li>
+<li>Preloaded or render-discovered live queries dehydrate as ordered query-result snapshots, without serializing all of their source collections.</li>
+</ul>
+<p>The browser renders either snapshot immediately, starts its normal collection sync and live-query pipeline, then atomically replaces a live-query snapshot when the browser result becomes authoritative.</p>
+<h2 id="high-level-summary">High-level Summary</h2>
+<p>The SSR-friendly API adds six concepts:</p>
+<ul>
+<li>
+<code>DbClient</code> owns materialized collection instances for one request, browser app, test, or script.</li>
+<li>
+<code>collectionOptions(...)</code> creates a stable collection descriptor. Reusable descriptors create fresh adapter config for each <code>DbClient</code>.</li>
+<li>
+<code>dbClient.dehydrate()</code>, <code>dbClient.hydrate(state)</code>, and <code>dbClient.applyCollectionChunk(chunk)</code> move explicit collection state across the server/client boundary.</li>
+<li>
+<code>dbClient.preloadLiveQuery(options)</code> captures only the ordered result of a live query for hydration or streaming.</li>
+<li>React and Svelte apps use <code>DbProvider</code> so hooks can resolve collection descriptors against the current client.</li>
+<li>
+<code>@tanstack/react-router-with-db</code> streams live queries discovered by Suspense during a TanStack Start server render.</li>
+</ul>
+<p><code>createCollection(...)</code> and direct collection instances remain supported. Adopt descriptors and a <code>DbClient</code> when you want SSR-safe request isolation, hydration, incremental chunks, or Suspense streaming. These APIs were already available in 0.9.2; adopting SSR is optional when upgrading to the RC. For the breaking changes from 0.9.2, see <a href="migrate-to-1-0-rc.html">Migrating to the 1.0 RC</a>.</p>
+<p>The dependency-array form was removed in the first 1.0 RC:</p>
+<pre data-language="jsx">useLiveQuery((q) =&gt; q.from({ todos }).where(...), [status])</pre>
+<p>Use the query config form instead:</p>
+<pre data-language="jsx">useLiveQuery({
+  query: (q) =&gt; q.from({ todos: todoCollection }).where(...),
+})</pre>
+<p>React derives live query identity from structured query IR by default. Add <code>queryKey</code> only for opaque functional query logic or for a hot render path where you want to skip derived identity work.</p>
+<p>If the old dependency array tracked a Collection object that you replace while the hook stays mounted, give the replacement a distinct ID. A different source object with the same ID now throws in the derived-identity form. To reuse the ID, unmount the old hook, clean up its source and client scope, then mount the replacement.</p>
+<h2 id="cheat-sheet">Cheat Sheet</h2>
+<table>
+<thead><tr>
+<th>Task</th>
+<th>Before</th>
+<th>SSR-friendly</th>
+</tr></thead>
+<tbody>
+<tr>
+<td>Define a collection</td>
+<td><code>createCollection(options)</code></td>
+<td><code>collectionOptions(id, factory)</code></td>
+</tr>
+<tr>
+<td>Materialize a collection</td>
+<td>module-level singleton</td>
+<td><code>dbClient.collection(todoCollection)</code></td>
+</tr>
+<tr>
+<td>Scope collection state</td>
+<td>module lifetime</td>
+<td>
+<code>new DbClient()</code> per request/browser/test</td>
+</tr>
+<tr>
+<td>Provide React context</td>
+<td>none</td>
+<td><code>&lt;DbProvider client={dbClient}&gt;</code></td>
+</tr>
+<tr>
+<td>Query from React</td>
+<td>direct collection instance</td>
+<td>descriptor in <code>from</code>, resolved by <code>DbProvider</code>
+</td>
+</tr>
+<tr>
+<td>Mutate from React</td>
+<td>import singleton collection</td>
+<td><code>useDbClient().collection(todoCollection)</code></td>
+</tr>
+<tr>
+<td>Server preload</td>
+<td>ad hoc collection preload</td>
+<td>
+<code>collection.preload()</code> or <code>dbClient.preloadLiveQuery(...)</code>
+</td>
+</tr>
+<tr>
+<td>Serialize SSR state</td>
+<td>none</td>
+<td><code>const state = dbClient.dehydrate()</code></td>
+</tr>
+<tr>
+<td>Hydrate in browser</td>
+<td>none</td>
+<td>
+<code>dbClient.hydrate(state)</code> before hooks read it</td>
+</tr>
+<tr>
+<td>Apply rows incrementally</td>
+<td>custom app state</td>
+<td><code>dbClient.applyCollectionChunk(chunk)</code></td>
+</tr>
+<tr>
+<td>Stream render-time results</td>
+<td>none</td>
+<td><code>routerWithDbClient(router, dbClient)</code></td>
+</tr>
+<tr>
+<td>React query identity</td>
+<td>dependency array</td>
+<td>derived IR, or <code>queryKey</code> when needed</td>
+</tr>
+</tbody>
+</table>
+<p>Building or extending a Query keeps descriptors in its plan without starting their source Collections. The client-aware hook or <code>dbClient.preloadLiveQuery()</code> binds the finished plan when it consumes it. Reuse the original unbound Query across clients; a prepared Query contains Collections from the client that prepared it.</p>
+<h3 id="minimal-react-pattern">Minimal React Pattern</h3>
+<pre data-language="jsx">import {
+  DbClient,
+  DbProvider,
+  Query,
+  collectionOptions,
+  eq,
+  useDbClient,
+  useLiveQuery,
+} from '@tanstack/react-db'
+
+const todoCollection = collectionOptions('todos', () =&gt; ({
+  id: 'todos',
+  getKey: (todo: Todo) =&gt; todo.id,
+  sync: {
+    sync: ({ markReady }) =&gt; {
+      markReady()
+    },
+  },
+}))
+
+function useTodoCollection() {
+  return useDbClient().collection(todoCollection)
+}
+
+function Todos({ status }: { status: string }) {
+  const todos = useTodoCollection()
+
+  const { data } = useLiveQuery({
+    query: (q) =&gt;
+      q
+        .from({ todo: todoCollection })
+        .where(({ todo }) =&gt; eq(todo.status, status)),
+  })
+
+  return (
+    &lt;ul&gt;
+      {data.map((todo) =&gt; (
+        &lt;li
+          key={todo.id}
+          onClick={() =&gt; todos.update(todo.id, (draft) =&gt; {
+            draft.done = true
+          })}
+        &gt;
+          {todo.title}
+        &lt;/li&gt;
+      ))}
+    &lt;/ul&gt;
+  )
+}
+
+const dbClient = new DbClient()
+
+root.render(
+  &lt;DbProvider client={dbClient}&gt;
+    &lt;Todos status="open" /&gt;
+  &lt;/DbProvider&gt;
+)</pre>
+<p>A descriptor query can also be defined outside React, without a <code>DbClient</code> at definition time:</p>
+<pre data-language="jsx">const openTodosQuery = new Query()
+  .from({ todo: todoCollection })
+  .where(({ todo }) =&gt; eq(todo.status, 'open'))
+
+function OpenTodos() {
+  const { data } = useLiveQuery({ query: openTodosQuery })
+  return &lt;span&gt;{data.length} open todos&lt;/span&gt;
+}</pre>
+<p>The consuming hook binds this query to its <code>DbProvider</code> client. The same query can be used with <code>dbClient.preloadLiveQuery({ query: openTodosQuery })</code> on the server, or under another provider with a different client. For that reuse, the descriptor must have a reusable factory. Executing a descriptor query without a client throws when the source Collection is needed.</p>
+<p>The factory matters when config contains mutable adapter state or closures. Every <code>DbClient</code> gets a fresh config and collection instance. First-party adapter option creators already attach an equivalent factory, so this is also safe:</p>
+<pre data-language="jsx">const todoCollection = collectionOptions(
+  localOnlyCollectionOptions&lt;Todo&gt;({
+    id: 'todos',
+    getKey: (todo) =&gt; todo.id,
+  })
+)</pre>
+<p>Within one <code>DbClient</code>, descriptors with the same <code>id</code> resolve to the same collection. Only the first descriptor is materialized. Include every dynamic parameter that changes the collection in its <code>id</code>.</p>
+<p>A descriptor created from an arbitrary concrete config can be materialized by one <code>DbClient</code> only. Use the explicit factory form for custom adapters and request-scoped dependencies.</p>
+<h2 id="ssr-flow">SSR Flow</h2>
+<p>The server and browser use the same descriptors, but different <code>DbClient</code> instances.</p>
+<pre data-language="plaintext">server request
+  -&gt; new DbClient()
+  -&gt; preload an explicit collection or live-query result
+  -&gt; dbClient.dehydrate()
+  -&gt; send state through framework loader
+
+browser
+  -&gt; new DbClient()
+  -&gt; dbClient.hydrate(loaderState)
+  -&gt; &lt;DbProvider client={dbClient}&gt;
+  -&gt; useLiveQuery({ query })
+  -&gt; start source sync
+  -&gt; atomically replace any query snapshot with the live result</pre>
+<p>During React hydration, descriptor-backed queries read either hydrated collection rows or their matching query-result snapshot for the first browser render. Adapter sync and queued on-demand loads start when React commits the external-store subscription, so the initial markup still matches the server. The snapshot remains visible while the source is loading. Once the browser live query is ready, DB publishes one handoff from the snapshot to the live result.</p>
+<p>A hydrated query hash identifies a portable result, but the payload does not contain the server's Collection objects. The first browser hook that commits a subscription, or the first browser <code>preloadLiveQuery()</code> call, claims the local source Collections for that reusable result. While the result is pending or successful, later local consumers with the same hash must use those Collection objects in the same query positions. A different source object with the same ID is rejected; give a genuinely different query a distinct <code>queryKey</code>. A newer hydration chunk updates the result without changing its established claim. <code>useLiveSuspenseQuery</code> can preload during render, claiming a source even if React never commits that render. A failed stream releases its claim, so a newer hydrated result can accept the first healthy local source. Once a subscribed live result becomes authoritative, the client consumes the stream; a later observer uses its own source Collection, even under the same hash.</p>
+<h3 id="server">Server</h3>
+<p>Create a fresh <code>DbClient</code> for each request. Materialize descriptors through that client, preload the data needed for the route, and dehydrate the client.</p>
+<pre data-language="jsx">import { DbClient, collectionOptions, eq } from '@tanstack/db'
+
+export const todoCollection = collectionOptions('todos', () =&gt; ({
+  id: 'todos',
+  getKey: (todo: Todo) =&gt; todo.id,
+  syncMode: 'on-demand',
+  sync: {
+    sync: ({ markReady, begin, write, commit }) =&gt; {
+      markReady()
+
+      return {
+        loadSubset: async () =&gt; {
+          const todos = await api.todos.list()
+          begin()
+          for (const todo of todos) {
+            write({ type: 'insert', value: todo })
+          }
+          commit()
+          return true
+        },
+      }
+    },
+  },
+}))
+
+export async function loadTodosForSsr() {
+  const dbClient = new DbClient()
+  const todos = dbClient.collection(todoCollection)
+  await todos.preload()
+
+  return dbClient.dehydrate()
+}</pre>
+<p>This explicit collection preload dehydrates normalized source rows. Use it when multiple browser queries need the same source data.</p>
+<p>If the source is much larger than the rendered result, preload the query instead:</p>
+<pre data-language="jsx">const dbClient = new DbClient()
+
+await dbClient.preloadLiveQuery({
+  query: (q) =&gt;
+    q
+      .from({ todo: todoCollection })
+      .where(({ todo }) =&gt; eq(todo.status, 'open'))
+      .select(({ todo }) =&gt; ({ id: todo.id, title: todo.title })),
+})
+
+const state = dbClient.dehydrate()</pre>
+<p>This payload contains the projected query result and no source collection rows unless that collection was also materialized explicitly.</p>
+<p>Use the config object form in both the loader and the hook when they share a preloaded result:</p>
+<pre data-language="jsx">const openTodos = {
+  query: (q: InitialQueryBuilder) =&gt;
+    q.from({ todo: todoCollection }).where(({ todo }) =&gt; eq(todo.status, 'open')),
+}
+
+await dbClient.preloadLiveQuery(openTodos)
+// In the component:
+const { data } = useLiveQuery(openTodos)</pre>
+<p>The function form <code>useLiveQuery(openTodos.query)</code> currently derives a different identity from <code>useLiveQuery(openTodos)</code>. It will not reuse the loader's result. Sharing the query callback alone is insufficient. To use an explicit <code>queryKey</code>, pass config objects with the same <code>queryKey</code> to both <code>preloadLiveQuery</code> and <code>useLiveQuery</code>. Their sources and result configuration must still describe the same query.</p>
+<h3 id="prepare-every-server-snapshot">Prepare every server snapshot</h3>
+<p>An ordinary server hook can render empty/loading state without a preload. To render data, await a matching <code>preloadLiveQuery()</code> or explicitly preload the source Collections. A different query warming the same source does not prepare this query's result for transport. Reading those incidental rows or their readiness during SSR throws an error with the required preparation steps. Normal browser reads and runtime query errors keep their usual behavior.</p>
+<p>Normalized source transport carries rows without query readiness. When a server hook reads explicitly prepared sources, it captures the query's render-time rows and status as a query result. Ready prepared queries can therefore finish non-streaming Suspense; loading queries remain loading. Later server writes and browser writes before hydration do not change that initial view. Browser commit starts acquisition and publishes the live status normally. A loading capture does not complete an explicit data preload.</p>
+<p>An ordinary hook can render loading before a Suspense sibling completes the same query. Each hook retains its own server-rendered view during hydration. The Router stream forwards a newer result for that query without replacing the ordinary hook's earlier view. A later boundary waits for its missing streamed result instead of substituting browser rows. DbClient retains transported server snapshots until cleanup, so one reader's commit cannot consume another boundary's initial view. New ordinary browser reads still use live results.</p>
+<p>Streaming <code>useLiveSuspenseQuery</code> discovers and prepares its result during render, including when another query already warmed the source. Ordinary hooks require explicit preparation to render that data. Opaque SSR queries require a serializable <code>queryKey</code>, including when the source is already warm.</p>
+<p>For <code>useLiveInfiniteQuery</code>, preload the initial window plus its one-row peek:</p>
+<pre data-language="jsx">const orderedTodos = new Query()
+  .from({ todo: todoCollection })
+  .orderBy(({ todo }) =&gt; todo.id)
+const pageSize = 20
+
+await dbClient.preloadLiveQuery({
+  query: orderedTodos.limit(pageSize + 1).offset(0),
+})
+// In the component:
+const result = useLiveInfiniteQuery(() =&gt; orderedTodos, { pageSize })</pre>
+<p>With an explicit <code>queryKey</code>, the DbClient query hash also includes limit and offset. Use the same initial window in the preload and the infinite hook.</p>
+<p>Custom dehydration filters must retain the query result that the markup requires.</p>
+<h3 id="indexes-before-query-compilation">Indexes before query compilation</h3>
+<p>Create manual indexes when initializing each request or browser client, before preloading or rendering queries that use them:</p>
+<pre data-language="jsx">import { BasicIndex, DbClient, type CollectionOptions } from '@tanstack/db'
+
+function createDbClient(todoCollection: CollectionOptions&lt;{ id: string }&gt;) {
+  const client = new DbClient()
+  client.collection(todoCollection).createIndex((todo) =&gt; todo.id, {
+    indexType: BasicIndex,
+  })
+  return client
+}</pre>
+<p>Collection materialization does not start sync unless its config requests it. An index installed inside the sync callback can arrive after the ordered query has compiled. <code>autoIndex: 'eager'</code> with <code>defaultIndexType: BasicIndex</code> is an alternative when indexes should be created as queries compile. Descriptors currently have no <code>indexes</code> or <code>onCreate</code> option.</p>
+<h3 id="preload-lifetime">Preload lifetime</h3>
+<p><code>preloadLiveQuery()</code> has no built-in deadline or <code>AbortSignal</code> option. A source that keeps retrying without becoming ready can keep its preload pending. Apply an application deadline to request work and clean up its request-scoped client when abandoning it; a timer race alone does not stop the underlying sync.</p>
+<p>Preloaded results belong to the client. There is no public method to release one preloaded query. <code>cleanup()</code> releases the entire client and its Collections. Avoid accumulating route-specific preloads in a browser client without an application lifetime policy. A separately owned <code>createLiveQueryCollection()</code> can be preloaded and cleaned up explicitly when per-query ownership is needed.</p>
+<h3 id="browser">Browser</h3>
+<p>Hydrate the browser client before rendering components that read from DB.</p>
+<pre data-language="jsx">import {
+  DbClient,
+  DbProvider,
+  HydrationBoundary,
+} from '@tanstack/react-db'
+
+function App({ dehydratedDbState }: { dehydratedDbState: DehydratedDbState }) {
+  const [dbClient] = React.useState(() =&gt; new DbClient())
+
+  return (
+    &lt;DbProvider client={dbClient}&gt;
+      &lt;HydrationBoundary state={dehydratedDbState}&gt;
+        &lt;Routes /&gt;
+      &lt;/HydrationBoundary&gt;
+    &lt;/DbProvider&gt;
+  )
+}</pre>
+<p>Frameworks differ in how loader data reaches the client, but the DB handoff is the same: <code>DbClient</code> on the server, <code>dehydrate()</code>, then <code>hydrate()</code> into the browser client.</p>
+<h3 id="svelte">Svelte</h3>
+<p>Svelte resolves descriptors from its own <code>DbProvider</code> and reads hydrated query snapshots synchronously during server rendering:</p>
+<pre data-language="svelte">&lt;script lang="ts"&gt;
+  import { DbClient, DbProvider } from '@tanstack/svelte-db'
+  import Todos from './Todos.svelte'
+
+  const client = new DbClient()
+  client.hydrate(dehydratedDbState)
+&lt;/script&gt;
+
+&lt;DbProvider {client} hydrating&gt;
+  &lt;Todos /&gt;
+&lt;/DbProvider&gt;</pre>
+<p>Inside <code>Todos.svelte</code>, <code>useLiveQuery({ query })</code> can use collection descriptors directly. The browser subscription starts source sync and performs the same snapshot-to-live-result handoff as React.</p>
+<p>Set <code>hydrating</code> for each root initialized with Svelte's <code>hydrate()</code>. It preserves that root's server public snapshot even after another root publishes browser rows. Nested providers inherit it unless they specify another value. The provider clears it after mount, so later children read live rows. Omit it for ordinary <code>mount()</code> calls.</p>
+<p>Hooks that pass <code>client</code> explicitly also need a marked provider around their hydrated subtree. The client alone cannot identify hydration versus a fresh mount.</p>
+<p>Live demo: https://tanstack-db-ssr-demo.netlify.app/ssr-db</p>
+<h2 id="suspense-streaming-with-tanstack-start">Suspense Streaming with TanStack Start</h2>
+<p><code>@tanstack/react-router-with-db</code> follows the same integration pattern as <code>@tanstack/react-router-with-query</code>:</p>
+<pre data-language="jsx">import { DbClient } from '@tanstack/react-db'
+import { createRouter } from '@tanstack/react-router'
+import { routerWithDbClient } from '@tanstack/react-router-with-db'
+
+export type RouterContext = {
+  dbClient: DbClient
+}
+
+export function getRouter() {
+  const dbClient = new DbClient()
+  const router = createRouter({
+    routeTree,
+    context: { dbClient },
+  })
+
+  return routerWithDbClient(router, dbClient)
+}</pre>
+<p>The adapter adds <code>dbClient</code> to router context, wraps the app in <code>DbProvider</code>, dehydrates critical state, and opens a stream for query results discovered later during rendering.</p>
+<pre data-language="jsx">function RouteComponent() {
+  return (
+    &lt;Suspense fallback={&lt;p&gt;Loading todos&lt;/p&gt;}&gt;
+      &lt;TodoList /&gt;
+    &lt;/Suspense&gt;
+  )
+}
+
+function TodoList() {
+  const { data } = useLiveSuspenseQuery({
+    query: (q) =&gt;
+      q
+        .from({ todo: todoCollection })
+        .where(({ todo }) =&gt; eq(todo.status, 'open')),
+  })
+
+  return data.map((todo) =&gt; &lt;Todo key={todo.id} todo={todo} /&gt;)
+}</pre>
+<p>When <code>TodoList</code> suspends on the server, the adapter streams the pending query promise. That promise resolves to the ordered live-query result snapshot inside the streamed <code>DehydratedDbState</code>. The source collections and D2 graph do not cross the wire. The browser shows the snapshot, starts the source collections and live query normally, then replaces the snapshot when the browser result is ready.</p>
+<p>The server and browser must derive the same live-query identity. Structured queries do this automatically. An opaque query must provide a serializable <code>queryKey</code>; render-time streaming throws if it cannot derive an identity.</p>
+<h2 id="suspense-streaming-with-next-js">Suspense Streaming with Next.js</h2>
+<p>Next.js App Router can transport the same pending query promise through React Server Components. Start the preload without awaiting it, dehydrate the pending result, and pass that state to a client hydration boundary:</p>
+<pre data-language="jsx">export default function Page() {
+  const dbClient = new DbClient()
+  void dbClient.preloadLiveQuery({ query: openTodosQuery })
+
+  const state = dbClient.dehydrate({
+    shouldDehydrateCollection: () =&gt; false,
+    shouldDehydrateLiveQuery: () =&gt; true,
+  })
+
+  return (
+    &lt;DbHydration state={state}&gt;
+      &lt;Suspense fallback={&lt;p&gt;Loading todos&lt;/p&gt;}&gt;
+        &lt;TodoList /&gt;
+      &lt;/Suspense&gt;
+    &lt;/DbHydration&gt;
+  )
+}</pre>
+<p><code>DbHydration</code> is a client component that creates one browser <code>DbClient</code>, wraps children in <code>DbProvider</code>, and passes <code>state</code> to <code>HydrationBoundary</code>. React streams the promise result into that boundary. The full working integration is in <code>examples/react/next-ssr-e2e</code>.</p>
+<h2 id="incremental-collection-hydration">Incremental Collection Hydration</h2>
+<p>Applications can also apply collection rows received through their own stream. Incremental hydration uses the same collection chunk shape as holistic dehydration:</p>
+<pre data-language="typescript">dbClient.applyCollectionChunk({
+  collectionId: 'todos',
+  rows: [
+    {
+      key: 'todo-1',
+      value: {
+        id: 'todo-1',
+        title: 'Streamed row',
+        status: 'open',
+      },
+      metadata: { source: 'stream' },
+    },
+  ],
+  syncMeta: { version: 1, cursor: 'abc' },
+})</pre>
+<p>If the target collection is already materialized, the rows apply immediately and existing live queries react from collection state. If the collection is not materialized yet, the chunk is stored and applied when that <code>collectionId</code> materializes.</p>
+<h2 id="what-gets-serialized">What Gets Serialized</h2>
+<p><code>dbClient.dehydrate()</code> can emit two independent snapshot types.</p>
+<p>Serialized:</p>
+<ul>
+<li>explicit collection snapshots: collection id, synced row keys and values, row metadata, and adapter sync metadata from <code>exportSyncMeta</code>
+</li>
+<li>live-query snapshots: query hash and ordered result rows; completed explicit preloads are included by default, while framework integrations opt pending promises into streaming</li>
+</ul>
+<p>Not serialized:</p>
+<ul>
+<li>mutation handlers</li>
+<li>pending optimistic mutations</li>
+<li>pending subscriptions</li>
+<li>D2 graphs or compiled pipelines</li>
+<li>transaction stacks</li>
+<li>module-level runtime state</li>
+<li>source collection rows for a query-result snapshot, unless that collection was also explicitly materialized for dehydration</li>
+</ul>
+<p>Choose the payload unit according to what the browser needs. Explicit collection preloading preserves normalized rows for reuse across queries. Live-query preloading avoids shipping a 50-100x larger source when the rendered projection is small. Neither mode serializes executable query state.</p>
+<h2 id="sync-metadata">Sync Metadata</h2>
+<p>Adapters can participate in resumable sync with three optional hooks:</p>
+<pre data-language="typescript">type SyncConfig = {
+  exportSyncMeta?: () =&gt; unknown
+  importSyncMeta?: (meta: unknown) =&gt; void
+  mergeSyncMeta?: (current: unknown, incoming: unknown) =&gt; unknown
+}</pre>
+<p>The metadata shape is adapter-owned. Version it inside the adapter payload. If an adapter cannot understand incoming metadata, it should ignore it and restart sync from a safe point.</p>
+<p>During hydration, DB imports <code>syncMeta</code> into the materialized collection. If the collection already has current metadata, DB calls <code>mergeSyncMeta(current, incoming)</code> when provided and imports the merged result.</p>
+<p>If an adapter does not implement sync metadata hooks, row snapshots still hydrate and the adapter can restart sync normally.</p>
+<h2 id="initial-data">Initial Data</h2>
+<p><code>initialData</code> is a startup seed, not a sync-ready signal.</p>
+<p>Before adapter sync starts, current <code>DbClient</code> precedence from lowest to highest is:</p>
+<ol>
+<li>per-materialization <code>initialData</code>
+</li>
+<li>persisted rows</li>
+<li>hydrated rows</li>
+</ol>
+<p>Fresh adapter sync is authoritative over all three. Hydrated and initial rows are provisional base state. The adapter's first insert for the same key replaces the provisional row and its row metadata instead of raising a duplicate-key error; an insert without metadata clears the seed's metadata. An adapter update merges over the provisional row like any update. A hydrated row that arrives after the adapter has written its key, or while the adapter's transaction for it is open, does not change what the adapter wrote: it only supplies a row or row metadata that the adapter has not written. Row data and row metadata count separately, so a later hydrated row can still supply metadata for a key whose row the adapter only updated. After an adapter delete or truncate, a later hydrated row does not bring the key back. Among hydrated rows for a key the adapter has not written, the latest one wins, including its row metadata or the lack of it.</p>
+<p>Hydrated rows and <code>initialData</code> never mark adapter sync as ready by themselves. The adapter still owns readiness through its sync lifecycle.</p>
+<h2 id="react-query-identity">React Query Identity</h2>
+<p>React hooks derive live query identity from structured query IR by default:</p>
+<pre data-language="jsx">function Todos({ status }: { status: string }) {
+  return useLiveQuery({
+    query: (q) =&gt;
+      q
+        .from({ todo: todoCollection })
+        .where(({ todo }) =&gt; eq(todo.status, status)),
+  })
+}</pre>
+<p>The captured <code>status</code> value is represented in the structured IR, so no dependency array or <code>queryKey</code> is required.</p>
+<p>Use <code>queryKey</code> when the query contains opaque runtime logic that DB cannot stably represent:</p>
+<pre data-language="jsx">function SearchTodos({ search }: { search: string }) {
+  return useLiveQuery({
+    queryKey: [todoCollection.id, 'search', search],
+    query: (q) =&gt;
+      q
+        .from({ todo: todoCollection })
+        .fn.where(({ todo }) =&gt;
+          todo.title.toLowerCase().includes(search.toLowerCase())
+        ),
+  })
+}</pre>
+<p>Common reasons to add <code>queryKey</code>:</p>
+<ul>
+<li><code>.fn.where(...)</code></li>
+<li><code>.fn.select(...)</code></li>
+<li><code>.fn.having(...)</code></li>
+<li>function values, symbols, class instances, or circular objects captured inside the structured query</li>
+<li>a render path where derived identity becomes measurably expensive</li>
+</ul>
+<p>When structured IR cannot be hashed and the query has no <code>queryKey</code>, a hook that compares identity throws <code>UnhashableQueryIRError</code>: React and Preact hooks, and any hook backed by a <code>DbClient</code>, which matches queries by identity hash. An empty <code>queryKey</code> counts as none. Represent the values that opaque logic captures in <code>queryKey</code>, so the query recompiles when they change.</p>
+<p>DB also warns once in development if deriving identity becomes expensive enough that an explicit <code>queryKey</code> would be better.</p>
+<p>Use the config object form:</p>
+<pre data-language="jsx">useLiveQuery({
+  query: (q) =&gt; q.from({ todo: todoCollection }),
+})</pre>
+<p>Add <code>queryKey</code> only if the query uses opaque logic or trips the performance warning.</p>
+<h2 id="migration-guide">Migration Guide</h2>
+<p>This section shows how to adopt SSR from standalone Collections. If your app already uses <code>DbClient</code>, keep that setup and apply the <a href="migrate-to-1-0-rc.html">RC migration changes</a>, including hook dependency arrays and explicit server preparation.</p>
+<h3 id="1-create-descriptors-instead-of-ssr-singletons">1. Create descriptors instead of SSR singletons</h3>
+<p>For collections that need SSR, replace module-level <code>createCollection(...)</code> with a reusable <code>collectionOptions(...)</code> descriptor.</p>
+<pre data-language="jsx">// Before
+export const todoCollection = createCollection({
+  id: 'todos',
+  getKey: (todo) =&gt; todo.id,
+  sync: todoSync,
+})
+
+// After
+export const todoCollection = collectionOptions('todos', () =&gt; ({
+  id: 'todos',
+  getKey: (todo: Todo) =&gt; todo.id,
+  sync: createTodoSync(),
+}))</pre>
+<p>Put mutable state and closures inside the factory. First-party adapter option creators can also be passed directly because they provide a fresh config factory. Collections that never participate in SSR can keep using <code>createCollection</code>.</p>
+<h3 id="2-add-a-dbclient">2. Add a <code>DbClient</code>
+</h3>
+<p>Use a new client for every server request and a stable client for each browser app instance.</p>
+<pre data-language="jsx">const dbClient = new DbClient()</pre>
+<p>In tests, create a new client per test unless the test is explicitly covering shared state.</p>
+<h3 id="3-wrap-react-with-dbprovider">3. Wrap React with <code>DbProvider</code>
+</h3>
+<pre data-language="jsx">root.render(
+  &lt;DbProvider client={dbClient}&gt;
+    &lt;App /&gt;
+  &lt;/DbProvider&gt;
+)</pre>
+<p>Hooks that resolve collection descriptors need this provider. Without it, DB throws instead of falling back to hidden global state.</p>
+<h3 id="4-use-collection-hooks-for-imperative-operations">4. Use collection hooks for imperative operations</h3>
+<p>Use descriptors directly in live query sources, and materialize only when you need collection methods:</p>
+<pre data-language="jsx">function useTodoCollection() {
+  return useDbClient().collection(todoCollection)
+}
+
+function TodoActions({ id }: { id: string }) {
+  const todos = useTodoCollection()
+
+  return (
+    &lt;button onClick={() =&gt; todos.delete(id)}&gt;
+      Delete
+    &lt;/button&gt;
+  )
+}</pre>
+<p>This keeps request/client scoping in one place and avoids reintroducing module-level collections.</p>
+<h3 id="5-replace-dependency-arrays">5. Replace dependency arrays</h3>
+<p>Most queries can drop the dependency array entirely:</p>
+<pre data-language="jsx">// Before
+useLiveQuery(
+  (q) =&gt;
+    q
+      .from({ todo: todoCollection })
+      .where(({ todo }) =&gt; eq(todo.status, status)),
+  // @ts-expect-error Dependency arrays are removed in the RC.
+  [status],
+)
+
+// After
+useLiveQuery({
+  query: (q) =&gt;
+    q
+      .from({ todo: todoCollection })
+      .where(({ todo }) =&gt; eq(todo.status, status)),
+})</pre>
+<p>If the query uses opaque functional variants, add <code>queryKey</code>:</p>
+<pre data-language="jsx">useLiveQuery({
+  queryKey: [todoCollection.id, 'status-fn', status],
+  query: (q) =&gt;
+    q
+      .from({ todo: todoCollection })
+      .fn.where(({ todo }) =&gt; todo.status === status),
+})</pre>
+<h3 id="6-preload-and-dehydrate-on-the-server">6. Preload and dehydrate on the server</h3>
+<p>Preload a collection when the browser should receive normalized source rows:</p>
+<pre data-language="jsx">const dbClient = new DbClient()
+const todos = dbClient.collection(todoCollection)
+await todos.preload()
+
+return {
+  dbState: dbClient.dehydrate(),
+}</pre>
+<p>Preload a live query when the browser only needs the rendered result:</p>
+<pre data-language="jsx">const dbClient = new DbClient()
+await dbClient.preloadLiveQuery({ query: openTodosQuery })
+
+return {
+  dbState: dbClient.dehydrate(),
+}</pre>
+<h3 id="7-hydrate-before-client-hooks-read-db">7. Hydrate before client hooks read DB</h3>
+<pre data-language="jsx">&lt;DbProvider client={client}&gt;
+  &lt;HydrationBoundary state={loaderData.dbState}&gt;
+    &lt;App /&gt;
+  &lt;/HydrationBoundary&gt;
+&lt;/DbProvider&gt;</pre>
+<p>Imperative integrations can call <code>client.hydrate(loaderData.dbState)</code> before rendering instead.</p>
+<h2 id="compatibility">Compatibility</h2>
+<p>The SSR APIs remain available in the first 1.0 RC. React dependency-array hook forms have been removed.</p>
+<p>Still supported:</p>
+<ul>
+<li><code>createCollection(...)</code></li>
+<li>passing collection instances to <code>useLiveQuery(...)</code>
+</li>
+<li>mutation APIs such as <code>insert</code>, <code>update</code>, <code>delete</code>, <code>subscribe</code>, and optimistic mutation helpers</li>
+</ul>
+<p>Query identity checks:</p>
+<ul>
+<li>React hooks use derived query identity or an explicit, nonempty <code>queryKey</code>.</li>
+<li>Opaque query IR without a nonempty <code>queryKey</code> throws <code>UnhashableQueryIRError</code> in a hook that compares identity (React, Preact, or any <code>DbClient</code>-backed hook).</li>
+<li>Expensive derived identity warns in development and suggests <code>queryKey</code>.</li>
+</ul>
+<p>Opaque query IR without a serializable <code>queryKey</code> throws when React cannot derive a stable identity.</p>
+<p>Required for SSR:</p>
+<ul>
+<li>stable explicit collection ids</li>
+<li>request-scoped server <code>DbClient</code>
+</li>
+<li>browser-scoped client <code>DbClient</code>
+</li>
+<li>
+<code>DbProvider</code> for descriptor resolution in React</li>
+<li>
+<code>dehydrate()</code> on the server and <code>hydrate()</code> in the browser</li>
+</ul>
+<p>Required for render-time Suspense streaming:</p>
+<ul>
+<li><code>routerWithDbClient(router, dbClient)</code></li>
+<li>
+<code>useLiveSuspenseQuery(...)</code> inside a Suspense boundary</li>
+<li>a stable derived query identity or explicit serializable <code>queryKey</code>
+</li>
+</ul>
+<h2 id="ssr-introduction-changelog">SSR Introduction Changelog</h2>
+<p>This section records the original SSR feature release. Its React dependency array deprecation was completed in the first 1.0 RC.</p>
+<h3 id="added">Added</h3>
+<ul>
+<li><code>DbClient</code></li>
+<li><code>collectionOptions(...)</code></li>
+<li>
+<code>CollectionOptions</code> descriptor type</li>
+<li><code>CollectionMaterializeOptions</code></li>
+<li><code>DehydratedDbState</code></li>
+<li><code>DehydratedCollectionChunk</code></li>
+<li><code>DehydratedCollectionRow</code></li>
+<li><code>dbClient.collection(descriptor, options?)</code></li>
+<li><code>dbClient.dehydrate()</code></li>
+<li><code>dbClient.hydrate(state)</code></li>
+<li><code>dbClient.applyCollectionChunk(chunk)</code></li>
+<li><code>dbClient.subscribe(listener)</code></li>
+<li><code>dbClient.createTransaction(config)</code></li>
+<li><code>dbClient.cleanup()</code></li>
+<li>React <code>DbProvider</code>
+</li>
+<li>React <code>useDbClient()</code>
+</li>
+<li>React <code>useOptionalDbClient()</code>
+</li>
+<li>React <code>HydrationBoundary</code>
+</li>
+<li>React descriptor resolution inside live query builders</li>
+<li>React derived structured query identity</li>
+<li>React <code>queryKey</code> escape hatch for opaque or hot-path queries</li>
+<li>React per-query <code>client</code> override</li>
+<li>SSR-capable <code>useSyncExternalStore</code> server snapshot support</li>
+<li><code>dbClient.preloadLiveQuery(...)</code></li>
+<li>Svelte <code>DbProvider</code>, <code>useDbClient()</code>, descriptor resolution, and synchronous server snapshot support</li>
+<li>TanStack Start and Next.js Playwright SSR E2E coverage</li>
+<li><code>@tanstack/react-router-with-db</code></li>
+<li>render-time <code>useLiveSuspenseQuery</code> promise streaming</li>
+</ul>
+<h3 id="changed">Changed</h3>
+<ul>
+<li>React <code>useLiveQuery({ query })</code> can use collection descriptors directly in <code>from</code>, <code>join</code>, <code>leftJoin</code>, and <code>unionAll</code> sources when a <code>DbProvider</code> is present.</li>
+<li>React live query identity is derived from normalized structured IR when no explicit <code>queryKey</code> is supplied.</li>
+<li>Explicit collection preloading serializes normalized collection rows.</li>
+<li>Live-query preloading and render-time discovery serialize ordered result snapshots without implicitly serializing source collections.</li>
+<li>Browser observers keep the hydrated result visible while normal source sync starts, then publish one authoritative handoff.</li>
+<li>Hydration applies rows as committed synced state without invoking mutation handlers or creating optimistic state.</li>
+<li>Hydration and adapter sync begin in a deterministic order: pending rows and sync metadata are imported before sync starts.</li>
+<li>
+<code>DbClient</code> owns collection instances and ambient transaction scope; cleanup releases both.</li>
+<li>Incremental chunks use the same collection payload shape as full dehydration.</li>
+<li>Streamed live-query promises resolve to live-query result snapshots.</li>
+</ul>
+<h3 id="since-removed">Since Removed</h3>
+<ul><li>React dependency arrays for <code>useLiveQuery</code> and wrappers that delegate to it. They were removed in the first 1.0 RC.</li></ul>
+<h3 id="not-changed">Not Changed</h3>
+<ul>
+<li>
+<code>createCollection(...)</code> remains available.</li>
+<li>Direct collection runtime APIs remain available.</li>
+<li>Vue, Solid, and Angular keep their existing dependency/reactivity model until they get their own SSR/client-provider work. Svelte is covered by this change.</li>
+<li>Query collection <code>queryKey</code> is still TanStack Query's cache key. It is separate from React live query identity.</li>
+</ul>
+<h2 id="validation">Validation</h2>
+<p>The SSR strategy is covered by:</p>
+<ul>
+<li>core <code>DbClient</code> tests for hydration, streaming chunks, sync metadata, initial data precedence, explicit ids, and no optimistic serialization</li>
+<li>React tests for <code>DbProvider</code>, descriptor resolution, derived query identity, <code>queryKey</code>, derived-identity performance warnings, SSR result snapshots, and atomic handoff</li>
+<li>Svelte tests for provider ownership, server snapshot rendering, and browser handoff</li>
+<li>query adapter tests to ensure Query cache behavior still holds</li>
+<li>persistence core tests to ensure persisted row behavior remains intact</li>
+<li>TanStack Start and Next.js Playwright E2Es that verify a Suspense fallback, streamed query result, omitted source-only data, clean hydration, and atomic replacement by browser sync</li>
+</ul><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; 2021-present Tanner Linsley<br>Licensed under the MIT License.<br>
+    <a href="https://tanstack.com/db/latest/docs/guides/ssr" class="_attribution-link">https://tanstack.com/db/latest/docs/guides/ssr</a>
+  </p>
+</div>

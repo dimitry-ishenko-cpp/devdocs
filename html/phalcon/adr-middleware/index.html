@@ -1,0 +1,80 @@
+<h1>ADR - Middleware</h1>
+<h2 id="overview">Overview</h2> <p>Middleware wraps an action, running code before and after it, or replacing it entirely. It is where cross-cutting concerns live: authentication, CORS, request identifiers, timing, and so on. The action stays focused on its one job while middleware handles everything around it.</p> <p>Every middleware implements <code>Phalcon\Contracts\ADR\Middleware</code>:</p> <figure data-nb-lang="php"><pre data-language="php" data-nb-lang="php">public function __invoke(
+    Phalcon\Contracts\Http\AttributeRequest $request,
+    Phalcon\Contracts\ADR\Handler $next
+): Phalcon\Http\ResponseInterface;</pre></figure> <p>A middleware receives the request and the <code>$next</code> handler in the chain. It can act before calling <code>$next</code>, act on the response afterwards, or skip <code>$next</code> altogether to short-circuit the request.</p> <figure data-nb-lang="php"><pre data-language="php" data-nb-lang="php">&lt;?php
+
+namespace MyApp\Middleware;
+
+use Phalcon\Contracts\ADR\Handler;
+use Phalcon\Contracts\ADR\Middleware;
+use Phalcon\Contracts\Http\AttributeRequest;
+use Phalcon\Http\ResponseInterface;
+
+final class ApiVersion implements Middleware
+{
+    public function __invoke(AttributeRequest $request, Handler $next): ResponseInterface
+    {
+        // run the rest of the pipeline, then act on the response
+        return $next($request)-&gt;setHeader('X-Api-Version', '1');
+    }
+}</pre></figure> <p>Stopping a request short (authentication, authorization) is covered in <a href="#halting-execution">Halting execution</a> below.</p> <h2 id="the-pipeline">The pipeline</h2> <p>The <a href="../adr-dispatcher/index.html">dispatcher</a> runs middleware through <code>Phalcon\ADR\Pipeline</code>, a self-recursive <code>Handler</code>. Each step hands the next middleware a fresh pipeline advanced by one as its <code>$next</code>, so <code>$next</code> is always a real handler, never a closure. When the middleware is exhausted, the pipeline invokes the terminal handler: the action itself.</p> <p>Middleware runs in two scopes:</p> <ul> <li>
+<strong>Global</strong> middleware, configured on the <a href="../adr-dispatcher/index.html">dispatcher</a>, wraps every request.</li> <li>
+<strong>Namespace</strong> middleware, configured on the <a href="../adr-router/index.html">router</a>’s middleware map, wraps only the actions under a namespace prefix.</li> </ul> <h2 id="halting-execution">Halting execution</h2> <p>A middleware stops a request before the action runs by not calling <code>$next</code>. It could build and return a response itself, but for a failure such as “forbidden” the cleaner path is to <strong>throw</strong>: the exception unwinds out of the pipeline to the application’s error responder, which turns it into a response with the same machinery the rest of the app uses. The middleware never touches a status code or a response body, and the <a href="../adr-payload/index.html">payload</a> stays where it belongs, inside the domain and error paths.</p> <p>The exception is a small class of your own, extending the ADR exception base:</p> <figure data-nb-lang="php"><pre data-language="php" data-nb-lang="php">&lt;?php
+
+namespace MyApp\Exception;
+
+use Phalcon\ADR\Exceptions\Exception;
+
+final class Forbidden extends Exception
+{
+}</pre></figure> <p>Map it to a status on the <a href="../adr-error-responder/index.html">error responder</a> so it renders as a <code>403</code>. This step is not optional: the error responder catches every thrown exception, but any it does not recognize renders as a <code>500</code>, so an unmapped <code>Forbidden</code> would reach the client as a server error.</p> <p>A minimal superadmin gate then reads:</p> <figure data-nb-lang="php"><pre data-language="php" data-nb-lang="php">final class RequireSuperadmin implements Middleware
+{
+    public function __construct(private Identity $identity)
+    {
+    }
+
+    public function __invoke(AttributeRequest $request, Handler $next): ResponseInterface
+    {
+        if (! $this-&gt;identity-&gt;isSuperadmin()) {
+            throw new Forbidden();     // the error responder renders the 403
+        }
+
+        return $next($request);
+    }
+}</pre></figure> <p>For real rules, lean on the <a href="../acl/index.html">ACL</a> component. Build the policy once (in a provider) and inject it:</p> <figure data-nb-lang="php"><pre data-language="php" data-nb-lang="php">use Phalcon\Acl\Adapter\Memory;
+
+$acl = new Memory();                                     // defaults to DENY
+$acl-&gt;addRole('superadmin');
+$acl-&gt;addRole('customer');
+$acl-&gt;addComponent('invoices', ['list', 'view', 'void']);
+$acl-&gt;allow('superadmin', 'invoices', '*');
+$acl-&gt;allow('customer', 'invoices', ['list', 'view']);   // note: not 'void'</pre></figure> <p>The middleware reads the caller’s role (established by your auth layer) and the resource and operation this route touches, and throws when the ACL says no:</p> <figure data-nb-lang="php"><pre data-language="php" data-nb-lang="php">final class Authorize implements Middleware
+{
+    public function __construct(
+        private Memory $acl,
+        private Identity $identity
+    ) {
+    }
+
+    public function __invoke(AttributeRequest $request, Handler $next): ResponseInterface
+    {
+        $role      = $this-&gt;identity-&gt;role();                               // 'customer'
+        $component = (string) $request-&gt;getAttributes()-&gt;get('resource');   // 'invoices'
+        $action    = (string) $request-&gt;getAttributes()-&gt;get('operation');  // 'void'
+
+        if (! $this-&gt;acl-&gt;isAllowed($role, $component, $action)) {
+            throw new Forbidden();
+        }
+
+        return $next($request);
+    }
+}</pre></figure> <p>A <code>customer</code> reaching <code>POST /accounting/invoices/void/42</code> throws <code>Forbidden</code>, the error responder renders it as a <code>403</code>, and the void action is never dispatched; a <code>superadmin</code> passes straight through. Attach each guard to the namespaces it should protect through the <a href="../adr-router/index.html">router</a>’s middleware map:</p> <figure data-nb-lang="php"><pre data-language="php" data-nb-lang="php">$router-&gt;setMiddlewareMap([
+    '\\Admin\\'      =&gt; [RequireSuperadmin::class],
+    '\\Accounting\\' =&gt; [Authorize::class],
+]);</pre></figure> <h2 id="bundled-middleware">Bundled middleware</h2> <p>Phalcon ships a handful of common middleware:</p> <div><table> <thead> <tr> <th>Middleware</th> <th>Effect</th> </tr> </thead> <tbody> <tr> <td><code>Phalcon\ADR\Middleware\RequestIdMiddleware</code></td> <td>ensures every request carries an <code>X-Request-Id</code>, reusing an incoming one or generating a fresh value</td> </tr> <tr> <td><code>Phalcon\ADR\Middleware\TimingMiddleware</code></td> <td>adds an <code>X-Response-Time</code> header measuring the rest of the pipeline</td> </tr> <tr> <td><code>Phalcon\ADR\Middleware\MethodOverrideMiddleware</code></td> <td>enables the native <code>_method</code> override, only on <code>POST</code> and only for a safe verb (<code>PUT</code>/<code>PATCH</code>/<code>DELETE</code>)</td> </tr> <tr> <td><code>Phalcon\ADR\Middleware\CorsMiddleware</code></td> <td>config-driven CORS headers and preflight handling; ships inert until you configure an origin allowlist</td> </tr> </tbody> </table></div><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; 2011&ndash;2026 Phalcon Framework Team<br>Licensed under the BSD 3-Clause License.<br>
+    <a href="https://docs.phalcon.io/5.24/adr-middleware/" class="_attribution-link">https://docs.phalcon.io/5.24/adr-middleware/</a>
+  </p>
+</div>

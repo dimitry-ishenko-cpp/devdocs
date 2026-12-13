@@ -1,0 +1,934 @@
+<h1>Creating a Collection Options Creator</h1>
+<p>A collection options creator is a factory function that generates configuration options for TanStack DB collections. It provides a standardized way to integrate different sync engines and data sources with TanStack DB's reactive sync-first architecture.</p>
+<h2 id="overview">Overview</h2>
+<p>Collection options creators follow a consistent pattern:</p>
+<ol>
+<li>Accept configuration specific to the sync engine</li>
+<li>Return an object that satisfies the <code>CollectionConfig</code> interface</li>
+<li>Handle sync initialization, data parsing, and transaction management</li>
+<li>Optionally provide utility functions specific to the sync engine</li>
+</ol>
+<h2 id="when-to-create-a-custom-collection">When to Create a Custom Collection</h2>
+<p>You should create a custom collection when:</p>
+<ul>
+<li>You have a dedicated sync engine (like ElectricSQL, Trailbase, Firebase, RxDB or a custom WebSocket solution)</li>
+<li>You need specific sync behaviors that aren't covered by the query collection</li>
+<li>You want to integrate with a backend that has its own sync protocol</li>
+</ul>
+<p><strong>Note</strong>: If you're just hitting an API and returning data, use the query collection instead.</p>
+<h2 id="core-requirements">Core Requirements</h2>
+<p>Every collection options creator must implement these key responsibilities:</p>
+<h3 id="1-configuration-interface">1. Configuration Interface</h3>
+<p>Define a configuration interface that extends or includes standard collection properties:</p>
+<pre data-language="typescript">// Pattern A: User provides handlers (Query / ElectricSQL style)
+interface MyCollectionConfig&lt;TItem extends object&gt; {
+  // Your sync engine specific options
+  connectionUrl: string
+  apiKey?: string
+  
+  // Standard collection properties
+  id?: string
+  schema?: StandardSchemaV1
+  getKey: (item: TItem) =&gt; string | number
+  sync?: SyncConfig&lt;TItem&gt;
+  
+  rowUpdateMode?: 'partial' | 'full'
+  
+  // User provides mutation handlers
+  onInsert?: InsertMutationFn&lt;TItem&gt;
+  onUpdate?: UpdateMutationFn&lt;TItem&gt;
+  onDelete?: DeleteMutationFn&lt;TItem&gt;
+}
+
+// Pattern B: Built-in handlers (Trailbase style)
+interface MyCollectionConfig&lt;TItem extends object&gt; 
+  extends Omit&lt;CollectionConfig&lt;TItem&gt;, 'onInsert' | 'onUpdate' | 'onDelete'&gt; {
+  // Your sync engine specific options
+  recordApi: MyRecordApi&lt;TItem&gt;
+  connectionUrl: string
+  
+  rowUpdateMode?: 'partial' | 'full'
+  
+  // Note: onInsert/onUpdate/onDelete are implemented by your collection creator
+}</pre>
+<p>Adapter-specific properties can be returned alongside the core options. TanStack DB ignores these extra properties. Development builds warn only about likely misspellings of a core option, such as <code>oninsert</code> for <code>onInsert</code>, when the correctly named option is absent. Missing or invalid required core options still throw.</p>
+<p>Keep adapter behavior in the adapter: returning <code>parse</code> or <code>serialize</code> does not make TanStack DB apply these conversions. Apply <code>parse</code> before calling <code>write</code> in your sync implementation, and apply <code>serialize</code> in mutation handlers. Put <code>rowUpdateMode</code> inside the returned <code>sync</code> object.</p>
+<h3 id="2-sync-implementation">2. Sync Implementation</h3>
+<p>Each call to the sync function starts a <strong>sync run</strong>. The run owns the callbacks and resources installed by that call until its returned cleanup ends them. A sync run may make several backend requests or open a longer-lived provider session, so it is not itself a request or provider session.</p>
+<p>The sync function is the heart of your collection. It must return a cleanup function for proper garbage collection:</p>
+<pre data-language="typescript">const sync: SyncConfig&lt;T&gt;['sync'] = (params) =&gt; {
+  const { begin, write, commit, markReady, fail } = params
+  
+  // 1. Initialize connection to your sync engine
+  const connection = initializeConnection(config)
+  const initialSyncAbort = new AbortController()
+  
+  // 2. Set up real-time subscription FIRST (prevents race conditions)
+  const eventBuffer: Array&lt;any&gt; = []
+  let isInitialSyncComplete = false
+  
+  connection.subscribe((event) =&gt; {
+    if (!isInitialSyncComplete) {
+      // Buffer events during initial sync to prevent race conditions
+      eventBuffer.push(event)
+      return
+    }
+    
+    // Process real-time events
+    begin()
+    
+    switch (event.type) {
+      case 'insert':
+        write({ type: 'insert', value: event.data })
+        break
+      case 'update':
+        write({ type: 'update', value: event.data })
+        break
+      case 'delete':
+        write({ type: 'delete', value: event.data })
+        break
+    }
+    
+    commit()
+  })
+  
+  // 3. Perform initial data fetch
+  async function initialSync() {
+    try {
+      const data = await fetchInitialData({ signal: initialSyncAbort.signal })
+      
+      begin() // Start a transaction
+      
+      for (const item of data) {
+        write({
+          type: 'insert',
+          value: item
+        })
+      }
+      
+      commit() // Commit the transaction
+      
+      // 4. Process buffered events
+      isInitialSyncComplete = true
+      if (eventBuffer.length &gt; 0) {
+        begin()
+        for (const event of eventBuffer) {
+          // Deduplicate if necessary based on your sync engine
+          write({ type: event.type, value: event.data })
+        }
+        commit()
+        eventBuffer.splice(0)
+      }
+
+      // A complete initial snapshot is now available.
+      markReady()
+    } catch (error) {
+      if (initialSyncAbort.signal.aborted) return
+      console.error('Initial sync failed:', error)
+      // No usable initial snapshot exists in this run, and this example does
+      // not retry. After readiness, report failures with reportError() instead.
+      fail(error)
+    }
+  }
+
+  initialSync()
+  
+  // 4. Return cleanup function
+  return () =&gt; {
+    initialSyncAbort.abort()
+    connection.close()
+    // Clean up any timers, intervals, or other resources
+  }
+}</pre>
+<h3 id="3-transaction-lifecycle">3. Transaction Lifecycle</h3>
+<p>Understanding the transaction lifecycle is important for correct implementation.</p>
+<p>The sync process follows this lifecycle:</p>
+<ol>
+<li>
+<strong>begin()</strong> - Start collecting changes</li>
+<li>
+<strong>write()</strong> - Add changes to the pending transaction (buffered until commit)</li>
+<li>
+<strong>commit()</strong> - Apply all changes atomically to the collection state</li>
+<li>
+<strong>markReady()</strong> - Signal that a usable initial snapshot exists</li>
+<li>
+<strong>fail(error)</strong> - Signal that you stopped trying. Before the Collection is ready, this fails the first load: the status becomes <code>error</code>, readiness waits reject with the cause, and <code>markReady()</code> afterward throws. After it, the node shows an <code>error</code>: the status and rows stay. Every later call in this sync run throws. Only <code>reload()</code> starts a new run</li>
+<li>
+<strong>reportError(error)</strong> - After the Collection is ready, report a sync problem while you keep trying. It sets the node's <code>failureReason</code> without changing its status or rows</li>
+<li>
+<strong>reportHealthy()</strong> - After the Collection is ready, report that sync works again. It clears the <code>failureReason</code>, and does nothing when nothing is wrong</li>
+</ol>
+<h3 id="reporting-failures">Reporting failures</h3>
+<p>Users see two separate signals: whether data can be shown, and whether it is still kept up to date. Follow these rules so both stay truthful:</p>
+<ol>
+<li>While you retry the initial sync, call nothing. The Collection stays <code>loading</code>.</li>
+<li>Call <code>fail(error)</code> when you give up, before or after the first <code>markReady()</code>. Do not call anything after it.</li>
+<li>After the first <code>markReady()</code>, call <code>reportError(error)</code> for a problem while you keep trying, and <code>reportHealthy()</code> when sync works again. Never discard rows because sync failed.</li>
+<li>Track the run's readiness in your <code>sync</code> function, as <code>ready</code> does below. A reload calls <code>sync</code> again while <code>collection.status</code> still shows the previous run, so status cannot tell you whether this run is ready. Write a full snapshot on the run's first commit: a reload replaces every row then.</li>
+</ol>
+<pre data-language="typescript">sync: ({ begin, write, commit, markReady, fail, reportError, reportHealthy }) =&gt; {
+  let ready = false
+  const stream = connect({
+    onData: (rows) =&gt; {
+      begin()
+      rows.forEach((row) =&gt; write({ type: "insert", value: row }))
+      commit()
+      if (!ready) {
+        markReady()
+        ready = true
+      } else {
+        reportHealthy()
+      }
+    },
+    onError: (error, { willRetry }) =&gt; {
+      if (!willRetry) fail(error)
+      else if (ready) reportError(error)
+    },
+  })
+  return () =&gt; stream.close()
+}</pre>
+<p><code>commit()</code> accepts the transaction and returns <code>true</code>. An accepted transaction always applies, in commit order. While an optimistic transaction is persisting, the accepted transaction waits. It becomes visible when that optimistic transaction settles, in the same publication that drops its optimistic state. A mutation handler can therefore await its own write without waiting for itself. A wrapping sync, such as persistence, returns a promise that resolves after its durable step. A successful <code>loadSubset</code> must await or return every commit receipt that establishes its result.</p>
+<p>The collection keeps the object you pass to <code>write()</code> as the row's stored value. Pass a new object for each update. If your source changes a row object in place and writes it again, pass the row's previous value as <code>previousValue</code>. Without it, the change already overwrote the value the collection needs to publish the update, and live queries can keep the row in a result it left. In development, the collection throws <code>SyncRowReusedWithoutPreviousValueError</code> for that write when a top-level field changed. The check compares shallow copies, so it does not detect a change inside a nested object. Pass <code>previousValue</code> for those writes too.</p>
+<pre data-language="typescript">// Changes a stored row in place, so it must name the previous value
+const previousValue = { ...row }
+row.status = `done`
+write({ type: `update`, value: row, previousValue })</pre>
+<p>For request-scoped writes, pass the request's abort signal to <code>commit(signal)</code>. If the signal has already aborted, the transaction is abandoned and the receipt rejects with <code>AbortError</code>. An accepted transaction ignores a later abort: its rows apply. To discard a stale page, check the signal before <code>commit()</code>. If the caller aborted after the page was accepted, the rows still apply, but reject the load with <code>AbortError</code> once its receipt resolves. Do not attach one request's signal to a shared stream transaction.</p>
+<p>An ordered request (one with <code>orderBy</code>) serves a prefix: every matching row from the start of the order through its boundary, the leading order value of the last row it returned, ties included. The ordered loader treats that whole prefix as loaded, so keep it whole when you refresh data the loader already holds. If your adapter refetches loaded subsets on its own, deliver every row that now sorts within a served prefix, even when it now falls between two served pages. Refetching each page alone can leave such a row in no result, and the loader receives no change that would request it. Either read each prefix again from the start of its order, or call <code>invalidateLoadedSubsets()</code> from the sync params once the refetched rows apply. Each ordered live query then repairs its window with a bounded read from the start of its order. Call it only when a refetch changed which rows a page holds, because every paging ordered live query on the Collection repairs. Do not call it for results that answer a <code>loadSubset</code> call.</p>
+<p>If an adapter supplies <code>unloadSubset</code>, release only the acquisition belonging to the supplied options. Release must be idempotent and non-throwing; the adapter owns any remote unsubscribe retry. A synchronous <code>loadSubset</code> throw must clean up resources acquired before it throws. Returning a promise transfers ownership even if that promise later rejects, so failed acquisitions must remain safe to release without affecting peers.</p>
+<p><strong>Race Condition Prevention:</strong> Many sync engines start real-time subscriptions before the initial sync completes. Your implementation MUST deduplicate events that arrive via subscription that represent the same data as the initial sync. Consider:</p>
+<ul>
+<li>Starting the listener BEFORE initial fetch and buffering events</li>
+<li>Tracking timestamps, sequence numbers, or document versions</li>
+<li>Using read timestamps or other ordering mechanisms</li>
+</ul>
+<h3 id="4-data-parsing-and-type-conversion">4. Data Parsing and Type Conversion</h3>
+<p>If your sync engine returns data with different types, provide conversion functions for specific fields:</p>
+<pre data-language="typescript">interface MyCollectionConfig&lt;TItem, TRecord&gt; {
+  // ... other config
+  
+  // Only specify conversions for fields that need type conversion
+  parse: {
+    created_at: (ts: number) =&gt; new Date(ts * 1000),  // timestamp -&gt; Date
+    updated_at: (ts: number) =&gt; new Date(ts * 1000),  // timestamp -&gt; Date
+    metadata?: (str: string) =&gt; JSON.parse(str)       // JSON string -&gt; object
+  }
+  
+  serialize: {
+    created_at: (date: Date) =&gt; Math.floor(date.valueOf() / 1000),  // Date -&gt; timestamp
+    updated_at: (date: Date) =&gt; Math.floor(date.valueOf() / 1000),  // Date -&gt; timestamp  
+    metadata?: (obj: object) =&gt; JSON.stringify(obj)                 // object -&gt; JSON string
+  }
+}</pre>
+<p><strong>Type Conversion Examples:</strong></p>
+<pre data-language="typescript">// Firebase Timestamp to Date
+parse: {
+  createdAt: (timestamp) =&gt; timestamp?.toDate?.() || new Date(timestamp),
+  updatedAt: (timestamp) =&gt; timestamp?.toDate?.() || new Date(timestamp),
+}
+
+// PostGIS geometry to GeoJSON
+parse: {
+  location: (wkb: string) =&gt; parseWKBToGeoJSON(wkb)
+}
+
+// JSON string to object with error handling
+parse: {
+  metadata: (str: string) =&gt; {
+    try {
+      return JSON.parse(str)
+    } catch {
+      return {}
+    }
+  }
+}</pre>
+<h3 id="5-schemas-and-type-transformations">5. Schemas and Type Transformations</h3>
+<p>When building a custom collection, you need to decide how to handle the relationship between your backend's storage format and the client-side types users work with in their collections.</p>
+<h4 id="two-separate-concerns">Two Separate Concerns</h4>
+<p><strong>Backend Format</strong> - The types your storage layer uses (SQLite, Postgres, Firebase, etc.)</p>
+<ul><li>Examples: Unix timestamps, ISO strings, JSON strings, PostGIS geometries</li></ul>
+<p><strong>Client Format</strong> - The types users work with in their TanStack DB collections</p>
+<ul><li>Examples: Date objects, parsed JSON, GeoJSON</li></ul>
+<p>Schemas in TanStack DB define the <strong>client format</strong> (TInput/TOutput for mutations). How you bridge between backend and client format depends on your integration design.</p>
+<h4 id="approach-1-integration-provides-parse-serialize-helpers">Approach 1: Integration Provides Parse/Serialize Helpers</h4>
+<p>For backends with specific storage formats, provide <code>parse</code>/<code>serialize</code> options that users configure:</p>
+<pre data-language="typescript">// TrailBase example: User specifies field conversions
+export function trailbaseCollectionOptions(config) {
+  return {
+    // ... getKey, schema, and sync options
+    // The sync implementation applies config.parse before calling write.
+
+    onInsert: async ({ transaction }) =&gt; {
+      const serialized = transaction.mutations.map(m =&gt;
+        serializeFields(m.modified, config.serialize)
+      )
+      await config.recordApi.createBulk(serialized)
+    }
+  }
+}
+
+// User explicitly configures conversions
+const collection = createCollection(
+  trailbaseCollectionOptions({
+    schema: todoSchema,
+    parse: {
+      created_at: (ts: number) =&gt; new Date(ts * 1000)  // Unix → Date
+    },
+    serialize: {
+      created_at: (date: Date) =&gt; Math.floor(date.valueOf() / 1000)  // Date → Unix
+    }
+  })
+)</pre>
+<p><strong>Benefits:</strong> Explicit control over type conversions. Integration handles applying them consistently.</p>
+<h4 id="approach-2-user-handles-everything-in-queryfn-handlers">Approach 2: User Handles Everything in QueryFn/Handlers</h4>
+<p>For simple APIs or when users want full control, they handle parsing/serialization themselves:</p>
+<pre data-language="typescript">// Query Collection: User handles all transformations
+const collection = createCollection(
+  queryCollectionOptions&lt;{ id: string; created_at: Date }&gt;({
+    schema: todoSchema,
+    queryKey: ['todos'],
+    queryClient,
+    getKey: (todo) =&gt; todo.id,
+    queryFn: async () =&gt; {
+      const response = await fetch('/api/todos')
+      const todos = await response.json()
+      // User manually parses to match their schema's TOutput
+      return todos.map(todo =&gt; ({
+        ...todo,
+        created_at: new Date(todo.created_at)  // ISO string → Date
+      }))
+    },
+    onInsert: async ({ transaction, collection }) =&gt; {
+      // User manually serializes for their backend
+      await fetch('/api/todos', {
+        method: 'POST',
+        body: JSON.stringify({
+          ...transaction.mutations[0].modified,
+          created_at: transaction.mutations[0].modified.created_at.toISOString()  // Date → ISO string
+        })
+      })
+      await collection.utils.refetch()
+    }
+  })
+)</pre>
+<p><strong>Benefits:</strong> Maximum flexibility, no abstraction overhead. Users see exactly what's happening.</p>
+<h4 id="approach-3-automatic-serialization-in-handlers">Approach 3: Automatic Serialization in Handlers</h4>
+<p>If your backend has well-defined types, you can automatically serialize in mutation handlers:</p>
+<pre data-language="typescript">export function myCollectionOptions(config) {
+  return {
+    onInsert: async ({ transaction }) =&gt; {
+      // Automatically serialize known types for your backend
+      const serialized = transaction.mutations.map(m =&gt; ({
+        ...m.modified,
+        // Date objects → Unix timestamps for your backend
+        created_at: m.modified.created_at instanceof Date
+          ? Math.floor(m.modified.created_at.valueOf() / 1000)
+          : m.modified.created_at
+      }))
+      await backend.insert(serialized)
+    }
+  }
+}</pre>
+<p><strong>Benefits:</strong> Least configuration for users. Integration handles backend format automatically.</p>
+<h4 id="key-design-principles">Key Design Principles</h4>
+<ol>
+<li>
+<strong>Schemas validate client mutations only</strong> - They don't affect how backend data is parsed during sync</li>
+<li>
+<strong>TOutput is the application-facing type</strong> - This is what users work with in their app</li>
+<li>
+<strong>Choose your approach based on backend constraints</strong> - Fixed types → automatic serialization; varying types → user configuration</li>
+<li>
+<strong>Document your backend format clearly</strong> - Explain what types your storage uses and how to handle them</li>
+</ol>
+<p>For more on schemas from a user perspective, see the <a href="schemas.html">Schemas guide</a>.</p>
+<h3 id="6-mutation-handler-patterns">6. Mutation Handler Patterns</h3>
+<p>There are two distinct patterns for handling mutations in collection options creators:</p>
+<h4 id="pattern-a-user-provided-handlers-query-standard">Pattern A: User-Provided Handlers (Query, Standard)</h4>
+<p>The user provides mutation handlers in the config. Your collection creator passes them through.</p>
+<p>Mutation handlers return <code>Promise&lt;void&gt;</code>. Trigger refetch or sync within the handler and await it before the handler completes.</p>
+<pre data-language="typescript">interface MyCollectionConfig&lt;TItem extends object&gt; {
+  // ... other config
+
+  // User provides these handlers
+  onInsert?: InsertMutationFn&lt;TItem&gt;
+  onUpdate?: UpdateMutationFn&lt;TItem&gt;
+  onDelete?: DeleteMutationFn&lt;TItem&gt;
+}
+
+export function myCollectionOptions&lt;TItem extends object&gt;(
+  config: MyCollectionConfig&lt;TItem&gt;
+) {
+  return {
+    // ... other options
+    sync: {
+      sync: syncFn,
+      rowUpdateMode: config.rowUpdateMode ?? 'partial'
+    },
+
+    // Pass through user-provided handlers
+    // Users handle sync coordination in their own handlers
+    onInsert: config.onInsert,
+    onUpdate: config.onUpdate,
+    onDelete: config.onDelete
+  }
+}</pre>
+<h4 id="pattern-b-built-in-handlers-trailbase-websocket-firebase">Pattern B: Built-in Handlers (Trailbase, WebSocket, Firebase)</h4>
+<p>Your collection creator implements the handlers directly using the sync engine's APIs:</p>
+<pre data-language="typescript">interface MyCollectionConfig&lt;TItem extends object&gt;
+  extends Omit&lt;CollectionConfig&lt;TItem&gt;, 'onInsert' | 'onUpdate' | 'onDelete'&gt; {
+  // ... sync engine specific config
+  // Note: onInsert/onUpdate/onDelete are NOT in the config
+}
+
+export function myCollectionOptions&lt;TItem extends object&gt;(
+  config: MyCollectionConfig&lt;TItem&gt;
+) {
+  return {
+    // ... other options
+    sync: {
+      sync: syncFn,
+      rowUpdateMode: config.rowUpdateMode ?? 'partial'
+    },
+
+    // Implement handlers using sync engine APIs
+    onInsert: async ({ transaction }) =&gt; {
+      // Handle provider-specific batch limits (e.g., Firestore's 500 limit)
+      const chunks = chunkArray(transaction.mutations, PROVIDER_BATCH_LIMIT)
+
+      for (const chunk of chunks) {
+        const ids = await config.recordApi.createBulk(
+          chunk.map(m =&gt; serialize(m.modified))
+        )
+        // Wait for these IDs to sync back before completing
+        await awaitIds(ids)
+      }
+      // Handler completes after sync coordination
+    },
+
+    onUpdate: async ({ transaction }) =&gt; {
+      const chunks = chunkArray(transaction.mutations, PROVIDER_BATCH_LIMIT)
+
+      for (const chunk of chunks) {
+        await Promise.all(
+          chunk.map(m =&gt;
+            config.recordApi.update(m.key, serialize(m.changes))
+          )
+        )
+      }
+
+      // Wait for mutations to sync back
+      await awaitIds(transaction.mutations.map(m =&gt; String(m.key)))
+    }
+  }
+}</pre>
+<p>Many providers have batch size limits (Firestore: 500, DynamoDB: 25, etc.) so chunk large transactions accordingly.</p>
+<p><strong>Key Principle:</strong> Built-in handlers should coordinate sync internally (using <code>awaitIds</code>, <code>awaitTxId</code>, or similar) and not rely on return values. The handler completes only after sync coordination is done.</p>
+<p>Choose Pattern A when users need to provide their own APIs, and Pattern B when your sync engine handles writes directly.</p>
+<h2 id="row-update-modes">Row Update Modes</h2>
+<p>Collections support two update modes:</p>
+<ul>
+<li>
+<strong><code>partial</code></strong> (default) - Updates are merged with existing data</li>
+<li>
+<strong><code>full</code></strong> - Updates replace the entire row</li>
+</ul>
+<p>Configure this in your sync config:</p>
+<pre data-language="typescript">sync: {
+  sync: syncFn,
+  rowUpdateMode: 'full' // or 'partial'
+}</pre>
+<h2 id="production-examples">Production Examples</h2>
+<p>For complete, production-ready examples, see the collection packages in the TanStack DB repository:</p>
+<ul>
+<li>
+<strong><a href="https://github.com/TanStack/db/tree/main/packages/query-db-collection" target="_blank" rel="noopener">@tanstack/query-db-collection</a></strong> - Pattern A: User-provided handlers with full refetch strategy</li>
+<li>
+<strong><a href="https://github.com/TanStack/db/tree/main/packages/trailbase-db-collection" target="_blank" rel="noopener">@tanstack/trailbase-db-collection</a></strong> - Pattern B: Built-in handlers with ID-based tracking</li>
+<li>
+<strong><a href="https://github.com/TanStack/db/tree/main/packages/electric-db-collection" target="_blank" rel="noopener">@tanstack/electric-db-collection</a></strong> - Pattern A: Transaction ID tracking with complex sync protocols</li>
+<li>
+<strong><a href="https://github.com/TanStack/db/tree/main/packages/rxdb-db-collection" target="_blank" rel="noopener">@tanstack/rxdb-db-collection</a></strong> - Pattern B: Built-in handlers that bridge <a href="https://rxdb.info" target="_blank" rel="noopener">RxDB</a> change streams into TanStack DB's sync lifecycle</li>
+</ul>
+<h3 id="key-lessons-from-production-collections">Key Lessons from Production Collections</h3>
+<p><strong>From Query Collection:</strong></p>
+<ul>
+<li>Simplest approach: Full refetch after mutations</li>
+<li>Best for: APIs without real-time sync</li>
+<li>Pattern: User provides <code>onInsert/onUpdate/onDelete</code> handlers</li>
+</ul>
+<p><strong>From Trailbase Collection:</strong></p>
+<ul>
+<li>Shows ID-based optimistic state management</li>
+<li>Handles provider batch limits (chunking large operations)</li>
+<li>Pattern: Collection provides mutation handlers using record API</li>
+</ul>
+<p><strong>From Electric Collection:</strong></p>
+<ul>
+<li>Complex transaction ID tracking for distributed sync</li>
+<li>Demonstrates advanced deduplication techniques</li>
+<li>Shows how to wrap user handlers with sync coordination</li>
+</ul>
+<p><strong>From RxDB Collection:</strong></p>
+<ul>
+<li>Uses RxDB's built-in queries and change streams</li>
+<li>Uses <code>RxCollection.$</code> to subscribe to inserts/updates/deletes and forward them to TanStack DB with begin-write-commit</li>
+<li>Implements built-in mutation handlers (onInsert, onUpdate, onDelete) that call RxDB APIs (bulkUpsert, incrementalPatch, bulkRemove)</li>
+</ul>
+<h2 id="complete-example-websocket-collection">Complete Example: WebSocket Collection</h2>
+<p>Here's a complete example of a WebSocket-based collection options creator that demonstrates the full round-trip flow:</p>
+<ol>
+<li>Client sends transaction with all mutations batched together</li>
+<li>Server processes the transaction and may modify the data (validation, timestamps, etc.)</li>
+<li>Server sends back acknowledgment and the actual processed data</li>
+<li>Client waits for this round-trip before dropping optimistic state</li>
+</ol>
+<pre data-language="typescript">import type {
+  CollectionConfig,
+  SyncConfig,
+  InsertMutationFnParams,
+  UpdateMutationFnParams,
+  DeleteMutationFnParams,
+  UtilsRecord
+} from '@tanstack/db'
+
+interface WebSocketMessage&lt;T&gt; {
+  type: 'insert' | 'update' | 'delete' | 'sync' | 'transaction' | 'ack'
+  data?: T | T[]
+  mutations?: Array&lt;{
+    type: 'insert' | 'update' | 'delete'
+    data: T
+    id?: string
+  }&gt;
+  transactionId?: string
+  id?: string
+}
+
+interface WebSocketCollectionConfig&lt;TItem extends object&gt;
+  extends Omit&lt;CollectionConfig&lt;TItem&gt;, 'onInsert' | 'onUpdate' | 'onDelete' | 'sync'&gt; {
+  url: string
+  reconnectInterval?: number
+  
+  // Note: onInsert/onUpdate/onDelete are handled by the WebSocket connection
+  // Users don't provide these handlers
+}
+
+interface WebSocketUtils extends UtilsRecord {
+  reconnect: () =&gt; void
+  getConnectionState: () =&gt; 'connected' | 'disconnected' | 'connecting'
+}
+
+export function webSocketCollectionOptions&lt;TItem extends object&gt;(
+  config: WebSocketCollectionConfig&lt;TItem&gt;
+): CollectionConfig&lt;TItem&gt; &amp; { utils: WebSocketUtils } {
+  let ws: WebSocket | null = null
+  let reconnectTimer: NodeJS.Timeout | null = null
+  let connectionState: 'connected' | 'disconnected' | 'connecting' = 'disconnected'
+  
+  // Track pending transactions awaiting acknowledgment
+  const pendingTransactions = new Map&lt;string, {
+    resolve: () =&gt; void
+    reject: (error: Error) =&gt; void
+    timeout: NodeJS.Timeout
+  }&gt;()
+  
+  const sync: SyncConfig&lt;TItem&gt;['sync'] = (params) =&gt; {
+    const { begin, write, commit, markReady } = params
+    
+    function connect() {
+      connectionState = 'connecting'
+      ws = new WebSocket(config.url)
+      
+      ws.onopen = () =&gt; {
+        connectionState = 'connected'
+        // Request initial sync
+        ws.send(JSON.stringify({ type: 'sync' }))
+      }
+      
+      ws.onmessage = (event) =&gt; {
+        const message: WebSocketMessage&lt;TItem&gt; = JSON.parse(event.data)
+        
+        switch (message.type) {
+          case 'sync':
+            // Initial sync with array of items
+            begin()
+            if (Array.isArray(message.data)) {
+              for (const item of message.data) {
+                write({ type: 'insert', value: item })
+              }
+            }
+            commit()
+            markReady()
+            break
+            
+          case 'insert':
+          case 'update':
+          case 'delete':
+            // Real-time updates from other clients
+            begin()
+            write({ 
+              type: message.type, 
+              value: message.data as TItem 
+            })
+            commit()
+            break
+            
+          case 'ack':
+            // Server acknowledged our transaction
+            if (message.transactionId) {
+              const pending = pendingTransactions.get(message.transactionId)
+              if (pending) {
+                clearTimeout(pending.timeout)
+                pendingTransactions.delete(message.transactionId)
+                pending.resolve()
+              }
+            }
+            break
+            
+          case 'transaction':
+            // Server sending back the actual data after processing our transaction
+            if (message.mutations) {
+              begin()
+              for (const mutation of message.mutations) {
+                write({
+                  type: mutation.type,
+                  value: mutation.data
+                })
+              }
+              commit()
+            }
+            break
+        }
+      }
+      
+      ws.onerror = (error) =&gt; {
+        console.error('WebSocket error:', error)
+        connectionState = 'disconnected'
+      }
+      
+      ws.onclose = () =&gt; {
+        connectionState = 'disconnected'
+        // Auto-reconnect
+        if (!reconnectTimer) {
+          reconnectTimer = setTimeout(() =&gt; {
+            reconnectTimer = null
+            connect()
+          }, config.reconnectInterval || 5000)
+        }
+      }
+    }
+    
+    // Start connection
+    connect()
+    
+    // Return cleanup function
+    return () =&gt; {
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer)
+        reconnectTimer = null
+      }
+      if (ws) {
+        ws.close()
+        ws = null
+      }
+    }
+  }
+  
+  // Helper function to send transaction and wait for server acknowledgment
+  const sendTransaction = async (
+    params: InsertMutationFnParams&lt;TItem&gt; | UpdateMutationFnParams&lt;TItem&gt; | DeleteMutationFnParams&lt;TItem&gt;
+  ): Promise&lt;void&gt; =&gt; {
+    if (ws?.readyState !== WebSocket.OPEN) {
+      throw new Error('WebSocket not connected')
+    }
+    
+    const transactionId = crypto.randomUUID()
+    
+    // Convert all mutations in the transaction to the wire format
+    const mutations = params.transaction.mutations.map(mutation =&gt; ({
+      type: mutation.type,
+      id: mutation.key,
+      data: mutation.type === 'delete' ? undefined : 
+           mutation.type === 'update' ? mutation.changes : 
+           mutation.modified
+    }))
+    
+    // Send the entire transaction at once
+    ws.send(JSON.stringify({
+      type: 'transaction',
+      transactionId,
+      mutations
+    }))
+    
+    // Wait for server acknowledgment
+    return new Promise&lt;void&gt;((resolve, reject) =&gt; {
+      const timeout = setTimeout(() =&gt; {
+        pendingTransactions.delete(transactionId)
+        reject(new Error(`Transaction ${transactionId} timed out`))
+      }, 10000) // 10 second timeout
+      
+      pendingTransactions.set(transactionId, {
+        resolve,
+        reject,
+        timeout
+      })
+    })
+  }
+  
+  // All mutation handlers use the same transaction sender
+  // Handlers wait for server acknowledgment before completing
+  const onInsert = async (params: InsertMutationFnParams&lt;TItem&gt;): Promise&lt;void&gt; =&gt; {
+    await sendTransaction(params)
+    // Handler completes after server confirms the transaction
+  }
+
+  const onUpdate = async (params: UpdateMutationFnParams&lt;TItem&gt;): Promise&lt;void&gt; =&gt; {
+    await sendTransaction(params)
+  }
+
+  const onDelete = async (params: DeleteMutationFnParams&lt;TItem&gt;): Promise&lt;void&gt; =&gt; {
+    await sendTransaction(params)
+  }
+  
+  return {
+    id: config.id,
+    schema: config.schema,
+    getKey: config.getKey,
+    sync: { sync },
+    onInsert,
+    onUpdate,
+    onDelete,
+    utils: {
+      reconnect: () =&gt; {
+        if (ws) ws.close()
+        connect()
+      },
+      getConnectionState: () =&gt; connectionState
+    }
+  }
+}</pre>
+<h2 id="usage-example">Usage Example</h2>
+<pre data-language="typescript">import { DbClient, collectionOptions } from '@tanstack/react-db'
+import { webSocketCollectionOptions } from './websocket-collection'
+
+const db = new DbClient()
+
+const todosCollection = collectionOptions('todos', () =&gt;
+  webSocketCollectionOptions({
+    id: 'todos',
+    url: 'ws://localhost:8080/todos',
+    getKey: (todo) =&gt; todo.id,
+    schema: todoSchema,
+    // Note: No onInsert/onUpdate/onDelete - handled by WebSocket automatically
+  })
+)
+
+const todos = db.collection(todosCollection)
+
+// Use the collection
+todos.insert({ id: '1', text: 'Buy milk', completed: false })
+
+// Access utilities
+todos.utils.getConnectionState() // 'connected'
+todos.utils.reconnect() // Force reconnect</pre>
+<h2 id="advanced-managing-optimistic-state">Advanced: Managing Optimistic State</h2>
+<p>A critical challenge in sync-first apps is knowing when to drop optimistic state. When a user makes a change:</p>
+<ol>
+<li>The UI updates immediately (optimistic update)</li>
+<li>A mutation is sent to the backend</li>
+<li>The backend processes and persists the change</li>
+<li>The change syncs back to the client</li>
+<li>The optimistic state should be dropped in favor of the synced data</li>
+</ol>
+<p>The key question is: <strong>How do you know when step 4 is complete?</strong></p>
+<h3 id="strategy-1-built-in-provider-methods-recommended">Strategy 1: Built-in Provider Methods (Recommended)</h3>
+<p>Many providers offer built-in methods to wait for sync completion:</p>
+<pre data-language="typescript">// Firebase
+await waitForPendingWrites(firestore)
+
+// Custom WebSocket
+await websocket.waitForAck(transactionId)</pre>
+<h3 id="strategy-2-transaction-id-tracking-electricsql">Strategy 2: Transaction ID Tracking (ElectricSQL)</h3>
+<p>ElectricSQL returns transaction IDs that you can track:</p>
+<pre data-language="typescript">// Track seen transaction IDs
+const seenTxids = new Store&lt;Set&lt;number&gt;&gt;(new Set())
+
+// In sync, track txids from incoming messages
+if (message.headers.txids) {
+  message.headers.txids.forEach(txid =&gt; {
+    seenTxids.setState(prev =&gt; new Set([...prev, txid]))
+  })
+}
+
+// Electric-specific: expose awaitTxId through collection.utils so handlers
+// can coordinate txid-based sync before they complete
+const wrappedOnInsert = async (params) =&gt; {
+  // The user handler persists the mutation, then calls
+  // await params.collection.utils.awaitTxId(txid) internally.
+  await config.onInsert!(params)
+}
+
+// Utility function to wait for a txid
+const awaitTxId = (txId: number): Promise&lt;boolean&gt; =&gt; {
+  if (seenTxids.state.has(txId)) return Promise.resolve(true)
+  
+  return new Promise((resolve) =&gt; {
+    const unsubscribe = seenTxids.subscribe(() =&gt; {
+      if (seenTxids.state.has(txId)) {
+        unsubscribe()
+        resolve(true)
+      }
+    })
+  })
+}</pre>
+<h3 id="strategy-3-id-based-tracking-trailbase">Strategy 3: ID-Based Tracking (Trailbase)</h3>
+<p>Trailbase tracks when specific record IDs have been synced:</p>
+<pre data-language="typescript">// Track synced IDs with timestamps
+const seenIds = new Store(new Map&lt;string, number&gt;())
+
+// In sync, mark IDs as seen
+write({ type: 'insert', value: item })
+seenIds.setState(prev =&gt; new Map(prev).set(item.id, Date.now()))
+
+// Wait for specific IDs after mutations
+const wrappedOnInsert = async (params) =&gt; {
+  const ids = await config.recordApi.createBulk(items)
+
+  // Wait for all IDs to be synced back before handler completes
+  await awaitIds(ids)
+}
+
+const awaitIds = (ids: string[]): Promise&lt;void&gt; =&gt; {
+  const allSynced = ids.every(id =&gt; seenIds.state.has(id))
+  if (allSynced) return Promise.resolve()
+  
+  return new Promise((resolve) =&gt; {
+    const unsubscribe = seenIds.subscribe((state) =&gt; {
+      if (ids.every(id =&gt; state.has(id))) {
+        unsubscribe()
+        resolve()
+      }
+    })
+  })
+}</pre>
+<h3 id="strategy-4-version-timestamp-tracking">Strategy 4: Version/Timestamp Tracking</h3>
+<p>Track version numbers or timestamps to detect when data is fresh:</p>
+<pre data-language="typescript">// Track latest sync timestamp
+let lastSyncTime = 0
+
+// In mutations, record when the operation was sent
+const wrappedOnUpdate = async (params) =&gt; {
+  const mutationTime = Date.now()
+  await config.onUpdate(params)
+
+  // Wait for sync to catch up before handler completes
+  await waitForSync(mutationTime)
+}
+
+const waitForSync = (afterTime: number): Promise&lt;void&gt; =&gt; {
+  if (lastSyncTime &gt; afterTime) return Promise.resolve()
+  
+  return new Promise((resolve) =&gt; {
+    const check = setInterval(() =&gt; {
+      if (lastSyncTime &gt; afterTime) {
+        clearInterval(check)
+        resolve()
+      }
+    }, 100)
+  })
+}</pre>
+<h3 id="strategy-5-refetch-query-collection">Strategy 5: Refetch (Query Collection)</h3>
+<p>The query collection pattern has users refetch after mutations:</p>
+<pre data-language="typescript">// Pattern A: User provides handlers and manages refetch
+export function queryCollectionOptions&lt;TItem&gt;(config) {
+  return {
+    // ... other options
+
+    // User provides handlers and they handle refetch themselves
+    onInsert: config.onInsert,  // User calls collection.utils.refetch() in their handler
+    onUpdate: config.onUpdate,
+    onDelete: config.onDelete,
+
+    utils: {
+      refetch: () =&gt; {
+        // Refetch implementation that syncs fresh data
+        // automatically dropping optimistic state
+      }
+    }
+  }
+}
+
+// Usage: User refetches in their handler
+const collection = createCollection(
+  queryCollectionOptions({
+    onInsert: async ({ transaction, collection }) =&gt; {
+      await api.createTodos(transaction.mutations.map(m =&gt; m.modified))
+      // User explicitly triggers refetch
+      await collection.utils.refetch()
+    }
+  })
+)</pre>
+<h3 id="choosing-a-strategy">Choosing a Strategy</h3>
+<ul>
+<li>
+<strong>Built-in Methods</strong>: Best when your provider offers sync completion APIs</li>
+<li>
+<strong>Transaction IDs</strong>: Best when your backend provides reliable transaction tracking</li>
+<li>
+<strong>ID-Based</strong>: Good for systems where each mutation returns the affected IDs</li>
+<li>
+<strong>Full Refetch</strong>: Simplest but least efficient; good for small datasets</li>
+<li>
+<strong>Version/Timestamp</strong>: Works when your sync includes reliable ordering information</li>
+</ul>
+<h3 id="implementation-tips">Implementation Tips</h3>
+<ol>
+<li>
+<strong>Always wait for sync</strong> in your mutation handlers to ensure optimistic state is properly managed</li>
+<li>
+<strong>Handle timeouts</strong> - Don't wait forever for sync confirmation</li>
+<li>
+<strong>Clean up tracking data</strong> - Remove old txids/IDs to prevent memory leaks</li>
+<li>
+<strong>Provide utilities</strong> - Export functions like <code>awaitTxId</code> or <code>awaitSync</code> for advanced use cases</li>
+</ol>
+<h2 id="best-practices">Best Practices</h2>
+<ol>
+<li>
+<strong>Report initial sync status</strong> - Call <code>markReady()</code> after a usable snapshot, or <code>fail(error)</code> when you give up on the initial sync</li>
+<li>
+<strong>Report health after readiness</strong> - Use <code>reportError()</code> and <code>reportHealthy()</code> once the Collection is ready; recovery from an initial error is a restart, not a later <code>markReady()</code>
+</li>
+<li>
+<strong>Clean up resources</strong> - Return a cleanup function from sync to prevent memory leaks</li>
+<li>
+<strong>Batch operations</strong> - Use begin/commit to batch multiple changes for better performance</li>
+<li>
+<strong>Race Conditions</strong> - Start listeners before initial fetch and buffer events</li>
+<li>
+<strong>Type safety</strong> - Use TypeScript generics to maintain type safety throughout</li>
+<li>
+<strong>Provide utilities</strong> - Export sync-engine-specific utilities for advanced use cases</li>
+<li>
+<strong>Coordinate sync in handlers</strong> - Mutation handlers should await sync internally. For Electric collections, use <code>await collection.utils.awaitTxId(txid)</code>.</li>
+</ol>
+<h2 id="testing-your-collection">Testing Your Collection</h2>
+<p>Test your collection options creator with:</p>
+<ol>
+<li>
+<strong>Unit tests</strong> - Test sync logic, data transformations</li>
+<li>
+<strong>Integration tests</strong> - Test with real sync engine</li>
+<li>
+<strong>Error scenarios</strong> - Connection failures, invalid data</li>
+<li>
+<strong>Performance</strong> - Large datasets, frequent updates</li>
+</ol>
+<h2 id="conclusion">Conclusion</h2>
+<p>Creating a collection options creator allows you to integrate any sync engine with TanStack DB's powerful sync-first architecture. Follow the patterns shown here, and you'll have a robust, type-safe integration that provides excellent developer experience.</p><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; 2021-present Tanner Linsley<br>Licensed under the MIT License.<br>
+    <a href="https://tanstack.com/db/latest/docs/guides/collection-options-creator" class="_attribution-link">https://tanstack.com/db/latest/docs/guides/collection-options-creator</a>
+  </p>
+</div>

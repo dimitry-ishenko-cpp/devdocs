@@ -1,0 +1,148 @@
+<div id="top-content"> <div class="heading-with-actions top-heading"> <h1> <span translate="no">Ecto.Encrypted</span> <small>behaviour</small>  </h1>  <a href="https://github.com/elixir-ecto/ecto/blob/v3.15.0/lib/ecto/encrypted.ex#L1" title="View Source" class="source" rel="help nofollow">Source</a> </div> <section id="moduledoc"> <p>Defines a type that encrypts values before writing them to the database.</p>
+<p>Encryption uses Erlang's <code class="inline">:crypto</code> module directly and any AEAD cipher it supports, such as <code class="inline">:aes_256_gcm</code>, <code class="inline">:aes_128_gcm</code>, <code class="inline">:aes_256_ccm</code>, and <code class="inline">:chacha20_poly1305</code>.</p>
+<p>Each value is encrypted with its own key, derived with HMAC-SHA256 from the configured key and a random salt.</p>
+<h2 id="module-usage" class="section-heading">
+<span class="text">Usage</span>
+</h2>
+<p>First define a module that uses <a href="ecto.encrypted.html"><code class="inline">Ecto.Encrypted</code></a> and implements the <a href="#c:keys/0"><code class="inline">keys/0</code></a> callback:</p>
+<pre data-language="elixir">defmodule MyApp.Encrypted do
+  use Ecto.Encrypted
+
+  @impl true
+  def keys do
+    [
+      %{
+        tag: "v1",
+        cipher: :aes_256_gcm,
+        key: Application.fetch_env!(:my_app, :encryption_key_v1)
+      }
+    ]
+  end
+end</pre>
+<p>Now use it as the type of a field:</p>
+<pre data-language="elixir">schema "users" do
+  field :ssn, MyApp.Encrypted, redact: true
+end</pre>
+<p>The column must be a binary one. In migrations, use <code class="inline">:binary</code>.</p>
+<p>Remember to pass <code class="inline">redact: true</code> to the field. Otherwise the decrypted value may show up when inspecting the struct, which includes logs and error reports.</p>
+<h2 id="module-keys" class="section-heading">
+<span class="text">Keys</span>
+</h2>
+<p><a href="#c:keys/0"><code class="inline">keys/0</code></a> returns a list of keys. Each key is a map with the following fields:</p>
+<ul>
+<li>
+<code class="inline">:tag</code> - a binary of 1 to 255 bytes identifying the key</li>
+<li>
+<code class="inline">:cipher</code> - an AEAD cipher supported by <code class="inline">:crypto</code>
+</li>
+<li>
+<code class="inline">:key</code> - the key itself, as a binary</li>
+</ul>
+<p>Other fields are ignored.</p>
+<p>The first key in the list is used for encryption. All keys can be used for decryption. The tag is stored as a prefix of each encrypted value, so we know which key to use when decrypting. The cipher is never stored, so it can't be chosen by whoever writes to the database.</p>
+<p>Keys must be random and have the exact length required by the cipher, which is 32 bytes for all ciphers above except <code class="inline">:aes_128_gcm</code>. You can generate one with:</p>
+<pre data-language="elixir">$ elixir -e ':crypto.strong_rand_bytes(32) |&gt; Base.encode64() |&gt; IO.puts()'
+</pre>
+<p>Then store it in an environment variable and read it in your <code class="inline">config/runtime.exs</code>:</p>
+<pre data-language="elixir">if config_env() == :prod do
+  config :my_app,
+    encryption_key_v1: Base.decode64!(System.fetch_env!("ENCRYPTION_KEY_V1"))
+end</pre>
+<p>For development and test, you can set fixed keys in <code class="inline">config/dev.exs</code> and <code class="inline">config/test.exs</code> respectively. Use different keys per environment. Never store keys in module attributes, as they would then be written to <code class="inline">.beam</code> files.</p>
+<p>These keys are only for data stored in your database. Do not use or derive them from secrets shared with other parts of your system, such as Phoenix's <code class="inline">secret_key_base</code>. Those secrets may be rotated for reasons unrelated to your data, and doing so would make all of your encrypted data unreadable.</p>
+<h2 id="module-key-and-cipher-rotation" class="section-heading">
+<span class="text">Key and cipher rotation</span>
+</h2>
+<p>To rotate keys or change ciphers, add a new key with a new tag to the beginning of the list:</p>
+<pre data-language="elixir">def keys do
+  [
+    %{
+      tag: "v2",
+      cipher: :chacha20_poly1305,
+      key: Application.fetch_env!(:my_app, :encryption_key_v2)
+    },
+    %{
+      tag: "v1",
+      cipher: :aes_256_gcm,
+      key: Application.fetch_env!(:my_app, :encryption_key_v1)
+    }
+  ]
+end</pre>
+<p>New values are encrypted with <code class="inline">"v2"</code> and existing values are still decrypted with <code class="inline">"v1"</code>. You can remove a key once all data encrypted with it has been re-encrypted.</p>
+<p>Loading and saving a struct again does not re-encrypt its data, as the decrypted value does not change. Use <a href="ecto.changeset.html#force_change/3"><code class="inline">Ecto.Changeset.force_change/3</code></a> to force the field to be written:</p>
+<pre data-language="elixir">user
+|&gt; Ecto.Changeset.change()
+|&gt; Ecto.Changeset.force_change(:ssn, user.ssn)
+|&gt; Repo.update!()</pre>
+<h2 id="module-encoding" class="section-heading">
+<span class="text">Encoding</span>
+</h2>
+<p>By default, only binaries can be encrypted. You can encrypt other values by implementing the <a href="#c:encode/1"><code class="inline">encode/1</code></a> and <a href="#c:decode/1"><code class="inline">decode/1</code></a> callbacks, plus the <a href="ecto.type.html#c:cast/1"><code class="inline">Ecto.Type.cast/1</code></a> callback to cast external input:</p>
+<pre data-language="elixir">defmodule MyApp.EncryptedMap do
+  use Ecto.Encrypted
+
+  @impl true
+  defdelegate keys, to: MyApp.Encrypted
+
+  @impl true
+  def cast(value) when is_map(value), do: {:ok, value}
+  def cast(_value), do: :error
+
+  @impl true
+  def encode(value), do: {:ok, JSON.encode!(value)}
+
+  @impl true
+  def decode(binary) do
+    case JSON.decode(binary) do
+      {:ok, value} -&gt; {:ok, value}
+      {:error, _} -&gt; :error
+    end
+  end
+end</pre>
+<p>The example above uses the <a href="https://elixir.hexdocs.pm/JSON.html"><code class="inline">JSON</code></a> module from Elixir v1.18+. As with the <code class="inline">:map</code> type, keys are returned as strings after loading.</p>
+<h3 id="module-padding" class="section-heading">
+<span class="text">Padding</span>
+</h3>
+<p>Encryption hides the contents of a value but not its length: the encrypted value grows with the original one. For fields with few possible values, such as <code class="inline">"yes"</code> and <code class="inline">"no"</code>, the length alone may reveal the value.</p>
+<p>You can hide the length by padding values in <a href="#c:encode/1"><code class="inline">encode/1</code></a>, so all values are rounded up to the same size or to multiples of a given size. Padding is encrypted along with the value and removed in <a href="#c:decode/1"><code class="inline">decode/1</code></a>. Since JSON ignores trailing whitespace, padding JSON only requires changing <a href="#c:encode/1"><code class="inline">encode/1</code></a> in the example above:</p>
+<pre data-language="elixir">@impl true
+def encode(value) do
+  json = JSON.encode!(value)
+  padding = rem(64 - rem(byte_size(json), 64), 64)
+  {:ok, json &lt;&gt; :binary.copy(" ", padding)}
+end</pre>
+<p>For other formats, make sure the padding can always be told apart from the value. For example, add a <code class="inline">0x80</code> byte followed by zeros, and remove everything from the last <code class="inline">0x80</code> byte onwards when decoding. If you add padding to a field with existing data, <a href="#c:decode/1"><code class="inline">decode/1</code></a> must also handle values written without padding.</p>
+<h2 id="module-limitations" class="section-heading">
+<span class="text">Limitations</span>
+</h2>
+<p>Each value is encrypted with a random nonce, so encrypting the same value twice gives different results. This means you can't query encrypted fields: <code class="inline">where: u.ssn == ^ssn</code> will never match. If you need to look up encrypted values, store a hash of them in a separate column using <a href="ecto.hmac.html"><code class="inline">Ecto.HMAC</code></a>.</p>
+<p>Encrypted values are stored as raw binaries, so they can't be stored in fields of embedded schemas that are saved as JSON.</p>
+<h2 id="module-using-outside-of-ecto" class="section-heading">
+<span class="text">Using outside of Ecto</span>
+</h2>
+<p><code class="inline">use Ecto.Encrypted</code> also defines <code class="inline">encrypt/1</code> and <code class="inline">decrypt/1</code> in your module, which encrypt and decrypt binaries using its keys. These functions skip <a href="#c:encode/1"><code class="inline">encode/1</code></a> and <a href="#c:decode/1"><code class="inline">decode/1</code></a>.</p> </section> </div> <section id="summary" class="details-list"> <h2 class="section-heading">  <span class="text">Summary</span> </h2> <dl class="summary-types summary"> <h3> <a href="#types">Types</a> </h3> <div class="summary-row"> <dt class="summary-signature"> <a href="#t:key/0" data-no-tooltip="" translate="no">key()</a> </dt> <dd class="summary-synopsis"><p>A tag, an AEAD cipher supported by <code class="inline">:crypto</code>, and a key</p></dd> </div> </dl> <dl class="summary-callbacks summary"> <h3> <a href="#callbacks">Callbacks</a> </h3> <div class="summary-row"> <dt class="summary-signature"> <a href="#c:decode/1" data-no-tooltip="" translate="no">decode(binary)</a> </dt> <dd class="summary-synopsis"><p>Decodes a decrypted binary back into a value.</p></dd> </div> <div class="summary-row"> <dt class="summary-signature"> <a href="#c:encode/1" data-no-tooltip="" translate="no">encode(term)</a> </dt> <dd class="summary-synopsis"><p>Encodes a value into a binary to be encrypted.</p></dd> </div> <div class="summary-row"> <dt class="summary-signature"> <a href="#c:keys/0" data-no-tooltip="" translate="no">keys()</a> </dt> <dd class="summary-synopsis"><p>Returns the list of keys.</p></dd> </div> </dl> <dl class="summary-functions summary"> <h3> <a href="#functions">Functions</a> </h3> <div class="summary-row"> <dt class="summary-signature"> <a href="#decrypt/2" data-no-tooltip="" translate="no">decrypt(keys, binary)</a> </dt> <dd class="summary-synopsis"><p>Decrypts <code class="inline">binary</code> using the key whose tag matches the one in <code class="inline">binary</code>.</p></dd> </div> <div class="summary-row"> <dt class="summary-signature"> <a href="#encrypt/2" data-no-tooltip="" translate="no">encrypt(arg1, plaintext)</a> </dt> <dd class="summary-synopsis"><p>Encrypts <code class="inline">plaintext</code> using the first key in <code class="inline">keys</code>.</p></dd> </div> </dl> </section> <section id="types" class="details-list"> <h2 class="section-heading">  <span class="text">Types</span> </h2> <div class="types-list"> <section class="detail"> <h3 class="detail-header" id="t:key/0">key()<a href="https://github.com/elixir-ecto/ecto/blob/v3.15.0/lib/ecto/encrypted.ex#L194" class="source">Source</a>
+</h3> <section class="docstring"> <div class="specs"> <pre translate="no" data-language="elixir">@type key() :: %{
+  :tag =&gt; binary(),
+  :cipher =&gt; atom(),
+  :key =&gt; binary(),
+  optional(atom()) =&gt; term()
+}</pre> </div> <p>A tag, an AEAD cipher supported by <code class="inline">:crypto</code>, and a key</p> </section> </section> </div> </section> <section id="callbacks" class="details-list"> <h2 class="section-heading">  <span class="text">Callbacks</span> </h2> <div class="callbacks-list"> <section class="detail"> <h3 class="detail-header" id="c:decode/1">decode(binary)<a href="https://github.com/elixir-ecto/ecto/blob/v3.15.0/lib/ecto/encrypted.ex#L216" class="source">Source</a>
+</h3> <section class="docstring"> <div class="specs"> <pre translate="no" data-language="elixir">@callback decode(binary()) :: {:ok, term()} | :error</pre> </div> <p>Decodes a decrypted binary back into a value.</p>
+<p>Defaults to returning the binary as is.</p> </section> </section> <section class="detail"> <h3 class="detail-header" id="c:encode/1">encode(term)<a href="https://github.com/elixir-ecto/ecto/blob/v3.15.0/lib/ecto/encrypted.ex#L209" class="source">Source</a>
+</h3> <section class="docstring"> <div class="specs"> <pre translate="no" data-language="elixir">@callback encode(term()) :: {:ok, binary()} | :error</pre> </div> <p>Encodes a value into a binary to be encrypted.</p>
+<p>Defaults to accepting only binaries.</p> </section> </section> <section class="detail"> <h3 class="detail-header" id="c:keys/0">keys()<a href="https://github.com/elixir-ecto/ecto/blob/v3.15.0/lib/ecto/encrypted.ex#L202" class="source">Source</a>
+</h3> <section class="docstring"> <div class="specs"> <pre translate="no" data-language="elixir">@callback keys() :: [key(), ...]</pre> </div> <p>Returns the list of keys.</p>
+<p>The first key is used for encryption and all keys can be used for decryption.</p> </section> </section> </div> </section> <section id="functions" class="details-list"> <h2 class="section-heading">  <span class="text">Functions</span> </h2> <div class="functions-list"> <section class="detail"> <h3 class="detail-header" id="decrypt/2">decrypt(keys, binary)<a href="https://github.com/elixir-ecto/ecto/blob/v3.15.0/lib/ecto/encrypted.ex#L314" class="source">Source</a>
+</h3> <section class="docstring"> <div class="specs"> <pre translate="no" data-language="elixir">@spec decrypt([key(), ...], binary()) :: {:ok, binary()} | :error</pre> </div> <p>Decrypts <code class="inline">binary</code> using the key whose tag matches the one in <code class="inline">binary</code>.</p>
+<p>Returns <code class="inline">:error</code> if no key matches the tag or if the data has been tampered with. Raises <a href="https://elixir.hexdocs.pm/ArgumentError.html"><code class="inline">ArgumentError</code></a> if the matching key is invalid.</p> </section> </section> <section class="detail"> <h3 class="detail-header" id="encrypt/2">encrypt(arg1, plaintext)<a href="https://github.com/elixir-ecto/ecto/blob/v3.15.0/lib/ecto/encrypted.ex#L288" class="source">Source</a>
+</h3> <section class="docstring"> <div class="specs"> <pre translate="no" data-language="elixir">@spec encrypt([key(), ...], binary()) :: binary()</pre> </div> <p>Encrypts <code class="inline">plaintext</code> using the first key in <code class="inline">keys</code>.</p>
+<p>The value key is derived by computing <code class="inline">HMAC-SHA256(key, "Ecto.Encrypted" &lt;&gt; salt)</code>, truncated to the cipher's key length, where <code class="inline">salt</code> is 12 random bytes. The result has the format:</p>
+<pre data-language="elixir">&lt;&lt;1, byte_size(tag)::8, tag::binary, salt::binary-12, iv::binary,
+  ciphertext::binary, auth_tag::binary-16&gt;&gt;</pre>
+<p>where <code class="inline">1</code> is the version of the format. The version, the tag, and its size are authenticated as additional data.</p>
+<p>Raises <a href="https://elixir.hexdocs.pm/ArgumentError.html"><code class="inline">ArgumentError</code></a> if the first key is invalid.</p> </section> </section> </div> </section> <footer class="footer"> <p> <span class="line"> <a href="https://hex.pm/packages/ecto/3.15.0">Hex Package</a> <a href="https://preview.hex.pm/preview/ecto/3.15.0">Hex Preview</a> </span> <span class="line"> <button class="a-main footer-button display-quick-switch" title="Go to package docs"> Go to package docs </button> <a href="llms.txt.html" target="_blank"> View llms.txt </a> <a href="ecto.epub.html"> Download ePub version </a> </span> </p> <p class="built-using"> Built using <a href="https://github.com/elixir-lang/ex_doc" title="ExDoc" target="_blank" rel="help noopener nofollow" translate="no">ExDoc</a> (v0.40.5) for the <a href="https://elixir-lang.org" title="Elixir" target="_blank" translate="no">Elixir programming language</a> </p> </footer><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; 2014 Chris McCord<br>Licensed under the MIT License.<br>
+    <a href="https://ecto.hexdocs.pm/Ecto.Encrypted.html" class="_attribution-link">https://ecto.hexdocs.pm/Ecto.Encrypted.html</a>
+  </p>
+</div>

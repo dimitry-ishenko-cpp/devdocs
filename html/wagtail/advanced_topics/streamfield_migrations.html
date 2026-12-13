@@ -1,0 +1,354 @@
+<h1 id="id1">StreamField migrations</h1> <section id="migrating-richtextfields-to-streamfield"> <h2 id="streamfield-migrating-richtext">Migrating RichTextFields to StreamField</h2> <p>If you change an existing RichTextField to a StreamField, the database migration will complete with no errors, since both fields use a text column within the database. However, StreamField uses a JSON representation for its data, so the existing text requires an extra conversion step to become accessible again. For this to work, the StreamField needs to include a RichTextBlock as one of the available block types. Create the migration as normal using <code>./manage.py makemigrations</code>, then edit it as follows (in this example, the ‘body’ field of the <code>demo.BlogPage</code> model is being converted to a StreamField with a RichTextBlock named <code>rich_text</code>):</p> <pre data-language="python">import json
+
+from django.core.serializers.json import DjangoJSONEncoder
+from django.db import migrations
+
+import wagtail.blocks
+import wagtail.fields
+
+
+def convert_to_streamfield(apps, schema_editor):
+    BlogPage = apps.get_model("demo", "BlogPage")
+    for page in BlogPage.objects.all():
+        page.body = json.dumps(
+            [{"type": "rich_text", "value": page.body}], cls=DjangoJSONEncoder
+        )
+        page.save()
+
+
+def convert_to_richtext(apps, schema_editor):
+    BlogPage = apps.get_model("demo", "BlogPage")
+    for page in BlogPage.objects.all():
+        if page.body:
+            stream = json.loads(page.body)
+            page.body = "".join(
+                [child["value"] for child in stream if child["type"] == "rich_text"]
+            )
+            page.save()
+
+
+class Migration(migrations.Migration):
+    dependencies = [
+        # leave the dependency line from the generated migration intact!
+        ("demo", "0001_initial"),
+    ]
+
+    operations = [
+        migrations.RunPython(
+            convert_to_streamfield,
+            convert_to_richtext,
+        ),
+        # leave the generated AlterField intact!
+        migrations.AlterField(
+            model_name="BlogPage",
+            name="body",
+            field=wagtail.fields.StreamField(
+                [("rich_text", wagtail.blocks.RichTextBlock())],
+            ),
+        ),
+    ]
+</pre> <p>Note that the above migration will work on published Page objects only. If you also need to migrate draft pages and page revisions, then edit the migration as in the following example instead:</p> <pre data-language="python">import json
+
+from django.contrib.contenttypes.models import ContentType
+from django.core.serializers.json import DjangoJSONEncoder
+from django.db import migrations
+
+import wagtail.blocks
+import wagtail.fields
+
+
+def page_to_streamfield(page):
+    changed = False
+    try:
+        json.loads(page.body)
+    except ValueError:
+        page.body = json.dumps(
+            [{"type": "rich_text", "value": page.body}],
+        )
+        changed = True
+    else:
+        # It's already valid JSON. Leave it.
+        pass
+
+    return page, changed
+
+
+def pagerevision_to_streamfield(revision_data):
+    changed = False
+    body = revision_data.get("body")
+    if body:
+        try:
+            json.loads(body)
+        except ValueError:
+            revision_data["body"] = json.dumps(
+                [{"value": body, "type": "rich_text"}], cls=DjangoJSONEncoder
+            )
+            changed = True
+        else:
+            # It's already valid JSON. Leave it.
+            pass
+    return revision_data, changed
+
+
+def page_to_richtext(page):
+    changed = False
+    if page.body:
+        try:
+            body_data = json.loads(page.body)
+        except ValueError:
+            # It's not apparently a StreamField. Leave it.
+            pass
+        else:
+            page.body = "".join(
+                [child["value"] for child in body_data if child["type"] == "rich_text"]
+            )
+            changed = True
+
+    return page, changed
+
+
+def pagerevision_to_richtext(revision_data):
+    changed = False
+    body = revision_data.get("body", "definitely non-JSON string")
+    if body:
+        try:
+            body_data = json.loads(body)
+        except ValueError:
+            # It's not apparently a StreamField. Leave it.
+            pass
+        else:
+            raw_text = "".join(
+                [child["value"] for child in body_data if child["type"] == "rich_text"]
+            )
+            revision_data["body"] = raw_text
+            changed = True
+    return revision_data, changed
+
+
+def convert(apps, schema_editor, page_converter, pagerevision_converter):
+    BlogPage = apps.get_model("demo", "BlogPage")
+    content_type = ContentType.objects.get_for_model(BlogPage)
+    Revision = apps.get_model("wagtailcore", "Revision")
+
+    for page in BlogPage.objects.all():
+        page, changed = page_converter(page)
+        if changed:
+            page.save()
+
+        for revision in Revision.objects.filter(
+            content_type_id=content_type.pk, object_id=page.pk
+        ):
+            revision_data = revision.content
+            revision_data, changed = pagerevision_converter(revision_data)
+            if changed:
+                revision.content = revision_data
+                revision.save()
+
+
+def convert_to_streamfield(apps, schema_editor):
+    return convert(
+        apps, schema_editor, page_to_streamfield, pagerevision_to_streamfield
+    )
+
+
+def convert_to_richtext(apps, schema_editor):
+    return convert(apps, schema_editor, page_to_richtext, pagerevision_to_richtext)
+
+
+class Migration(migrations.Migration):
+    dependencies = [
+        # leave the dependency line from the generated migration intact!
+        ("demo", "0001_initial"),
+        ("wagtailcore", "0076_modellogentry_revision"),
+    ]
+
+    operations = [
+        migrations.RunPython(
+            convert_to_streamfield,
+            convert_to_richtext,
+        ),
+        # leave the generated AlterField intact!
+        migrations.AlterField(
+            model_name="BlogPage",
+            name="body",
+            field=wagtail.fields.StreamField(
+                [("rich_text", wagtail.blocks.RichTextBlock())],
+            ),
+        ),
+    ]
+</pre> </section> <section id="streamfield-data-migrations"> <h2 id="id2">StreamField data migrations</h2> <p>Wagtail provides a set of utilities for creating data migrations on StreamField data. These are exposed through the modules:</p> <ul class="simple"> <li><code>wagtail.blocks.migrations.migrate_operation</code></li> <li><code>wagtail.blocks.migrations.operations</code></li> <li><code>wagtail.blocks.migrations.utils</code></li> </ul> <div class="admonition note"> <p class="admonition-title">Note</p> <p>An add-on package <a class="reference external" href="https://github.com/wagtail/wagtail-streamfield-migration-toolkit">wagtail-streamfield-migration-toolkit</a> is available, additionally providing limited support for auto-generating migrations.</p> </div> <section id="why-are-data-migrations-necessary"> <h3>Why are data migrations necessary?</h3> <p>If you change the block definition of a StreamField on a model that has existing data, you may have to manually alter that data to match the new format.</p> <p>A StreamField is stored as a single column of JSON data in the database. Blocks are stored as structures within the JSON, and can be nested. However, as far as Django is concerned when generating schema migrations, everything inside this column is just a string of JSON data. The database schema doesn’t change - regardless of the content/structure of the StreamField - since it is the same field type before and after any change to the StreamField’s blocks. Therefore whenever changes are made to StreamFields, any existing data must be changed into the new required structure, typically by defining a data migration. If the data is not migrated, even a simple change like renaming a block can result in old data being lost.</p> <p>Generally, data migrations are performed manually by making an empty migration file and writing the forward and backward functions for a <code>RunPython</code> command. These functions handle the logic for taking the previously saved JSON representation and converting it into the new JSON representation needed. While this is fairly straightforward for simple changes (such as renaming a block), this can easily get very complicated when nested blocks, multiple fields, and revisions are involved.</p> <p>To reduce boilerplate, and the potential for errors, <code>wagtail.blocks.migrations</code> provides the following:</p> <ul class="simple"> <li>utilities to recurse through stream data structures and apply changes; and</li> <li>operations for common use cases like renaming, removing and altering values of blocks.</li> </ul> </section> <section id="basic-usage"> <h3 id="streamfield-migration-basic-usage">Basic usage</h3> <p>Suppose we have a <code>BlogPage</code> model in an app named <code>blog</code>, defined as follows:</p> <pre data-language="python">class BlogPage(Page):
+    content = StreamField(
+        [
+            ("stream1", blocks.StreamBlock([("field1", blocks.CharBlock())])),
+        ]
+    )
+</pre> <p>After running the initial migrations and populating the database with some records, we decide to rename <code>field1</code> to <code>block1</code>.</p> <pre data-language="python">class BlogPage(Page):
+    content = StreamField(
+        [
+            ("stream1", blocks.StreamBlock([("block1", blocks.CharBlock())])),
+        ]
+    )
+</pre> <p>Even though we changed the name to <code>block1</code> in our <code>StreamField</code> definition, the actual data in the database will not reflect this. To update existing data, we need to create a data migration.</p> <p>First we create an empty migration file within the app. We can use Django’s <code>makemigrations</code> command for this:</p> <pre data-language="sh">python manage.py makemigrations --empty blog
+</pre> <p>which will generate an empty migration file which looks like this:</p> <pre data-language="python"># Generated by Django 4.0.3 on 2022-09-09 21:33
+
+from django.db import migrations
+
+
+class Migration(migrations.Migration):
+    dependencies = [...]
+
+    operations = []
+</pre> <p>We need to make sure that either this migration or one of the migrations it depends on has the Wagtail core migrations as a dependency, since the utilities need the migrations for the <code>Revision</code> models to be able to run.</p> <pre data-language="python">dependencies = [("wagtailcore", "0069_log_entry_jsonfield"), ...]
+</pre> <p>(if the project started off with Wagtail 4, ‘0076_modellogentry_revision’ would also be fine)</p> <p>Next we need a migration operation which Django will run to make our changes. If we weren’t using the provided utilities, we would use a <code>migrations.RunPython</code> operation, and we would define what data (model, field etc.) we want and how we want to change that data in its forward (function) argument.</p> <p>Instead, we have a <code>migrate_operation.MigrateStreamData</code> operation which will handle accessing the relevant data for us. We need to specify the app name, model name and field name for the relevant StreamField as shown below.</p> <pre data-language="python">from django.db import migrations
+
+from wagtail.blocks.migrations.migrate_operation import MigrateStreamData
+
+
+class Migration(migrations.Migration):
+    dependencies = [...]
+
+    operations = [
+        MigrateStreamData(
+            app_name="blog",
+            model_name="BlogPage",
+            field_name="content",
+            operations_and_block_paths=[...],
+        ),
+    ]
+</pre> <p>In a StreamField, accessing just the field is not enough, since we will typically need to operate on specific block types. For this, we define a block path which points to that specific block path within the <code>StreamField</code> definition to obtain the specific data we need. Finally, we define an operation to update that data. As such we have an <code>(IntraFieldOperation(), 'block_path')</code> tuple. We can have as many as these as we like in our <code>operations_and_block_paths</code>, but for now we’ll look at a single one for our rename operation.</p> <p>In this case the block that we are operating on is <code>stream1</code>, the parent of the block being renamed (refer to <a class="reference internal" href="../reference/streamfield/data_migrations.html#rename-stream-children-operation"><span class="std std-ref">RenameStreamChildrenOperation</span></a> - for rename and remove operations we always operate on the parent block). In that case our block path will be <code>stream1</code>. Next we need a function that will update our data. For this, the <code>wagtail.blocks.operations</code> module has a set of commonly used intra-field operations available (and it is possible to write <a class="reference internal" href="#custom-streamfield-migration-operations"><span class="std std-ref">custom operations</span></a>). Since this is a rename operation that operates on a StreamField, we will use <code>wagtail.blocks.operations.RenameStreamChildrenOperation</code> which accepts two arguments as the old block name and the new block name. As such our operation and block path tuple will look like this:</p> <pre data-language="python">(RenameStreamChildrenOperation(old_name="field1", new_name="block1"), "stream1")
+</pre> <p>And our final code will be:</p> <pre data-language="python">from django.db import migrations
+
+from wagtail.blocks.migrations.migrate_operation import MigrateStreamData
+from wagtail.blocks.migrations.operations import RenameStreamChildrenOperation
+
+
+class Migration(migrations.Migration):
+    dependencies = [...]
+
+    operations = [
+        MigrateStreamData(
+            app_name="blog",
+            model_name="BlogPage",
+            field_name="content",
+            operations_and_block_paths=[
+                (
+                    RenameStreamChildrenOperation(old_name="field1", new_name="block1"),
+                    "stream1",
+                ),
+            ],
+        ),
+    ]
+</pre> </section> <section id="using-operations-and-block-paths-properly"> <h3 id="using-streamfield-migration-block-paths">Using operations and block paths properly</h3> <p>The <code>MigrateStreamData</code> class takes a list of operations and corresponding block paths as a parameter <code>operations_and_block_paths</code>. Each operation in the list will be applied to all blocks that match the corresponding block path.</p> <pre data-language="python">operations_and_block_paths = [(operation1, block_path1), (operation2, block_path2), ...]
+</pre> <section id="block-path"> <h4>Block path</h4> <p>The block path is a <code>'.'</code>-separated list of names of the block types from the top level <code>StreamBlock</code> (the container of all the blocks in the StreamField) to the nested block type which will be matched and passed to the operation.</p> <div class="admonition note"> <p class="admonition-title">Note</p> <p>If we want to operate directly on the top level <code>StreamBlock</code>, then the block path must be an empty string <code>""</code>.</p> </div> <p>For example, if our stream definition looks like this:</p> <pre data-language="python">class MyDeepNestedBlock(StreamBlock):
+    foo = CharBlock()
+    date = DateBlock()
+
+
+class MyNestedBlock(StreamBlock):
+    char1 = CharBlock()
+    deepnested1 = MyDeepNestedBlock()
+
+
+class MyStreamBlock(StreamBlock):
+    field1 = CharBlock()
+    nested1 = MyNestedBlock()
+
+
+class MyPage(Page):
+    content = StreamField(MyStreamBlock)
+</pre> <p>If we want to match all “field1” blocks, our block path will be <code>"field1"</code>:</p> <pre data-language="python">[
+    { "type": "field1", ... }, # this is matched
+    { "type": "field1", ... }, # this is matched
+    { "type": "nested1", "value": [...] },
+    { "type": "nested1", "value": [...] },
+    ...
+]
+</pre> <p>If we want to match all “deepnested1” blocks, which are a direct child of “nested1”, our block path will be <code>"nested1.deepnested1"</code>:</p> <pre data-language="python">[
+    { "type": "field1", ... },
+    { "type": "field1", ... },
+    { "type": "nested1", "value": [
+        { "type": "char1", ... },
+        { "type": "deepnested1", ... }, # This is matched
+        { "type": "deepnested1", ... }, # This is matched
+        ...
+    ] },
+    { "type": "nested1", "value": [
+        { "type": "char1", ... },
+        { "type": "deepnested1", ... }, # This is matched
+        ...
+    ] },
+    ...
+]
+</pre> <p>When the path contains a ListBlock child, ‘item’ must be added to the block path as the name of said child. For example, if we consider the following stream definition:</p> <pre data-language="python">class MyStructBlock(StructBlock):
+    char1 = CharBlock()
+    char2 = CharBlock()
+
+
+class MyStreamBlock(StreamBlock):
+    list1 = ListBlock(MyStructBlock())
+</pre> <p>Then if we want to match “char1”, which is a child of the StructBlock which is the direct list child, we have to use <code>block_path_str="list1.item.char1"</code> instead of <code>block_path_str="list1.char1"</code>. We can also match the <code>ListBlock</code> child with <code>block_path_str="list1.item"</code>.</p> </section> <section id="rename-and-remove-operations"> <h4>Rename and remove operations</h4> <p>The following operations are available for renaming and removing blocks.</p> <ul class="simple"> <li><a class="reference internal" href="../reference/streamfield/data_migrations.html#rename-stream-children-operation"><span class="std std-ref">RenameStreamChildrenOperation</span></a></li> <li><a class="reference internal" href="../reference/streamfield/data_migrations.html#rename-struct-children-operation"><span class="std std-ref">RenameStructChildrenOperation</span></a></li> <li><a class="reference internal" href="../reference/streamfield/data_migrations.html#remove-stream-children-operation"><span class="std std-ref">RemoveStreamChildrenOperation</span></a></li> <li><a class="reference internal" href="../reference/streamfield/data_migrations.html#remove-struct-children-operation"><span class="std std-ref">RemoveStructChildrenOperation</span></a></li> </ul> <p>Note that all of these operations operate on the value of the parent block of the block which must be removed or renamed. Hence make sure that the block path you are passing points to the parent block when using these operations (see the example in <a class="reference internal" href="#streamfield-migration-basic-usage"><span class="std std-ref">basic usage</span></a>).</p> </section> <section id="alter-block-structure-operations"> <h4>Alter block structure operations</h4> <p>The following operations allow you to alter the structure of blocks in certain ways.</p> <ul class="simple"> <li>
+<a class="reference internal" href="../reference/streamfield/data_migrations.html#stream-children-to-list-block-operation"><span class="std std-ref">StreamChildrenToListBlockOperation</span></a>: operates on the value of a <code>StreamBlock</code>. Combines all child blocks of type <code>block_name</code> as children of a single ListBlock which is a child of the parent <code>StreamBlock</code>.</li> <li>
+<a class="reference internal" href="../reference/streamfield/data_migrations.html#stream-children-to-stream-block-operation"><span class="std std-ref">StreamChildrenToStreamBlockOperation</span></a>: operates on the value of a <code>StreamBlock</code>. Note that <code>block_names</code> here is a list of block types and not a single block type unlike <code>block_name</code> in the previous operation. Combines each child block of a type in <code>block_names</code> as children of a single <code>StreamBlock</code> which is a child of the parent <code>StreamBlock</code>.</li> <li>
+<a class="reference internal" href="../reference/streamfield/data_migrations.html#stream-children-to-struct-block-operation"><span class="std std-ref">StreamChildrenToStructBlockOperation</span></a>: moves each <code>StreamBlock</code> child of the given type inside a new <code>StructBlock</code>
+</li> </ul> <p>A new <code>StructBlock</code> will be created as a child of the parent <code>StreamBlock</code> for each child block of the given type, and then that child block will be moved from the parent <code>StreamBlock</code>’s children inside the new <code>StructBlock</code> as a child of that <code>StructBlock</code>.</p> <p>For example, consider the following <code>StreamField</code> definition:</p> <pre data-language="python">mystream = StreamField([("char1", CharBlock()) ...], ...)
+</pre> <p>Then the stream data would look like the following:</p> <pre data-language="python">[
+    { "type": "char1", "value": "Value1", ... },
+    { "type": "char1", "value": "Value2", ... },
+    ...
+]
+</pre> <p>And if we define the operation like this:</p> <pre data-language="python">StreamChildrenToStructBlockOperation("char1", "struct1")
+</pre> <p>Our altered stream data would look like this:</p> <pre data-language="python">[
+    ...
+    { "type": "struct1", "value": { "char1": "Value1" } },
+    { "type": "struct1", "value": { "char1": "Value2" } },
+    ...
+]
+</pre> <div class="admonition note"> <p class="admonition-title">Note</p> <p>Block ids are not preserved here since the new blocks are structurally different than the previous blocks.</p> </div> </section> <section id="other-operations"> <h4>Other operations</h4> <ul class="simple"> <li><a class="reference internal" href="../reference/streamfield/data_migrations.html#alter-block-value-operation"><span class="std std-ref">AlterBlockValueOperation</span></a></li> </ul> </section> </section> <section id="making-custom-operations"> <h3 id="custom-streamfield-migration-operations">Making custom operations</h3> <section id="id3"> <h4>Basic usage</h4> <p>While this package comes with a set of operations for common use cases, there may be many instances where you need to define your own operation for mapping data. Making a custom operation is fairly straightforward. All you need to do is extend the <code>BaseBlockOperation</code> class and define the required methods,</p> <ul class="simple"> <li>
+<code>apply</code><br> This applies the actual changes to the existing block value and returns the new block value.</li> <li>
+<code>operation_name_fragment</code><br> (<code>@property</code>) Returns a name to be used for generating migration names.</li> </ul> <p>(<strong>NOTE:</strong> <code>BaseBlockOperation</code> inherits from <code>abc.ABC</code>, so all of the required methods mentioned above have to be defined on any class inheriting from it.)</p> <p>For example, if we want to truncate the string in a <code>CharBlock</code> to a given length,</p> <pre data-language="python">from wagtail.blocks.migrations.operations import BaseBlockOperation
+
+
+class MyBlockOperation(BaseBlockOperation):
+    def __init__(self, length):
+        super().__init__()
+        # we will need to keep the length as an attribute of the operation
+        self.length = length
+
+    def apply(self, block_value):
+        # block value is the string value of the CharBlock
+        new_block_value = block_value[: self.length]
+        return new_block_value
+
+    @property
+    def operation_name_fragment(self):
+        return "truncate_{}".format(self.length)
+</pre> </section> <section id="block-value"> <h4>block_value</h4> <p>Note that depending on the type of block we’re dealing with, the <code>block_value</code> which is passed to <code>apply</code> may take different structures.</p> <p>For non-structural blocks, the value of the block will be passed directly. For example, if we’re dealing with a <code>CharBlock</code>, it will be a string value.</p> <p>The value passed to <code>apply</code> when the matched block is a StreamBlock would look like this,</p> <pre data-language="python">[
+    {"type": "...", "value": "...", "id": "..."},
+    {"type": "...", "value": "...", "id": "..."},
+    ...,
+]
+</pre> <p>The value passed to <code>apply</code> when the matched block is a StructBlock would look like this,</p> <pre data-language="python">{
+    "type1": "...",
+    "type2": "...",
+    ...
+}
+</pre> <p>The value passed to <code>apply</code> when the matched block is a ListBlock would look like this,</p> <pre data-language="python">[
+    {"type": "item", "value": "...", "id": "..."},
+    {"type": "item", "value": "...", "id": "..."},
+    ...,
+]
+</pre> </section> <section id="making-structural-changes"> <h4>Making structural changes</h4> <p>When making changes involving the structure of blocks (changing the block type for example), it may be necessary to operate on the block value of the parent block instead of the block to which the change is made, since only the value of a block is changed by the <code>apply</code> operation.</p> <p>Take a look at the implementation of <code>RenameStreamChildrenOperation</code> for an example.</p> </section> <section id="old-list-format"> <h4>Old list format</h4> <p>Prior to Wagtail version 2.16, <code>ListBlock</code> children were saved as just a normal Python list of values. However, for newer versions of Wagtail, list block children are saved as <code>ListValue</code>s. When handling raw data, the changes would look like the following:</p> <p>Old format</p> <pre data-language="python">[value1, value2, ...]
+</pre> <p>New format</p> <pre data-language="python">[
+    {"type": "item", "id": "...", "value": value1},
+    {"type": "item", "id": "...", "value": value2},
+    ...,
+]
+</pre> <p>When defining an operation that operates on a ListBlock value, in case you have old data which is still in the old format, it is possible to use <code>wagtail.blocks.migrations.utils.formatted_list_child_generator</code> to obtain the children in the new format like so:</p> <pre data-language="python">    def apply(self, block_value):
+        for child_block in formatted_list_child_generator(list_block_value):
+            ...
+</pre> </section> </section> </section><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; 2014-present Torchbox Ltd and individual contributors.<br>All rights are reserved.<br>Licensed under the BSD License.<br>
+    <a href="https://docs.wagtail.org/en/stable/advanced_topics/streamfield_migrations.html" class="_attribution-link">https://docs.wagtail.org/en/stable/advanced_topics/streamfield_migrations.html</a>
+  </p>
+</div>

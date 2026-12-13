@@ -1,0 +1,49 @@
+<h1>ADR - Front Controller</h1>
+<h2 id="overview">Overview</h2> <p>The front controller is the entry point of an ADR application. A single call to its <code>run()</code> method boots the container, wires the services, handles the incoming request, emits the response, and returns a process exit code.</p> <p>Phalcon’s front controller follows the <a href="https://github.com/front-interop/interface">front-interop</a> contract, <code>Phalcon\Contracts\Front\FrontController</code>:</p> <figure data-nb-lang="php"><pre data-language="php" data-nb-lang="php">public function run(): int;   // 0 = success, 1 to 254 = failure</pre></figure> <p>The contract is deliberately generic: it describes an entry point into the outermost presentation layer in any context (HTTP, CLI, and so on), so it is not tied to ADR and could be implemented by other stacks as well.</p> <h2 id="httpfront">HttpFront</h2> <p><code>Phalcon\ADR\Front\HttpFront</code> is the ready-to-use HTTP front controller, a concrete subclass of <code>Phalcon\ADR\Front\AbstractHttpFront</code>. Its <code>run()</code> performs the whole request lifecycle:</p> <ol> <li>build the container</li> <li>load the environment and register providers</li> <li>resolve the request from the container and build the application</li> <li>handle the request and emit the response</li> <li>return <code>0</code>, or hand any <code>Throwable</code> to a boot-error handler and return <code>1</code>
+</li> </ol> <p>Bootstrapping an application is a single line, typically in <code>public/index.php</code>:</p> <figure data-nb-lang="php"><pre data-language="php" data-nb-lang="php">exit((new MyApp\AppFront(dirname(__DIR__)))-&gt;run());</pre></figure> <p>Note that <code>run()</code> returns the exit status rather than calling <code>exit()</code> itself, leaving termination to the caller. This is what makes the same front controller usable from a worker loop or a test harness.</p> <h2 id="booting-without-running">Booting without running</h2> <p><code>boot()</code> performs steps 1 and 2 of that lifecycle - build the container, load the environment, register the providers - and returns the container:</p> <figure data-nb-lang="php"><pre data-language="php" data-nb-lang="php">public function boot(): Container;</pre></figure> <p>Use it when you need the wired container before, or instead of, handling a request: a bootstrap file that hands the container to a test harness, a console script, or a task runner.</p> <figure data-nb-lang="php"><pre data-language="php" data-nb-lang="php">&lt;?php
+
+// bootstrap.php
+return (new MyApp\AppFront(dirname(__DIR__)))-&gt;boot();</pre></figure> <p>The container is built once and cached, so <code>run()</code> calls <code>boot()</code> internally and the two share the same instance. Calling <code>boot()</code> yourself and then <code>run()</code> does not repeat the work.</p> <p><code>boot()</code> does not resolve the request, build the application, or emit a response - that is the rest of <code>run()</code>. It also does not catch exceptions: a failure while booting propagates to the caller, where <code>run()</code> would have routed it to <code>handleBootError()</code>.</p> <h2 id="the-application">The application</h2> <p>The front does not resolve the application from the container. It builds one through the <code>getApplication()</code> template method, which returns a <code>Phalcon\Contracts\ADR\Application</code>. The default wraps the container the front has already wired:</p> <figure data-nb-lang="php"><pre data-language="php" data-nb-lang="php">protected function getApplication(Container $container): ApplicationInterface
+{
+    return new Application($container);
+}</pre></figure> <p><code>Phalcon\ADR\Application</code> is the composition root. Given a container it resolves the router, dispatcher, events manager, and error responder from it, then handles the request. Constructed with no argument - <code>new Application()</code> - it builds its own container with the ADR <a href="../adr-container/index.html">provider</a> already registered, which is how you run an ADR application without a front controller.</p> <p>The application exposes a fluent surface for configuration and service registration:</p> <div><table> <thead> <tr> <th>Method</th> <th>Purpose</th> </tr> </thead> <tbody> <tr> <td><code>setBaseNamespace()</code></td> <td>set the namespace the router derives action classes from</td> </tr> <tr> <td><code>secureWith()</code></td> <td>attach a guard (middleware) to every action under a namespace prefix</td> </tr> <tr> <td>
+<code>bind()</code>, <code>define()</code>, <code>factory()</code>, <code>set()</code>, <code>extend()</code>
+</td> <td>register services - see the <a href="../adr-container/index.html">container and provider</a> page</td> </tr> <tr> <td><code>getContainer()</code></td> <td>return the underlying container</td> </tr> </tbody> </table></div> <h2 id="customizing-boot">Customizing boot</h2> <p><code>AbstractHttpFront</code> exposes template methods you override to shape the boot process. A typical application supplies its own subclass:</p> <figure data-nb-lang="php"><pre data-language="php" data-nb-lang="php">&lt;?php
+
+namespace MyApp;
+
+use MyApp\Infrastructure\DbOrderRepository;
+use MyApp\Order\OrderRepositoryInterface;
+use MyApp\Security\AuthGuard;
+use Phalcon\ADR\Application;
+use Phalcon\ADR\Front\AbstractHttpFront;
+use Phalcon\Container\Container;
+use Phalcon\Contracts\ADR\Application as ApplicationInterface;
+
+final class AppFront extends AbstractHttpFront
+{
+    protected function loadEnvironment(Container $container): void
+    {
+        // load configuration, .env, and so on
+    }
+
+    protected function registerProviders(Container $container): void
+    {
+        parent::registerProviders($container);   // registers the ADR seams
+
+        $container-&gt;bind(OrderRepositoryInterface::class, DbOrderRepository::class);
+    }
+
+    protected function getApplication(Container $container): ApplicationInterface
+    {
+        return (new Application($container))
+            -&gt;setBaseNamespace('MyApp\\Action')
+            -&gt;secureWith(AuthGuard::class, '\\Admin');
+    }
+}</pre></figure> <div><table> <thead> <tr> <th>Method</th> <th>Purpose</th> </tr> </thead> <tbody> <tr> <td><code>buildContainer()</code></td> <td>create the DI container (defaults to a new <code>Phalcon\Container\Container</code>)</td> </tr> <tr> <td><code>loadEnvironment()</code></td> <td>load configuration before services are registered</td> </tr> <tr> <td><code>registerProviders()</code></td> <td>register services; the default registers the ADR <a href="../adr-container/index.html">provider</a>
+</td> </tr> <tr> <td><code>getApplication()</code></td> <td>build the application handed the request; override to configure it or to wire a different implementation</td> </tr> <tr> <td><code>handleBootError()</code></td> <td>turn a boot-time <code>Throwable</code> into an exit code (defaults to logging and a plain <code>500</code>)</td> </tr> </tbody> </table></div> <p><code>handleBootError()</code> covers failures during boot only. Once the application is running, an exception from the pipeline is turned into a response by the <a href="../adr-error-responder/index.html">error responder</a>, not here.</p><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; 2011&ndash;2026 Phalcon Framework Team<br>Licensed under the BSD 3-Clause License.<br>
+    <a href="https://docs.phalcon.io/5.24/adr-front-controller/" class="_attribution-link">https://docs.phalcon.io/5.24/adr-front-controller/</a>
+  </p>
+</div>

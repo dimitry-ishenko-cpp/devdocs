@@ -38,6 +38,10 @@
 <td>Returns the import map array.</td>
 </tr>
 <tr class="">
+<td><a href="wp_script_modules/get_loadable_script_module_ids.html">WP_Script_Modules::get_loadable_script_module_ids</a></td>
+<td>Gets the IDs of the enqueued script modules and of the script modules in the import map.</td>
+</tr>
+<tr class="">
 <td><a href="wp_script_modules/get_marked_for_enqueue.html">WP_Script_Modules::get_marked_for_enqueue</a></td>
 <td>Retrieves the list of script modules marked for enqueue.</td>
 </tr>
@@ -95,7 +99,7 @@
 </tr>
 <tr class="">
 <td><a href="wp_script_modules/print_script_module_translations.html">WP_Script_Modules::print_script_module_translations</a></td>
-<td>Prints translations for all enqueued script modules.</td>
+<td>Prints translations for the enqueued script modules and for the script modules in the import map.</td>
 </tr>
 <tr class="">
 <td><a href="wp_script_modules/register.html">WP_Script_Modules::register</a></td>
@@ -186,6 +190,18 @@
 	 * @var string[]
 	 */
 	private $modules_with_missing_dependencies = array();
+
+	/**
+	 * List of handles for scripts encountered which have missing script module dependencies.
+	 *
+	 * A handle is added to this list when it is discovered to have script module dependencies that are not
+	 * registered. At this time, a warning is emitted with <a href="../functions/_doing_it_wrong.html">_doing_it_wrong()</a>. The handle is then added to this
+	 * list, so that duplicate warnings don't occur.
+	 *
+	 * @since 7.2.0
+	 * @var string[]
+	 */
+	private $scripts_with_missing_module_dependencies = array();
 
 	/**
 	 * Registers the script module if no script module with that script module
@@ -462,11 +478,23 @@
 	}
 
 	/**
-	 * Prints translations for all enqueued script modules.
+	 * Prints translations for the enqueued script modules and for the script
+	 * modules in the import map.
 	 *
 	 * Outputs inline `&lt;script&gt;` tags that call `wp.i18n.setLocaleData()` with
 	 * the translated strings for each script module. This must run before
 	 * the script modules execute.
+	 *
+	 * The translations are printed after the scripts in the footer. A script
+	 * that imports a script module while it executes may evaluate the script
+	 * module before its translations are printed. To avoid that, the script
+	 * can use the 'defer' loading strategy, or import the script module once
+	 * the document has been parsed.
+	 *
+	 * The translations of the enqueued script modules are printed first,
+	 * followed by the translations of the script modules in the import map.
+	 * When two script modules translate the same string of a text domain
+	 * differently, the translation printed last is the one that is used.
 	 *
 	 * Auto-detects the text domain and translation path for each module from
 	 * its source URL. Modules whose text domain or path differs from the
@@ -474,10 +502,12 @@
 	 * <a href="wp_script_modules/set_translations.html">WP_Script_Modules::set_translations()</a>.
 	 *
 	 * @since 7.0.0
+	 * @since 7.2.0 Translations of the script module dependencies ('module_dependencies') of scripts, and of their
+	 *              dependencies, are now printed. The translations of the enqueued script modules are now printed
+	 *              first, instead of after the translations of their dependencies.
 	 */
 	public function print_script_module_translations(): void {
-		// Collect all module IDs that will be on the page (enqueued + their dependencies).
-		$module_ids = $this-&gt;get_sorted_dependencies( $this-&gt;queue );
+		$module_ids = $this-&gt;get_loadable_script_module_ids();
 
 		$set_locale_data_js_function = &lt;&lt;&lt;'JS'
 		( domain, translations ) =&gt; {
@@ -551,6 +581,10 @@
 		 * priority 10 via _wp_footer_scripts), but before the script modules
 		 * execute. Script modules with type="module" are deferred by default,
 		 * so inline translation scripts at priority 11 will execute before them.
+		 *
+		 * A script that is not deferred and imports a script module while it
+		 * executes may evaluate that script module before these translations
+		 * are printed.
 		 */
 		add_action( 'wp_footer', array( $this, 'print_script_module_translations' ), 21 );
 		add_action( 'admin_print_footer_scripts', array( $this, 'print_script_module_translations' ), 11 );
@@ -729,7 +763,7 @@
 	 * Returns the import map array.
 	 *
 	 * @since 6.5.0
-	 * @since 7.0.0 Script module dependencies ('module_dependencies') of classic scripts are now included.
+	 * @since 7.0.0 Script module dependencies ('module_dependencies') of scripts are now included.
 	 *
 	 * @global WP_Scripts $wp_scripts
 	 *
@@ -741,8 +775,8 @@
 
 		$imports = array();
 
-		// Identify script modules that are dependencies of classic scripts.
-		$classic_script_module_dependencies = array();
+		// Identify script modules that are dependencies of scripts.
+		$script_module_dependencies = array();
 		if ( $wp_scripts instanceof WP_Scripts ) {
 			$handles = array_merge(
 				$wp_scripts-&gt;queue,
@@ -775,11 +809,14 @@
 						if ( ! isset( $this-&gt;registered[ $id ] ) ) {
 							$missing_module_dependencies[] = $id;
 						} else {
-							$classic_script_module_dependencies[] = $id;
+							$script_module_dependencies[] = $id;
 						}
 					}
 
-					if ( count( $missing_module_dependencies ) &gt; 0 ) {
+					if (
+						count( $missing_module_dependencies ) &gt; 0 &amp;&amp;
+						! in_array( $handle, $this-&gt;scripts_with_missing_module_dependencies, true )
+					) {
 						_doing_it_wrong(
 							'WP_Scripts::add_data',
 							sprintf(
@@ -791,6 +828,7 @@
 							),
 							'7.0.0'
 						);
+						$this-&gt;scripts_with_missing_module_dependencies[] = $handle;
 					}
 				}
 
@@ -805,8 +843,8 @@
 		// Note: the script modules in $this-&gt;queue are not included in the importmap because they get printed as scripts.
 		$ids = array_unique(
 			array_merge(
-				$classic_script_module_dependencies,
-				array_keys( $this-&gt;get_dependencies( array_merge( $this-&gt;queue, $classic_script_module_dependencies ) ) )
+				$script_module_dependencies,
+				array_keys( $this-&gt;get_dependencies( array_merge( $this-&gt;queue, $script_module_dependencies ) ) )
 			)
 		);
 		foreach ( $ids as $id ) {
@@ -816,6 +854,26 @@
 			}
 		}
 		return array( 'imports' =&gt; $imports );
+	}
+
+	/**
+	 * Gets the IDs of the enqueued script modules and of the script modules in the import map.
+	 *
+	 * The script modules in the import map are the dependencies of the enqueued script modules, the script module
+	 * dependencies ('module_dependencies') of scripts, and the dependencies of those. The enqueued script modules
+	 * come first, followed by the script modules in the import map.
+	 *
+	 * @since 7.2.0
+	 *
+	 * @return string[] List of script module IDs.
+	 */
+	private function get_loadable_script_module_ids(): array {
+		return array_unique(
+			array_merge(
+				$this-&gt;queue,
+				array_keys( $this-&gt;get_import_map()['imports'] )
+			)
+		);
 	}
 
 	/**
@@ -1109,21 +1167,13 @@
 	 * form `wp-script-module-data-{$module_id}`.
 	 */
 	public function print_script_module_data(): void {
-		$modules = array();
-		foreach ( array_unique( $this-&gt;queue ) as $id ) {
-			if ( '@wordpress/a11y' === $id ) {
-				$this-&gt;a11y_available = true;
-			}
-			$modules[ $id ] = true;
-		}
-		foreach ( array_keys( $this-&gt;get_import_map()['imports'] ) as $id ) {
-			if ( '@wordpress/a11y' === $id ) {
-				$this-&gt;a11y_available = true;
-			}
-			$modules[ $id ] = true;
+		$module_ids = $this-&gt;get_loadable_script_module_ids();
+
+		if ( in_array( '@wordpress/a11y', $module_ids, true ) ) {
+			$this-&gt;a11y_available = true;
 		}
 
-		foreach ( array_keys( $modules ) as $module_id ) {
+		foreach ( $module_ids as $module_id ) {
 			/**
 			 * Filters data associated with a given Script Module.
 			 *
@@ -1153,15 +1203,16 @@
 			 * The data for a given Script Module, if provided, will be JSON serialized in a script
 			 * tag with an ID of the form `wp-script-module-data-{$module_id}`.
 			 *
-			 * The data can be read on the client with a pattern like this:
+			 * The data can be read on the client with a pattern like the following; you are encouraged
+			 * to use this pattern _verbatim_ to avoid common pitfalls or vulnerabilities:
 			 *
 			 * Example:
 			 *
-			 *     const dataContainer = document.getElementById( 'wp-script-module-data-MyScriptModuleID' );
+			 *     const dataContainer = document.querySelector( 'script[id="wp-script-module-data-MyScriptModuleID"]' );
 			 *     let data = {};
-			 *     if ( dataContainer ) {
+			 *     if ( dataContainer instanceof HTMLScriptElement ) {
 			 *         try {
-			 *             data = JSON.parse( dataContainer.textContent );
+			 *             data = JSON.parse( dataContainer.text );
 			 *         } catch {}
 			 *     }
 			 *     // data.dataForClient === 'ok';
@@ -1196,9 +1247,9 @@
 				 * is not encoded in UTF-8 then it's not safe to include those literals. They must
 				 * be escaped to avoid encoding issues.
 				 *
-				 * @see https://www.rfc-editor.org/rfc/rfc8259.html for details on encoding requirements.
-				 * @see https://www.php.net/manual/en/json.constants.php for details on these constants.
-				 * @see https://html.spec.whatwg.org/#script-data-state for details on script tag parsing.
+				 * @link https://www.rfc-editor.org/rfc/rfc8259.html for details on encoding requirements.
+				 * @link https://www.php.net/manual/en/json.constants.php for details on these constants.
+				 * @link https://html.spec.whatwg.org/#script-data-state for details on script tag parsing.
 				 */
 				$json_encode_flags = JSON_HEX_TAG | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_LINE_TERMINATORS;
 				if ( ! is_utf8_charset() ) {
@@ -1236,7 +1287,7 @@
 	}
 }
 </code></pre>
-<p class="wporg-dot-link-list"><a href="https://developer.wordpress.org/reference/files/wp-includes/class-wp-script-modules.php/">View all references</a> <a href="https://core.trac.wordpress.org/browser/tags/7.0/src/wp-includes/class-wp-script-modules.php#L26">View on Trac</a> <a href="https://github.com/WordPress/wordpress-develop/blob/7.0/src/wp-includes/class-wp-script-modules.php#L26-L1142">View on GitHub</a></p></section> <section><h2 id="changelog">Changelog</h2> <section style="margin-top:var(--wp--preset--spacing--20)"><figure class="wp-block-table "><table>
+<p class="wporg-dot-link-list"><a href="https://developer.wordpress.org/reference/file/wp-includes/class-wp-script-modules.php/">View all references</a> <a href="https://core.trac.wordpress.org/browser/tags/7.2/src/wp-includes/class-wp-script-modules.php#L26">View on Trac</a> <a href="https://github.com/WordPress/wordpress-develop/blob/7.2/src/wp-includes/class-wp-script-modules.php#L26-L1189">View on GitHub</a></p></section> <section><h2 id="changelog">Changelog</h2> <section style="margin-top:var(--wp--preset--spacing--20)"><figure class="wp-block-table "><table>
 <thead><tr>
 <th scope="col">Version</th>
 <th scope="col">Description</th>

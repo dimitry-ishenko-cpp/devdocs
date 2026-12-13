@@ -1,0 +1,89 @@
+<div id="top-content"> <div class="heading-with-actions top-heading"> <h1> <span translate="no">Ecto.HMAC</span> <small>behaviour</small>  </h1>  <a href="https://github.com/elixir-ecto/ecto/blob/v3.15.0/lib/ecto/hmac.ex#L1" title="View Source" class="source" rel="help nofollow">Source</a> </div> <section id="moduledoc"> <p>Defines a type that stores the HMAC of a value, allowing encrypted values to be looked up.</p>
+<p>Values encrypted with <a href="ecto.encrypted.html"><code class="inline">Ecto.Encrypted</code></a> can't be queried, as encrypting the same value twice gives different results. To look them up, store the HMAC of the value in a separate column, often called a blind index. The HMAC of a given value is always the same, so it can be queried and have unique indexes.</p>
+<h2 id="module-usage" class="section-heading">
+<span class="text">Usage</span>
+</h2>
+<p>First define a module that uses <a href="ecto.hmac.html"><code class="inline">Ecto.HMAC</code></a> and implements the <a href="#c:key/0"><code class="inline">key/0</code></a> callback:</p>
+<pre data-language="elixir">defmodule MyApp.Lookup do
+  use Ecto.HMAC
+
+  @impl true
+  def key do
+    %{algorithm: :sha256, key: Application.fetch_env!(:my_app, :hmac_key)}
+  end
+end</pre>
+<p>Then add two fields to your schema, one encrypted and one hashed:</p>
+<pre data-language="elixir">schema "users" do
+  field :email, MyApp.Encrypted, redact: true
+  field :email_lookup, MyApp.Lookup, redact: true
+end</pre>
+<p>Both columns must be binary ones. In migrations, use <code class="inline">:binary</code>.</p>
+<p>The hashed field holds the original value until the struct is saved. After that, and when loaded from the database, it holds the HMAC.</p>
+<p>Remember to pass <code class="inline">redact: true</code> to the field. Otherwise the original value may show up when inspecting the struct, which includes logs and error reports.</p>
+<p>Both fields must be kept in sync in your changesets:</p>
+<pre data-language="elixir">def changeset(user, attrs) do
+  user
+  |&gt; cast(attrs, [:email])
+  |&gt; put_email_lookup()
+end
+
+defp put_email_lookup(changeset) do
+  case fetch_change(changeset, :email) do
+    {:ok, email} -&gt; put_change(changeset, :email_lookup, email)
+    :error -&gt; changeset
+  end
+end</pre>
+<p>Now you can query by the hashed field. Values are hashed whenever they are dumped, which includes query parameters:</p>
+<pre data-language="elixir">Repo.get_by(User, email_lookup: "jose@example.com")</pre>
+<h2 id="module-key" class="section-heading">
+<span class="text">Key</span>
+</h2>
+<p><a href="#c:key/0"><code class="inline">key/0</code></a> returns a map with the following fields:</p>
+<ul>
+<li>
+<code class="inline">:algorithm</code> - the hash algorithm given to <a href="https://www.erlang.org/doc/apps/crypto/crypto.html#mac/4"><code class="inline">:crypto.mac/4</code></a>, such as <code class="inline">:sha256</code>, <code class="inline">:sha512</code>, and <code class="inline">:sha3_256</code>
+</li>
+<li>
+<code class="inline">:key</code> - the key itself, as a binary</li>
+</ul>
+<p>Other fields are ignored.</p>
+<p>The key must be random and must not be the same as any key used by <a href="ecto.encrypted.html"><code class="inline">Ecto.Encrypted</code></a>. It must have at least as many bytes as the hash output, which is 32 bytes for <code class="inline">:sha256</code> and <code class="inline">:sha3_256</code> and 64 bytes for <code class="inline">:sha512</code>. You can generate one with:</p>
+<pre data-language="elixir">$ elixir -e ':crypto.strong_rand_bytes(32) |&gt; Base.encode64() |&gt; IO.puts()'
+</pre>
+<p>Then store it in an environment variable and read it in your <code class="inline">config/runtime.exs</code>:</p>
+<pre data-language="elixir">if config_env() == :prod do
+  config :my_app,
+    hmac_key: Base.decode64!(System.fetch_env!("HMAC_KEY"))
+end</pre>
+<p>For development and test, you can set fixed keys in <code class="inline">config/dev.exs</code> and <code class="inline">config/test.exs</code> respectively. Use different keys per environment.</p>
+<p><a href="#c:key/0"><code class="inline">key/0</code></a> is called every time a value is dumped, so it must be cheap. That's why the example above decodes the key once, when the configuration is loaded, instead of on every call. Never store the key in a module attribute, as it would then be written to <code class="inline">.beam</code> files.</p>
+<p>Unlike <a href="ecto.encrypted.html"><code class="inline">Ecto.Encrypted</code></a>, there is a single key. Lookups can only use one key at a time, so changing the key or the algorithm requires computing all hashes again, by decrypting the encrypted column, before lookups will work.</p>
+<h2 id="module-normalization" class="section-heading">
+<span class="text">Normalization</span>
+</h2>
+<p>You may want lookups to ignore certain differences, such as case in emails. You cannot use sql functions on already hashed data, so implement <a href="#c:encode/1"><code class="inline">encode/1</code></a>, which normalizes the binary before hashing:</p>
+<pre data-language="elixir">@impl true
+def encode(email) when is_binary(email), do: {:ok, String.downcase(email)}
+def encode(_), do: :error</pre>
+<p>As <a href="#c:encode/1"><code class="inline">encode/1</code></a> is called both when writing and when querying, both are always normalized in the same way. The encrypted field still stores the original value.</p>
+<h2 id="module-security" class="section-heading">
+<span class="text">Security</span>
+</h2>
+<p>The HMAC reveals which rows have the same value and how often each value appears. Only hash fields you need to look up.</p>
+<p>The HMAC protects values only while its key is secret. Once the key leaks, values with few possibilities, such as phone numbers, can be found by hashing all possibilities. So store the key separately from the database, as you would with encryption keys.</p>
+<h2 id="module-using-outside-of-ecto" class="section-heading">
+<span class="text">Using outside of Ecto</span>
+</h2>
+<p><code class="inline">use Ecto.HMAC</code> also defines <code class="inline">hash/1</code> in your module, which returns the HMAC of the given binary. It skips <a href="#c:encode/1"><code class="inline">encode/1</code></a>.</p> </section> </div> <section id="summary" class="details-list"> <h2 class="section-heading">  <span class="text">Summary</span> </h2> <dl class="summary-types summary"> <h3> <a href="#types">Types</a> </h3> <div class="summary-row"> <dt class="summary-signature"> <a href="#t:key/0" data-no-tooltip="" translate="no">key()</a> </dt> <dd class="summary-synopsis"><p>A hash algorithm supported by <a href="https://www.erlang.org/doc/apps/crypto/crypto.html#mac/4"><code class="inline">:crypto.mac/4</code></a> and a key</p></dd> </div> </dl> <dl class="summary-callbacks summary"> <h3> <a href="#callbacks">Callbacks</a> </h3> <div class="summary-row"> <dt class="summary-signature"> <a href="#c:encode/1" data-no-tooltip="" translate="no">encode(term)</a> </dt> <dd class="summary-synopsis"><p>Encodes a value into the binary to be hashed.</p></dd> </div> <div class="summary-row"> <dt class="summary-signature"> <a href="#c:key/0" data-no-tooltip="" translate="no">key()</a> </dt> <dd class="summary-synopsis"><p>Returns the hash algorithm and the key.</p></dd> </div> </dl> <dl class="summary-functions summary"> <h3> <a href="#functions">Functions</a> </h3> <div class="summary-row"> <dt class="summary-signature"> <a href="#hash/2" data-no-tooltip="" translate="no">hash(arg1, binary)</a> </dt> <dd class="summary-synopsis"><p>Returns the HMAC of <code class="inline">binary</code> with the given algorithm and key.</p></dd> </div> </dl> </section> <section id="types" class="details-list"> <h2 class="section-heading">  <span class="text">Types</span> </h2> <div class="types-list"> <section class="detail"> <h3 class="detail-header" id="t:key/0">key()<a href="https://github.com/elixir-ecto/ecto/blob/v3.15.0/lib/ecto/hmac.ex#L131" class="source">Source</a>
+</h3> <section class="docstring"> <div class="specs"> <pre translate="no" data-language="elixir">@type key() :: %{:algorithm =&gt; atom(), :key =&gt; binary(), optional(atom()) =&gt; term()}</pre> </div> <p>A hash algorithm supported by <a href="https://www.erlang.org/doc/apps/crypto/crypto.html#mac/4"><code class="inline">:crypto.mac/4</code></a> and a key</p> </section> </section> </div> </section> <section id="callbacks" class="details-list"> <h2 class="section-heading">  <span class="text">Callbacks</span> </h2> <div class="callbacks-list"> <section class="detail"> <h3 class="detail-header" id="c:encode/1">encode(term)<a href="https://github.com/elixir-ecto/ecto/blob/v3.15.0/lib/ecto/hmac.ex#L143" class="source">Source</a>
+</h3> <section class="docstring"> <div class="specs"> <pre translate="no" data-language="elixir">@callback encode(term()) :: {:ok, binary()} | :error</pre> </div> <p>Encodes a value into the binary to be hashed.</p>
+<p>Defaults to accepting only binaries.</p> </section> </section> <section class="detail"> <h3 class="detail-header" id="c:key/0">key()<a href="https://github.com/elixir-ecto/ecto/blob/v3.15.0/lib/ecto/hmac.ex#L136" class="source">Source</a>
+</h3> <section class="docstring"> <div class="specs"> <pre translate="no" data-language="elixir">@callback key() :: key()</pre> </div> <p>Returns the hash algorithm and the key.</p> </section> </section> </div> </section> <section id="functions" class="details-list"> <h2 class="section-heading">  <span class="text">Functions</span> </h2> <div class="functions-list"> <section class="detail"> <h3 class="detail-header" id="hash/2">hash(arg1, binary)<a href="https://github.com/elixir-ecto/ecto/blob/v3.15.0/lib/ecto/hmac.ex#L194" class="source">Source</a>
+</h3> <section class="docstring"> <div class="specs"> <pre translate="no" data-language="elixir">@spec hash(key(), binary()) :: binary()</pre> </div> <p>Returns the HMAC of <code class="inline">binary</code> with the given algorithm and key.</p>
+<p>The result is <code class="inline">HMAC(algorithm, key, "Ecto.HMAC" &lt;&gt; binary)</code>. The prefix ensures the result never matches HMACs computed elsewhere with the same key, such as the keys derived by <a href="ecto.encrypted.html"><code class="inline">Ecto.Encrypted</code></a>.</p>
+<p>Raises <a href="https://elixir.hexdocs.pm/ArgumentError.html"><code class="inline">ArgumentError</code></a> if <code class="inline">key</code> is invalid.</p> </section> </section> </div> </section> <footer class="footer"> <p> <span class="line"> <a href="https://hex.pm/packages/ecto/3.15.0">Hex Package</a> <a href="https://preview.hex.pm/preview/ecto/3.15.0">Hex Preview</a> </span> <span class="line"> <button class="a-main footer-button display-quick-switch" title="Go to package docs"> Go to package docs </button> <a href="llms.txt.html" target="_blank"> View llms.txt </a> <a href="ecto.epub.html"> Download ePub version </a> </span> </p> <p class="built-using"> Built using <a href="https://github.com/elixir-lang/ex_doc" title="ExDoc" target="_blank" rel="help noopener nofollow" translate="no">ExDoc</a> (v0.40.5) for the <a href="https://elixir-lang.org" title="Elixir" target="_blank" translate="no">Elixir programming language</a> </p> </footer><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; 2014 Chris McCord<br>Licensed under the MIT License.<br>
+    <a href="https://ecto.hexdocs.pm/Ecto.HMAC.html" class="_attribution-link">https://ecto.hexdocs.pm/Ecto.HMAC.html</a>
+  </p>
+</div>
