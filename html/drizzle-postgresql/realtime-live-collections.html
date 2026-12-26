@@ -1,0 +1,80 @@
+<h1 id="live-collections-and-cdc-event-streams">Live collections and CDC event streams</h1> <div class="_note"> <p><strong>This guide assumes familiarity with:</strong></p> <ul> <li><a href="realtime-overview.html">Drizzle Pulse overview</a></li> <li><a href="realtime-queries.html">Queries</a></li> <li>A started runtime. See <a href="realtime-server-setup.html">Server setup</a>.</li> </ul> </div> <p>For each query that you pass to <code>createRuntime()</code>, the runtime gives you two ways to get its data:</p> <ol> <li>
+<code>runtime.client.&lt;queryName&gt;()</code> creates a <a href="#live-collections">live collection</a>: the current rows of the query, kept up to date in memory.</li> <li>
+<code>runtime.events.&lt;queryName&gt;()</code> subscribes to a <a href="#cdc-event-streams">CDC event stream</a>: each row change of the query, one event at a time.</li> </ol> <p>The examples on this page use the <code>allOrders</code> and <code>ordersByStatus</code> queries from <a href="realtime-server-setup.html#create-and-start-the-runtime">Server setup</a>.</p> <h2 id="live-collections">Live collections</h2> <p>A live collection is like the result of a Drizzle <code>select</code> that stays up to date by itself. The runtime reads the rows that match the query once, keeps them in memory, and updates them after each commit that changes them. Use it when your code needs the current rows, for example to render a list or to answer requests from memory.</p> <h3 id="create-a-live-collection">Create a live collection</h3> <p>Create a live collection with <code>runtime.client.&lt;queryName&gt;()</code>. If the query has arguments, pass them as the only parameter. The call returns a promise that resolves when the live collection has loaded its first rows. The promise rejects if the runtime is not started.</p> <pre data-language="typescript">const orders = await runtime.client.ordersByStatus({ status: 'accepted' });
+const everyOrder = await runtime.client.allOrders();</pre> <p>Each call creates a new, independent live collection. Create a live collection once, keep it for as long as you need it, and then dispose it.</p> <h3 id="read-rows">Read rows</h3> <p><code>list()</code> returns the current rows synchronously. The rows are sorted by primary key, in the direction that the query’s <code>.order()</code> sets. Call it whenever you need the rows, for example in a request handler.</p> <pre data-language="typescript">import type { PulseRow } from 'drizzle-pulse/embedded';
+
+// The row type of a live collection: the selected columns of the query.
+type AcceptedOrder = PulseRow&lt;typeof orders&gt;;
+
+const rows: readonly AcceptedOrder[] = orders.list();</pre> <h3 id="change-notifications">Change notifications</h3> <p><code>onChange()</code> calls your listener after each change to the rows. The listener gets three fields:</p> <ol> <li>
+<code>events</code>: the changes that the runtime applied. Each change has <code>op</code> set to <code>'insert'</code>, <code>'update'</code>, or <code>'delete'</code>, as described in <a href="#events">Events</a>.</li> <li>
+<code>state</code>: the rows after the change. It is the same as <code>list()</code>.</li> <li>
+<code>lsn</code>: the log sequence number of the commit.</li> </ol> <pre data-language="typescript">const removeListener = orders.onChange(({ events, state, lsn }) =&gt; {
+  for (const event of events) {
+    switch (event.op) {
+      case 'insert':
+        console.log('added', event.pk, event.row);
+        break;
+      case 'update':
+        console.log('changed', event.pk, event.oldRow, '-&gt;', event.row);
+        break;
+      case 'delete':
+        console.log('removed', event.pk, event.oldRow);
+        break;
+    }
+  }
+  console.log(`${state.length} rows at ${lsn}`);
+});
+
+// Later, when you no longer need the notifications.
+removeListener();</pre> <p><code>onChange()</code> returns a function that removes the listener.</p> <div class="_note">
+<p><strong>IMPORTANT</strong></p>
+<p>The runtime calls listeners synchronously and does not wait for a promise that a listener returns. If a listener is <code>async</code>, catch its errors inside the listener. A rejected promise that nobody catches is an unhandled rejection, and Node.js stops the process on it by default. This applies to all listeners on this page, including the callbacks of CDC event streams.</p>
+</div> <h3 id="resync">Resync</h3> <p>After a connection loss, the live collection loads its rows again. The runtime does not know which rows changed during the connection loss, so <code>onChange()</code> does not fire for those changes. Instead, the live collection calls the listeners that you register with <code>onResync()</code>. The listener gets the new <code>state</code> and the <code>lsn</code> from which the live collection continues.</p> <pre data-language="typescript">orders.onResync(({ state }) =&gt; {
+  // Send the full list again, for example to connected clients.
+  broadcast(state);
+});</pre> <div class="_note">
+<p><strong>IMPORTANT</strong></p>
+<p>If your code uses <code>state</code> from <code>onChange()</code>, for example to render a list, register the same handling in <code>onResync()</code> too. Otherwise your code keeps the rows from before the connection loss until the next change.</p>
+</div> <p><code>onResync()</code> also returns a function that removes the listener.</p> <h3 id="errors">Errors</h3> <p><code>onError()</code> calls your listener when the live collection fails after you create it. This happens in two cases:</p> <ol> <li>The live collection cannot load its rows again after a reconnect.</li> <li>Replication <a href="realtime-server-setup.html#fatal-errors">fails permanently</a>.</li> </ol> <p><code>onError()</code> also returns a function that removes the listener.</p> <pre data-language="typescript">orders.onError((error) =&gt; {
+  console.error('Live collection failed', error);
+});</pre> <h3 id="dispose">Dispose</h3> <p><code>dispose()</code> stops the live collection. After that, the runtime calls none of its listeners. You can call it more than once.</p> <pre data-language="typescript">orders.dispose();</pre> <h2 id="cdc-event-streams">CDC event streams</h2> <p>A CDC event stream delivers the row changes for one query with its arguments, one by one. Use it when you want to react to changes, for example to send a notification or to update another system. The stream keeps no rows and has no first load. It reports only changes that happen after you subscribe.</p> <h3 id="subscribe">Subscribe</h3> <p>Subscribe to a CDC event stream with <code>runtime.events.&lt;queryName&gt;()</code>. Pass these parameters in this order:</p> <ol> <li>The arguments, if the query has them.</li> <li>A callback.</li> <li>Optional options.</li> </ol> <p>The call returns a function that closes the stream. It throws an error if the runtime is not started.</p> <pre data-language="typescript">const stop = runtime.events.ordersByStatus(
+  { status: 'accepted' },
+  (event, lsn) =&gt; {
+    switch (event.op) {
+      case 'insert':
+        console.log('entered the result', event.row);
+        break;
+      case 'update':
+        console.log('changed', event.oldRow, '-&gt;', event.row);
+        break;
+      case 'delete':
+        console.log('left the result', event.oldRow);
+        break;
+    }
+  },
+  {
+    onResync: () =&gt; {
+      // Load your state again.
+    },
+    onError: (error) =&gt; {
+      console.error('CDC event stream closed', error);
+    },
+  },
+);
+
+stop();</pre> <p>A query without arguments takes the callback first:</p> <pre data-language="typescript">const stopAll = runtime.events.allOrders((event, lsn) =&gt; {
+  console.log(event.op, event.pk, lsn);
+});</pre> <p>The callback must handle its own errors, the same as the <a href="#change-notifications">listeners of a live collection</a>.</p> <h3 id="events">Events</h3> <p>Events describe changes to the query result. For this reason, one table update can produce different events for different queries. For example, if an order changes from <code>requested</code> to <code>accepted</code>, a query for accepted orders gets an <code>insert</code> and a query for requested orders gets a <code>delete</code>.</p> <p>There are three kinds of events:</p> <ol> <li>
+<code>insert</code>: a row starts to match the query, or a matching row is inserted. Fields: <code>op</code>, <code>row</code>, <code>pk</code>.</li> <li>
+<code>update</code>: a row changes and still matches the query. Fields: <code>op</code>, <code>row</code>, <code>oldRow</code>, <code>pk</code>.</li> <li>
+<code>delete</code>: a row stops matching the query, or a matching row is deleted. Fields: <code>op</code>, <code>oldRow</code>, <code>pk</code>.</li> </ol> <p>Every row in an event is a full row with the columns of the query. Columns outside the query never reach your callback. Your callback cannot tell a table insert from a table update that made a row match.</p> <h3 id="order-and-repeated-delivery">Order and repeated delivery</h3> <p>Events arrive in commit order. All events of one transaction share one <code>lsn</code>. If a disconnect happens between a delivery and its acknowledgement, the runtime can deliver the same commit again after the reconnect. If your callback has side effects, use the pair <code>(event.pk, lsn)</code> as an idempotency key:</p> <pre data-language="typescript">runtime.events.allOrders((event, lsn) =&gt; {
+  // The same commit can arrive again after a reconnect, with the same key.
+  const idempotencyKey = `${event.pk}:${lsn}`;
+  enqueueNotification(idempotencyKey, event);
+});</pre> <h3 id="resync-after-a-reconnect">Resync after a reconnect</h3> <p>After a connection loss, the runtime creates a new replication slot. It does not deliver the changes from commits that happened during the outage. Instead, the runtime calls <code>onResync</code>. When this happens, load again any state that you build from the events.</p> <h3 id="stream-errors">Stream errors</h3> <p>The runtime calls <code>onError</code> when replication fails permanently. After this call, the runtime closes the CDC event stream.</p><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; Drizzle Team<br>Licensed under the Creative Commons Attribution 4.0 International License.<br>
+    <a href="https://orm.drizzle.team/docs/realtime-live-collections" class="_attribution-link">https://orm.drizzle.team/docs/realtime-live-collections</a>
+  </p>
+</div>

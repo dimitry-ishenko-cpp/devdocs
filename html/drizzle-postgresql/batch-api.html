@@ -1,0 +1,119 @@
+<h1 id="batch-api">Batch API</h1> <p>These methods are available on the Drizzle Postgres driver (<code>drizzle-orm/postgres</code>).</p> <table>
+<colgroup>
+<col>
+<col>
+<col>
+</colgroup>
+<thead><tr>
+<th scope="col">Method</th>
+<th scope="col">Use it to</th>
+<th scope="col">On failure</th>
+</tr></thead>
+<tbody>
+<tr>
+<td><a href="#batch"><code>batch</code></a></td>
+<td>Commit together</td>
+<td>Rolls back the batch</td>
+</tr>
+<tr>
+<td><a href="#pipeline"><code>pipeline</code></a></td>
+<td>Send queries on one connection</td>
+<td>Other queries can commit</td>
+</tr>
+<tr>
+<td><a href="#parallel"><code>parallel</code></a></td>
+<td>Run queries in parallel</td>
+<td>Other queries can commit</td>
+</tr>
+<tr>
+<td><a href="#bulkinsert"><code>bulkInsert</code></a></td>
+<td>Insert many rows</td>
+<td>Rolls back by default</td>
+</tr>
+<tr>
+<td><a href="#bulkupdate"><code>bulkUpdate</code></a></td>
+<td>Update rows by key</td>
+<td>Rolls back by default</td>
+</tr>
+</tbody>
+</table> <h2 id="batch">Batch</h2> <p><code>db.batch()</code> runs all statements in one transaction. If the insert fails on a unique constraint on <code>stockReceipts.id</code>, PostgreSQL rolls back the stock update.</p> <pre data-language="typescript">const sku = 'usb-c-cable';
+const quantity = 20;
+
+const response = await db.batch([
+  db.update(products)
+    .set({ stock: sql`${products.stock} + ${quantity}` })
+    .where(eq(products.sku, sku))
+    .returning({ stock: products.stock }),
+  db.insert(stockReceipts).values({ id: 'receipt-1042', sku, quantity }),
+]);
+
+console.log(response[0]); // [{ stock: 20 }] if the product started at zero</pre> <p>The driver sends the batch in one round trip and returns results in input order.</p> <h3 id="batch-options">Batch options</h3> <p><strong>Isolation</strong></p> <p>Use <code>isolation</code> to control which changes from other transactions each query can see.</p> <p>At PostgreSQL’s default isolation level, <code>read committed</code>, the count can include a product inserted after the list was read. With <code>repeatable read</code>, both queries read from the same snapshot. <a href="https://www.postgresql.org/docs/current/transaction-iso.html">PostgreSQL transaction isolation</a></p> <pre data-language="typescript">const [page, total] = await db.batch([
+  db.select().from(products).orderBy(products.sku).limit(25),
+  db.$count(products),
+], { isolation: 'repeatable read', readOnly: true });</pre> <p>Set <code>readOnly: true</code> to run a read-only transaction. In a read-only <code>serializable</code> transaction, <code>deferrable: true</code> lets PostgreSQL wait for a safe snapshot.</p> <p>Use <code>snapshot</code> to import a snapshot exported by another transaction that is still open. This requires <code>repeatable read</code> or <code>serializable</code>. <a href="https://www.postgresql.org/docs/current/sql-set-transaction.html">PostgreSQL transaction options</a></p> <p><strong>Metrics</strong></p> <p>Set <code>metrics</code> to measure the batch. <code>response.metrics.total</code> includes time spent waiting for a connection, and <code>roundTrips</code> counts network round trips. Find each query’s timings in <code>response.metrics.queries</code>, in input order.</p> <pre data-language="typescript">const response = await db.batch([
+  db.$count(products),
+  db.$count(stockReceipts),
+], { metrics: 'us' });
+
+console.log(response.metrics.total, response.metrics.roundTrips);</pre> <p>Use <code>metrics: true</code> for fractional milliseconds, <code>'ms'</code> for whole milliseconds, or <code>'us'</code> for whole microseconds.</p> <h2 id="pipeline">Pipeline</h2> <p><code>db.pipeline()</code> sends queries back-to-back on one connection. Each statement runs in its own transaction.</p> <pre data-language="typescript">const [usb, hdmi] = await db.pipeline([
+  db.update(products)
+    .set({ stock: 19 })
+    .where(eq(products.sku, 'usb-c-cable'))
+    .returning({ sku: products.sku }),
+  db.update(products)
+    .set({ stock: 8 })
+    .where(eq(products.sku, 'hdmi-cable'))
+    .returning({ sku: products.sku }),
+]);
+
+if (usb.status === 'rejected') console.error(usb.reason);
+if (hdmi.status === 'rejected') console.error(hdmi.reason);</pre> <p>Each query returns a settled result in input order. If the HDMI update fails, <code>hdmi.reason</code> contains the error and a successful USB update stays committed. If a SKU is missing, its update succeeds and <code>value</code> is an empty array.</p> <h2 id="parallel">Parallel</h2> <p><code>db.parallel()</code> runs independent queries concurrently across the pool. Like <code>pipeline</code>, it returns one settled result per query in input order.</p> <pre data-language="typescript">const [page, total] = await db.parallel([
+  db.select().from(products).orderBy(products.sku).limit(25),
+  db.$count(products),
+]);
+
+if (page.status === 'rejected') throw page.reason;
+
+const catalog = {
+  products: page.value,
+  total: total.status === 'fulfilled' ? total.value : null,
+};</pre> <p>When the list and count need the same snapshot, use a <a href="#batch-options">batch with <code>repeatable read</code></a>.</p> <h2 id="bulkinsert">bulkInsert</h2> <p><code>db.bulkInsert()</code> inserts rows into one table. Omitted values use Drizzle’s runtime defaults when configured, then PostgreSQL column defaults.</p> <pre data-language="typescript">const inserted = await db.bulkInsert(products, [
+  { sku: 'usb-c-hub', name: 'USB-C Hub' },
+  { sku: 'usb-c-adapter', name: 'USB-C Adapter' },
+]);
+
+console.log(inserted.rowCount); // 2</pre> <h2 id="bulkupdate">bulkUpdate</h2> <p><code>db.bulkUpdate()</code> matches input rows to existing rows using <code>by</code>. Pass a unique key column or an array of columns for a composite key. Each input row needs the full key and the same update columns. Drizzle can supply values for columns with <code>$onUpdateFn</code>.</p> <pre data-language="typescript">const updated = await db.bulkUpdate(products, [
+  { sku: 'usb-c-hub', name: 'USB-C Hub', stock: 40 },
+  { sku: 'usb-c-adapter', name: 'USB-C Adapter', stock: 75 },
+  { sku: 'usb-c-charger', name: 'USB-C Charger', stock: 12 },
+], { by: products.sku });
+
+console.log(updated.rowCount); // 2 when the charger SKU is missing</pre> <p>Unmatched keys are skipped. <code>bulkUpdate</code> sends values as arrays and turns them into rows with PostgreSQL’s <code>unnest</code>. Use <code>db.update()</code> for column types that this method cannot send as arrays.</p> <h3 id="bulk-writes-and-transactions">Bulk writes and transactions</h3> <p>Both bulk methods split the input into chunks and run them in one transaction by default. Set <code>chunk</code> to control how many rows go into each chunk. With <code>atomic: false</code>, each chunk commits independently. If a later chunk fails, earlier committed chunks stay in the database.</p> <p>Use <code>rowCount</code> to read the total affected rows after a successful call. To get the written rows back, use <code>.returning()</code> on the regular insert or update builder.</p> <h3 id="cancel-a-bulk-write">Cancel a bulk write</h3> <p>With a pooled connection from <code>drizzle-orm/postgres</code>, you can pass your own <code>AbortSignal</code> to either bulk method through the <code>signal</code> option.</p> <p>In this example, if the insert is still running after five seconds, <code>AbortSignal.timeout(5_000)</code> requests cancellation. This can help limit how long the import holds locks.</p> <pre data-language="typescript">const inserted = await db.bulkInsert(products, [
+  { sku: 'usb-c-hub', name: 'USB-C Hub' },
+  { sku: 'usb-c-adapter', name: 'USB-C Adapter' },
+], { signal: AbortSignal.timeout(5_000) });</pre> <p>For a stock update that the caller can cancel, use an <code>AbortController</code>.</p> <pre data-language="typescript">const controller = new AbortController();
+
+const pending = db.bulkUpdate(products, [
+  { sku: 'usb-c-hub', name: 'USB-C Hub', stock: 40 },
+  { sku: 'usb-c-adapter', name: 'USB-C Adapter', stock: 75 },
+], {
+  by: products.sku,
+  signal: controller.signal,
+});
+
+// Call controller.abort() from your cancel handler.
+const updated = await pending;</pre> <p>If cancellation interrupts the write, the call rejects. By default, PostgreSQL rolls back the whole bulk write. With <code>atomic: false</code>, chunks that already committed stay in the database.</p> <h2 id="prepared-queries">Prepared queries</h2> <p><code>batch</code>, <code>pipeline</code>, and <code>parallel</code> accept prepared queries. The bulk methods take rows. In this example, call <code>.prepare()</code> once and <code>.bind()</code> for each SKU.</p> <pre data-language="typescript">const productBySku = db.select().from(products)
+  .where(eq(products.sku, sql.placeholder('sku')))
+  .prepare('product_by_sku');
+
+const [usb, hdmi] = await db.batch([
+  productBySku.bind({ sku: 'usb-c-cable' }),
+  productBySku.bind({ sku: 'hdmi-cable' }),
+]);</pre> <h2 id="http-connections">HTTP connections</h2> <ul> <li>
+<code>drizzle-orm/postgres/http</code> supports <code>batch</code>, <code>pipeline</code>, and <code>parallel</code>. A pipeline sends its queries in one HTTP request. Parallel queries use a separate request per query.</li> <li>
+<code>drizzle-orm/postgres/neon-http</code> supports <code>batch</code> and <code>parallel</code>. Use <code>batch</code> to run the queries in a transaction.</li> <li>Use <code>drizzle-orm/postgres</code> for prepared queries, batch metrics, and the bulk methods shown above.</li> </ul> <h2 id="upgrading-to-v1">Upgrading to v1</h2> <p>If you use <code>drizzle-orm/postgres/http/neon</code>, change the import to <code>drizzle-orm/postgres/neon-http</code>.</p><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; Drizzle Team<br>Licensed under the Creative Commons Attribution 4.0 International License.<br>
+    <a href="https://orm.drizzle.team/docs/batch-api" class="_attribution-link">https://orm.drizzle.team/docs/batch-api</a>
+  </p>
+</div>

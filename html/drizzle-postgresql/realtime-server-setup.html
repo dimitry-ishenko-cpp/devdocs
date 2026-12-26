@@ -1,0 +1,132 @@
+<h1 id="server-setup">Server setup</h1> <div class="_note"> <p><strong>This guide assumes familiarity with:</strong></p> <ul> <li><a href="realtime-overview.html">Drizzle Pulse overview</a></li> <li><a href="realtime-queries.html">Queries</a></li> </ul> </div> <p>The runtime runs inside your application process. It reads the PostgreSQL write-ahead log (WAL) and gives your code <a href="realtime-live-collections.html">live collections and CDC event streams</a> for the queries that you defined. You deploy no extra service.</p> <p>A typical setup has three steps. You create and start the runtime once when your application starts, create live collections or subscribe to CDC event streams wherever you need data, and stop the runtime when the application shuts down.</p> <p>Import the runtime from <code>drizzle-pulse/embedded</code>.</p> <h2 id="wal_level--logical"><code>wal_level = logical</code></h2> <p>Drizzle Pulse reads changes through logical replication, so the PostgreSQL setting <code>wal_level</code> must be <code>logical</code>. If it has another value, <code>runtime.start()</code> throws an error. The runtime cannot change this setting for you, because PostgreSQL applies it only after a restart.</p> <p>Check the current value:</p> <pre data-language="sql">SHOW wal_level;</pre> <p>If the result is not <code>logical</code>, set it and then restart PostgreSQL:</p> <pre data-language="sql">ALTER SYSTEM SET wal_level = logical;</pre> <p>Some hosted providers set <code>wal_level</code> in their dashboard or settings instead of SQL. See your provider’s documentation.</p> <h2 id="create-and-start-the-runtime">Create and start the runtime</h2> <p><code>createRuntime()</code> takes your queries and two database connections.</p> <pre data-language="typescript">import { drizzle } from 'drizzle-orm/postgres';
+import { createRuntime } from 'drizzle-pulse/embedded';
+import { ordersByStatus, ordersPulse } from './queries';
+
+const runtime = createRuntime({
+  queries: { allOrders: ordersPulse, ordersByStatus },
+  databaseUrl: process.env.DATABASE_URL!,
+  sourceDb: drizzle(process.env.DATABASE_URL!),
+});
+
+await runtime.start();</pre> <table>
+<thead><tr>
+<th>Option</th>
+<th>Description</th>
+</tr></thead>
+<tbody>
+<tr>
+<td><code>queries</code></td>
+<td>The query definitions to serve, keyed by query name. The names become the names on <code>runtime.client</code> and <code>runtime.events</code>.</td>
+</tr>
+<tr>
+<td><code>databaseUrl</code></td>
+<td>The connection URL of the database. The database must have <a href="#wal_level--logical"><code>wal_level = logical</code></a>. The runtime uses it for the replication stream and for its own setup statements. Pass either <code>databaseUrl</code> or <a href="#use-your-own-pool"><code>client</code></a>, not both.</td>
+</tr>
+<tr>
+<td><code>sourceDb</code></td>
+<td>Your own Drizzle database instance for PostgreSQL. A live collection reads its first rows through it, so the first read keeps your session settings, such as row-level security and <code>search_path</code>. After a reconnect, the runtime reads the rows again through the <code>databaseUrl</code> connection. That read does not use the session settings of <code>sourceDb</code>.</td>
+</tr>
+<tr>
+<td><code>wal</code></td>
+<td>Optional. <code>{ publicationName?, slotName? }</code>. Both default to <code>drizzle_pulse</code>.</td>
+</tr>
+<tr>
+<td><code>logLevel</code></td>
+<td>Optional. <code>LogLevel.Silent</code>, <code>LogLevel.Error</code>, <code>LogLevel.Info</code>, or <code>LogLevel.Debug</code>. The default is <code>LogLevel.Info</code>. Import <code>LogLevel</code> from <code>drizzle-pulse/embedded</code>.</td>
+</tr>
+<tr>
+<td><code>telemetry</code></td>
+<td>Optional. A function that receives a <a href="#telemetry">telemetry event</a> for each applied batch of changes.</td>
+</tr>
+</tbody>
+</table> <p>The optional settings look like this:</p> <pre data-language="typescript">import { createRuntime, LogLevel } from 'drizzle-pulse/embedded';
+
+const runtime = createRuntime({
+  queries: { allOrders: ordersPulse, ordersByStatus },
+  databaseUrl: process.env.DATABASE_URL!,
+  sourceDb: drizzle(process.env.DATABASE_URL!),
+  wal: { publicationName: 'orders_pulse', slotName: 'orders_pulse' },
+  logLevel: LogLevel.Error,
+});</pre> <p><code>runtime.start()</code> prepares the <a href="#database-objects">database objects</a> and then starts the replication stream. Create live collections and subscribe to CDC event streams only after <code>start()</code> finishes.</p> <h3 id="use-your-own-pool">Use your own pool</h3> <p>By default, the runtime creates its own connections from <code>databaseUrl</code>. If your application already has a Drizzle Postgres pool, pass it as <code>client</code> instead. The runtime then runs its setup statements on that pool and starts the replication stream with the pool’s connection settings.</p> <p>If you create your database with <code>drizzle()</code> from <code>drizzle-orm/postgres</code>, its pool is <code>db.$client</code>:</p> <pre data-language="typescript">import { drizzle } from 'drizzle-orm/postgres';
+import { createRuntime } from 'drizzle-pulse/embedded';
+
+const db = drizzle(process.env.DATABASE_URL!);
+
+const runtime = createRuntime({
+  queries: { allOrders: ordersPulse, ordersByStatus },
+  client: db.$client,
+  sourceDb: db,
+});</pre> <p>A pool from the standalone <code>@drizzle-team/postgres</code> package works too. In that case the runtime uses only that pool and creates no connections with the driver that <code>drizzle-orm</code> bundles:</p> <pre data-language="typescript">import { createPool } from '@drizzle-team/postgres';
+import { drizzle } from 'drizzle-orm/postgres';
+import { createRuntime } from 'drizzle-pulse/embedded';
+
+const pool = createPool(process.env.DATABASE_URL!);
+
+const runtime = createRuntime({
+  queries: { allOrders: ordersPulse, ordersByStatus },
+  client: pool,
+  sourceDb: drizzle({ client: pool }),
+});</pre> <p>The role of the pool needs the <code>REPLICATION</code> attribute.</p> <div class="_note"><p><code>runtime.stop()</code> does not close a pool that you passed as <code>client</code>, because your application owns it. Close the pool yourself after <code>runtime.stop()</code>.</p></div> <h2 id="stop-the-runtime">Stop the runtime</h2> <p><code>runtime.stop()</code> disposes all live collections and closes all CDC event streams of the runtime. Then it closes the replication stream and the connections of the runtime. It does not close <code>sourceDb</code>, because your application owns it.</p> <pre data-language="typescript">await runtime.stop();</pre> <h2 id="database-objects">Database objects</h2> <p>When the runtime starts, it creates the database objects that it needs.</p> <ol> <li>The runtime sets <code>REPLICA IDENTITY FULL</code> on every source table. PostgreSQL then writes the complete old row for each update and delete.</li> <li>The runtime creates a publication. Its default name is <code>drizzle_pulse</code>. The publication has the publish options <code>insert, update, delete</code>, so <code>TRUNCATE</code> produces no events. The runtime adds every source table of your queries to it.</li> <li>The runtime creates a temporary replication slot. The slot name is the <code>slotName</code> option, an underscore, and a random suffix of 8 characters. PostgreSQL removes the slot when the connection closes, so a crashed process leaves no slot that holds WAL files.</li> </ol> <p><code>slotName</code> must have 1 to 54 characters. It can contain only lower-case letters, digits, and underscores. If <code>slotName</code> breaks these rules, <code>start()</code> throws an error.</p> <p><code>start()</code> only adds tables to the publication and sets <code>REPLICA IDENTITY FULL</code>. It never removes a table from the publication and never resets a replica identity. This keeps rolling deploys safe. During a rolling deploy, the old and the new version of your application run at the same time with different queries. If <code>start()</code> removed tables, each version would remove the tables of the other version.</p> <p>A table that no query reads any more stays in the publication until the next provisioning. Until then, the runtime reads the changes of the table and discards them. <a href="#provision-with-a-separate-role">Provisioning</a> removes unused tables from the publication and resets their replica identity to <code>DEFAULT</code>.</p> <h2 id="provision-with-a-separate-role">Provision with a separate role</h2> <p>By default, the role in <code>databaseUrl</code> runs the setup statements when the runtime starts. This role needs:</p> <ol> <li>Ownership of every source table, to set <code>REPLICA IDENTITY FULL</code>.</li> <li>The <code>CREATE</code> privilege on the database, to create the publication.</li> <li>Ownership of the publication, after it exists.</li> <li>The <code>REPLICATION</code> attribute, to start the replication stream.</li> </ol> <p>If your application role has fewer privileges, run the setup as a separate deploy step under an elevated role. The elevated role needs items 1 to 3. It does not need the <code>REPLICATION</code> attribute, because provisioning does not start the replication stream.</p> <p>Call <code>provision()</code> from <code>drizzle-pulse/embedded</code>. It does the same as <code>runtime.provision()</code>, but it needs no runtime and no <code>sourceDb</code>. Pass the same <code>queries</code> and <code>wal</code> as the runtime. Like the runtime, it takes either <code>databaseUrl</code> or a <a href="#use-your-own-pool"><code>client</code></a> pool.</p> <pre data-language="typescript">import { provision } from 'drizzle-pulse/embedded';
+import { ordersByStatus, ordersPulse } from './queries';
+
+await provision({
+  queries: { allOrders: ordersPulse, ordersByStatus },
+  databaseUrl: process.env.ADMIN_DATABASE_URL!,
+});</pre> <p>If you already have a runtime object, <code>runtime.provision()</code> does the same. It throws an error if the runtime is already started.</p> <pre data-language="typescript">await runtime.provision();</pre> <p>After provisioning, <code>start()</code> finds every source table in the publication with <code>REPLICA IDENTITY FULL</code>, so it runs no setup statements. The application role then needs:</p> <ol> <li>The <code>REPLICATION</code> attribute, to start the replication stream.</li> <li>The <code>SELECT</code> privilege on every source table. After a reconnect, the runtime reads the rows of each live collection again through the <code>databaseUrl</code> connection.</li> </ol> <div class="_note">
+<p><strong>IMPORTANT</strong></p>
+<p>If you add a query with a new source table, run provisioning again before you deploy. Otherwise <code>start()</code> tries to change the new table and the publication, and fails if the application role has no privileges for that.</p>
+</div> <p>If a setup statement fails, the error names the statement and the privilege that is probably missing.</p> <h2 id="telemetry">Telemetry</h2> <p>Pass a <code>telemetry</code> function to <code>createRuntime()</code> to measure the delay between a commit and its delivery. The runtime calls it once for each group of changes in each transaction that it applies. A group holds the changes of one operation on one table. The runtime also calls it once for each live collection after a reconnect. Each call happens after the runtime delivers the changes to live collections and CDC event streams. If your function throws an error, the runtime logs the error and continues replication.</p> <pre data-language="typescript">const runtime = createRuntime({
+  queries: { allOrders: ordersPulse, ordersByStatus },
+  databaseUrl: process.env.DATABASE_URL!,
+  sourceDb,
+  telemetry: (event) =&gt; {
+    const latencyMicros = event.appliedAtMicros - event.committedAtMicros;
+    console.log(`${event.schema}.${event.table} ${event.op}: ${latencyMicros} microseconds`);
+  },
+});</pre> <table>
+<thead><tr>
+<th>Field</th>
+<th>Description</th>
+</tr></thead>
+<tbody>
+<tr>
+<td><code>schema</code></td>
+<td>The schema of the source table.</td>
+</tr>
+<tr>
+<td><code>table</code></td>
+<td>The name of the source table.</td>
+</tr>
+<tr>
+<td><code>op</code></td>
+<td>
+<code>'insert'</code>, <code>'update'</code>, <code>'delete'</code>, or <code>'rebaseline'</code>. <code>'rebaseline'</code> marks a live collection that loaded its rows again after a reconnect.</td>
+</tr>
+<tr>
+<td><code>rowCount</code></td>
+<td>The number of row changes in the group. On <code>'rebaseline'</code>, it is the number of recovered rows.</td>
+</tr>
+<tr>
+<td><code>committedAtMicros</code></td>
+<td>The commit time on the database host, in epoch microseconds.</td>
+</tr>
+<tr>
+<td><code>appliedAtMicros</code></td>
+<td>The time at which this process applied the commit, in epoch microseconds. On <code>'rebaseline'</code>, it equals <code>committedAtMicros</code>.</td>
+</tr>
+<tr>
+<td><code>commitLsn</code></td>
+<td>The log sequence number of the commit.</td>
+</tr>
+</tbody>
+</table> <p><code>appliedAtMicros - committedAtMicros</code> is the sync latency in microseconds. <code>committedAtMicros</code> comes from the clock of the database server, and <code>appliedAtMicros</code> comes from the clock of the server that runs your application. If the two clocks differ, a single latency value can be negative.</p> <p>A table that two live collections read reports two <code>'rebaseline'</code> events, one for each live collection.</p> <h2 id="fatal-errors">Fatal errors</h2> <p>If all reconnect attempts fail, replication fails permanently and the runtime stops itself. Register a listener with <code>runtime.onFatalError()</code> to alert and restart your process. The method returns a function that removes the listener.</p> <pre data-language="typescript">const removeListener = runtime.onFatalError((error) =&gt; {
+  console.error('Replication failed', error);
+  process.exit(1);
+});</pre> <p>Before the runtime stops, each live collection calls its <a href="realtime-live-collections.html#errors"><code>onError</code></a> listeners with the error, and each CDC event stream calls its <a href="realtime-live-collections.html#stream-errors"><code>onError</code></a> option. Then the runtime disposes the live collections and closes the CDC event streams.</p> <h2 id="next-steps">Next steps</h2> <ul> <li>
+<a href="realtime-live-collections.html#live-collections">Live collections</a>: read the rows of a query and get a notification after each change.</li> <li>
+<a href="realtime-live-collections.html#cdc-event-streams">CDC event streams</a>: react to each row change of a query.</li> </ul><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; Drizzle Team<br>Licensed under the Creative Commons Attribution 4.0 International License.<br>
+    <a href="https://orm.drizzle.team/docs/realtime-server-setup" class="_attribution-link">https://orm.drizzle.team/docs/realtime-server-setup</a>
+  </p>
+</div>

@@ -1,0 +1,55 @@
+<h1 id="drizzle-pulse">Drizzle Pulse</h1> <div class="_note"> <p><strong>This guide assumes familiarity with:</strong></p> <ul> <li>Database <a href="connect-overview.html">connection basics</a> with Drizzle</li> <li><a href="sql-schema-declaration.html">Schema declaration</a></li> <li>A PostgreSQL database</li> </ul> </div> <p>Drizzle Pulse keeps your application in sync with your PostgreSQL database as rows change. You describe the rows that you care about as a query on a Drizzle table, for example “all accepted orders”. Drizzle Pulse then keeps those rows in memory and updates them shortly after each transaction commits.</p> <p>Drizzle Pulse is a library that runs inside your existing server process, next to your request handlers. It connects to the database that your application already uses, so there is no extra service to deploy and operate. You add a package and a few lines of code, and you deploy your application as before.</p> <p>Use it to:</p> <ul> <li>answer requests from an in-memory list of rows that is always up to date, such as the open orders on a dispatch screen;</li> <li>send changes to connected clients, for example over WebSockets or server-sent events;</li> <li>run code when data changes, such as sending a notification or updating a search index.</li> </ul> <p>Your application writes to the database as before. Drizzle Pulse reads the changes from PostgreSQL itself, so it also sees changes from other services, scripts and manual SQL.</p> <p>Here is a complete example. It uses a plain Drizzle table, starts Drizzle Pulse in the same process as an HTTP server, and serves the current accepted orders:</p> <pre data-language="typescript">import { createServer } from 'node:http';
+import { drizzle } from 'drizzle-orm/postgres';
+import { integer, pgTable, serial, text } from 'drizzle-orm/pg-core';
+import { pulse } from 'drizzle-pulse';
+import { createRuntime } from 'drizzle-pulse/embedded';
+
+// An ordinary Drizzle table.
+const orders = pgTable('orders', {
+  id: serial('id').primaryKey(),
+  status: text('status').notNull(),
+  price: integer('price').notNull(),
+});
+
+// The rows to keep in sync: all orders with the status 'accepted'.
+const acceptedOrders = pulse(orders).query((ctx) =&gt; ctx.query({ status: 'accepted' }));
+
+// The runtime runs inside your application process.
+const runtime = createRuntime({
+  queries: { acceptedOrders },
+  databaseUrl: process.env.DATABASE_URL!,
+  sourceDb: drizzle(process.env.DATABASE_URL!),
+});
+await runtime.start();
+
+// A live collection holds the matching rows and stays up to date.
+const collection = await runtime.client.acceptedOrders();
+
+createServer((req, res) =&gt; {
+  res.setHeader('content-type', 'application/json');
+  res.end(JSON.stringify(collection.list()));
+}).listen(3000);</pre> <p>The code expects an <code>orders</code> table with these columns in the database. Each request returns the current accepted orders from memory, without a database query. Insert a row with the status <code>accepted</code>, or change the status of a row to or from <code>accepted</code>, from anywhere, for example from <code>psql</code>. The next request returns the new list.</p> <p>You can also run code when the rows change. Register a listener on the live collection, or subscribe to a CDC event stream to get each row change as an event:</p> <pre data-language="typescript">// Called after each change to the accepted orders.
+collection.onChange(({ events, state }) =&gt; {
+  for (const event of events) {
+    // event.op is 'insert', 'update' or 'delete'.
+    console.log(event.op, event.pk);
+  }
+  console.log('Accepted orders now:', state);
+});
+
+// Called for each row that enters, changes in, or leaves the accepted orders.
+runtime.events.acceptedOrders((event) =&gt; {
+  if (event.op === 'insert') console.log('New accepted order', event.row);
+});</pre> <p>When an order changes to <code>accepted</code>, it appears in the live collection and the CDC event stream gets an <code>insert</code>. When the order is completed or deleted, it leaves the live collection and the CDC event stream gets a <code>delete</code>.</p> <p>The example shows the two ways to use a query:</p> <ul> <li>A <strong>live collection</strong> is the current set of rows that match a query. Drizzle Pulse keeps it in memory and updates it after each change. Read it with <code>list()</code> and listen with <code>onChange()</code>.</li> <li>A <strong>CDC event stream</strong> delivers each row change for a query as an <code>insert</code>, <code>update</code> or <code>delete</code> event. CDC stands for change data capture. The stream keeps no rows.</li> </ul> <p>Drizzle Pulse works with PostgreSQL only.</p> <p>To try the example:</p> <ol> <li>Turn on <a href="realtime-server-setup.html#wal_level--logical">logical replication</a> in PostgreSQL.</li> <li>
+<a href="#installation">Install the packages</a>.</li> <li>Run the code above.</li> </ol> <h2 id="installation">Installation</h2> <pre data-language="bash">npm i drizzle-pulse drizzle-orm@rc</pre> <p>Drizzle Pulse needs Node.js 20 or newer. Your project must install <code>drizzle-orm</code>, version <code>^1.0.0-rc.6</code>.</p> <p>To describe <a href="realtime-queries.html#arguments">query arguments</a>, you also need a schema library that supports <a href="https://standardschema.dev">Standard Schema</a>. The examples on these pages use <code>zod</code>:</p> <pre data-language="bash">npm i zod</pre> <p>The package has two entrypoints:</p> <ol> <li>
+<code>drizzle-pulse</code> has <code>pulse()</code>, which defines Pulse tables and queries. See <a href="realtime-queries.html">Queries</a>.</li> <li>
+<code>drizzle-pulse/embedded</code> has the runtime. See <a href="realtime-server-setup.html">Server setup</a>.</li> </ol> <h2 id="how-it-works">How it works</h2> <p>PostgreSQL writes every change to its write-ahead log (WAL). Drizzle Pulse reads the WAL through logical replication, checks each changed row against your queries, and sends the matching changes to your live collections and CDC event streams.</p> <p>Logical replication needs the PostgreSQL setting <code>wal_level = logical</code>, which you must set yourself. Drizzle Pulse creates the other <a href="realtime-server-setup.html#database-objects">database objects</a> that it needs when it starts.</p> <h2 id="next-steps">Next steps</h2> <ul> <li>
+<a href="realtime-queries.html">Queries</a>: define the rows to keep in sync.</li> <li>
+<a href="realtime-server-setup.html">Server setup</a>: create, start and stop the runtime, and set up the database.</li> <li>
+<a href="realtime-live-collections.html#live-collections">Live collections</a>: read the rows of a query and get a notification after each change.</li> <li>
+<a href="realtime-live-collections.html#cdc-event-streams">CDC event streams</a>: react to each row change of a query.</li> </ul><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; Drizzle Team<br>Licensed under the Creative Commons Attribution 4.0 International License.<br>
+    <a href="https://orm.drizzle.team/docs/realtime-overview" class="_attribution-link">https://orm.drizzle.team/docs/realtime-overview</a>
+  </p>
+</div>

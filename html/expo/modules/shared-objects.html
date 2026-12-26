@@ -1,0 +1,225 @@
+<h1 id="using-shared-objects">Using shared objects</h1> <p>Learn how to use a shared object from the Expo Modules API.</p> <p>Shared objects let you expose long-lived native instances from Android and iOS to your app's JavaScript/TypeScript without giving control of their lifecycle. They can be used to keep heavy state objects, such as a decoded bitmap, alive across React components, rather than spinning up a new native instance every time a component mounts.</p> <p>In this guide, let's understand what a shared object is and how they are implemented in native platforms.</p> <h2 id="what-is-a-shared-object">What is a shared object?</h2> <p>A shared object is a custom class that bridges a native instance from Android and/or iOS to your app's JavaScript/TypeScript code through an Expo module. On the native side in Kotlin and Swift, you declare the class by inheriting from <code>SharedObject</code> and expose it in your module definition using <code>Class()</code>. A shared object is deallocated automatically once neither JavaScript nor native holds a reference.</p> <h2 id="why-use-shared-objects">Why use shared objects?</h2> <p>Large media assets, like images, can exceed several megabytes once decoded into memory. Without shared objects, passing these assets between different parts of your app forces each part to reload from the disk every time and decode the same file multiple times. This can increase memory pressure, create an I/O bottleneck, drop frames, or cause battery drain.</p> <p>Shared objects solve this by keeping a single native instance alive in memory while multiple JavaScript references point to it.</p> <h2 id="example-image-manipulation-without-disk-i-o">Example: Image manipulation without disk I/O</h2> <p>To understand shared objects, consider an example where you need to rotate and flip an image picked by the app user and then display that image in your app after manipulating it.</p> <h3 id="without-shared-objects">Without shared objects</h3> <p>Historically, native modules were often written in a <em>stateless</em> way, where each function operated independently without maintaining state between calls. If you wanted to perform two separate operations on the same object (such as an image file), you would load it from disk in both places and repeat the I/O operation each time.</p> <p>Without shared objects, <code>ImagePicker</code> reads from a file URI such as <code>"file:///path/to/image.jpg"</code> and decodes the image into memory. The image manipulator module then reads the same URI and decodes the image into memory again. When the app user calls a transform method (for example, <code>rotate()</code>) to rotate the image, the module saves the rotated image to a new file. Finally, when the new URI is passed to the <code>Image</code> component, it decodes the image from disk again to render the image. This workflow results in two or more decode and disk read operations.</p> <h3 id="with-shared-objects">With shared objects</h3> <p>The same scenario becomes much more efficient with shared objects. <code>ImagePicker</code> reads the URI and decodes the image once into a shared object. When the app user calls a transform method (for example, <code>rotate()</code>), the module manipulates the in-memory bitmap without writing to the disk. If you need a file output, call an explicit save function (for example, <code>saveAsync</code> in an image manipulator), otherwise the transforms stay in memory only.</p> <p>Finally, the shared object is passed to the <code>Image</code> component and this time the image is rendered from memory. The entire workflow requires just one disk read and one decode operation, with all transformations happening in memory.</p> <p>The performance gains are significant. By eliminating redundant disk I/O and decode operations, you keep only a single bitmap in memory instead of multiple copies. This reduces CPU usage, which helps preserve battery life, and lowers the risk of crashes from memory pressure.</p> <p>Shared objects also unlock a more convenient, object-oriented API shape. You can expose methods on a long-lived instance (for example, <code>rotate()</code>, <code>flipX()</code>, <code>renderAsync()</code>) and let callers chain operations on that stateful object, instead of exposing a flat set of stateless functions.</p> <h3 id="implementation-with-shared-objects">Implementation with shared objects</h3> <p>Now that you understand why shared objects are useful, let's look into a minimal implementation that demonstrates the core concepts of the previous example.</p> <p>The example creates a simple image manipulation module that loads an image from a file path, applies transforms (rotate and flip) in memory, and exposes a shared reference that other modules can consume.</p> <h3 id="android-implementation">Android implementation</h3> <p>In Android, you create a shared object from <code>SharedObject</code> class provided by <code>expo.modules.kotlin.sharedobjects.SharedObject</code>. This class manages the decoded bitmap and exposes methods to manipulate it. The implementation keeps only the current image in memory and applies transforms in place, so you allocate a new bitmap only when a transformation like rotation or flip produces one:</p> <pre data-language="kotlin">import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import expo.modules.kotlin.modules.Module
+import expo.modules.kotlin.modules.ModuleDefinition
+import expo.modules.kotlin.sharedobjects.SharedObject
+
+class ImageRef : SharedRef&lt;Bitmap&gt;()
+
+class SimpleImageContext(
+  runtimeContext: RuntimeContext,
+  bitmap: Bitmap
+) : SharedObject(runtimeContext) {
+  private var current: Bitmap = bitmap
+
+  fun rotate(degrees: Float) = apply {
+    val matrix = Matrix().apply { postRotate(degrees) }
+    current = Bitmap.createBitmap(current, 0, 0, current.width, current.height, matrix, true)
+  }
+
+  fun flipX() = apply {
+    val matrix = Matrix().apply { preScale(-1f, 1f) }
+    current = Bitmap.createBitmap(current, 0, 0, current.width, current.height, matrix, true)
+  }
+
+  fun render(): ImageRef = ImageRef(current, runtimeContext)
+
+  override fun sharedObjectDidRelease() {
+    if (!current.isRecycled) current.recycle()
+  }
+}
+</pre> <p>The above example is quite similar to the iOS implementation. However, there is one difference on Android: the <code>sharedObjectDidRelease()</code> method. This lifecycle callback is invoked when JavaScript releases all references to the shared object, providing an opportunity to clean up native resources.</p> <p>When the result of this class is passed to another module, the <code>render</code> method returns an <code>ImageRef</code>, which is a specialized <code>SharedRef&lt;Bitmap&gt;</code> type that <code>expo-image</code> and other image-aware modules already understand.</p> <p>The module definition exposes an async function to create the context and a class definition to bind methods. The Expo Modules API uses a declarative syntax where you specify the module name, functions to create instances, and a class definition that maps methods to the shared object:</p> <pre data-language="kotlin">import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import expo.modules.kotlin.modules.Module
+import expo.modules.kotlin.modules.ModuleDefinition
+
+class SimpleImageModule : Module() {
+  override fun definition() = ModuleDefinition {
+    Name("SimpleImageModule")
+
+    AsyncFunction("createContextAsync") { path: String -&gt;
+      val bitmap = BitmapFactory.decodeFile(path)
+        ?: throw Exceptions.IllegalArgument("Unable to decode image at $path")
+      SimpleImageContext(runtimeContext, bitmap)
+    }
+
+    Class&lt;SimpleImageContext&gt;("Context") {
+      Function("rotate") { ctx: SimpleImageContext, degrees: Float -&gt; ctx.rotate(degrees) }
+      Function("flipX") { ctx: SimpleImageContext -&gt; ctx.flipX() }
+      AsyncFunction("renderAsync") Coroutine { ctx: SimpleImageContext -&gt; ctx.render() }
+    }
+  }
+}
+</pre> <p>In the above example, <code>createContextAsync</code> function decodes the bitmap from the file path and returns a new <code>SimpleImageContext</code> instance. Once the context exists, the <code>rotate</code> and <code>flipX</code> functions run synchronously because they only manipulate in memory. The <code>renderAsync</code> function is marked async to signal that it might involve copying or preparing the bitmap for consumption by other modules.</p> <h3 id="ios-implementation">iOS implementation</h3> <p>In iOS, you create a shared object by inheriting from <code>SharedObject</code> class provided by <code>ExpoModulesCore</code>. This class manages the decoded bitmap and exposes methods to manipulate it. The implementation keeps only the current image in memory and applies transforms in place:</p> <pre data-language="swift">import ExpoModulesCore
+import UIKit
+
+final class ImageRef: SharedRef&lt;UIImage&gt; {}
+
+final class SimpleImageContext: SharedObject {
+  private var current: UIImage
+
+  init(path: String) throws {
+    guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+          let image = UIImage(data: data) else {
+      throw Exceptions.InvalidArgument()
+    }
+    self.current = image
+    super.init()
+  }
+
+  func rotate(by degrees: Double) {
+    current = current.rotated(degrees: degrees)
+  }
+
+  func flipX() {
+    current = current.withHorizontallyFlippedOrientation()
+  }
+
+  func render() -&gt; ImageRef {
+    return ImageRef(current)
+  }
+}
+</pre> <p>In the above example, <code>SimpleImageContext</code> reads an image file and keeps a single <code>UIImage</code> in memory. The <code>rotate</code> and <code>flipX</code> methods mutate the current image in memory without touching the disk.</p> <p>When the result of this class is passed to another module, the <code>render</code> method returns an <code>ImageRef</code>, which is a specialized <code>SharedRef&lt;UIImage&gt;</code> type that <code>expo-image</code> and other image-aware modules already understand.</p> <p>Now, with the shared object class definition, you can expose it through your module definition. The Expo Modules API uses a declarative syntax where you specify the module name, functions to create instances, and a class definition that maps methods to the shared object:</p> <pre data-language="swift">public final class SimpleImageModule: Module {
+  public func definition() -&gt; ModuleDefinition {
+    Name("SimpleImageModule")
+
+    AsyncFunction("createContextAsync") { (path: String) -&gt; SimpleImageContext in
+      return try SimpleImageContext(path: path)
+    }
+
+    Class("Context", SimpleImageContext.self) {
+      Function("rotate") { (ctx, degrees: Double) -&gt; SimpleImageContext in
+        ctx.rotate(by: degrees)
+        return ctx
+      }
+
+      Function("flipX") { (ctx: SimpleImageContext) -&gt; SimpleImageContext in
+        ctx.flipX()
+        return ctx
+      }
+
+      AsyncFunction("renderAsync") { (ctx: SimpleImageContext) -&gt; ImageRef in
+        return ctx.render()
+      }
+    }
+  }
+}
+</pre> <p>In the above example, the <code>createContextAsync</code> is an asynchronous function because loading and decoding an image from disk is an I/O operation. Once the context exists, the <code>rotate</code> and <code>flipX</code> functions run synchronously because they only manipulate in memory. The <code>renderAsync</code> function is marked async to signal that it might involve copying or preparing the bitmap for consumption by other modules, though in this simple example, it returns immediately.</p> <h3 id="using-a-shared-object-in-your-app">Using a shared object in your app</h3> <p>You can now use the shared object in your app's JavaScript/TypeScript code to load the image from the path, create a context of the loaded image, chain in-memory transforms, render to get a shared reference, and then pass that reference to an <code>Image</code> component:</p> <pre data-language="javascript">import { useState } from 'react';
+import { Button } from 'react-native';
+import { Image } from 'expo-image';
+import type { SharedRef } from 'expo';
+import SimpleImageModule from 'simple-image-module'; // The native custom module
+
+import { pickImageAsync } from './pickImage'; // The custom TypeScript function
+
+export function SharedImageExample() {
+  const [context, setContext] = useState(null);
+  const [result, setResult] = useState&lt;SharedRef&lt;'image'&gt; | null&gt;(null);
+
+  const load = async () =&gt; {
+    const uri = await pickImageAsync();
+    if (!uri) {
+      return;
+    }
+
+    const ctx = await SimpleImageModule.createContextAsync(uri);
+
+    setContext(ctx);
+    setResult(await ctx.renderAsync());
+  };
+
+  const rotateAndFlip = async () =&gt; {
+    if (!context) {
+      return;
+    }
+
+    setResult(await context.rotate(90).flipX().renderAsync());
+  };
+
+  return (
+    &lt;&gt;
+      &lt;Button title="Pick image" onPress={load} /&gt;
+      &lt;Button title="Rotate 90° + flip X" onPress={rotateAndFlip} disabled={!context} /&gt;
+      {result &amp;&amp; &lt;Image source={result} style={{ width: 200, height: 200 }} /&gt;}
+    &lt;/&gt;
+  );
+}
+</pre> <p>In the above example, the React component only consumes the native image transformed by the image manipulator context, which is already in memory and referenced by the shared object (<code>ImageRef</code>). As a result, the image view can display the image immediately on the next frame, and chained transforms never touch the file system.</p> <p>The JavaScript API picks an image using <code>ImagePicker</code>, which returns a standard file URI. This URI is handed to a custom native module to create a shared object in <code>SharedImageExample()</code>:</p> <pre data-language="javascript">import * as ImagePicker from 'expo-image-picker';
+
+export async function pickImageAsync() {
+  const result = await ImagePicker.launchImageLibraryAsync({
+    quality: 1,
+    allowsMultipleSelection: false,
+  });
+
+  if (result.canceled || !result.assets?.length) {
+    return null;
+  }
+
+  // At this point we still have a disk URI.
+  // The native module will lift it into a shared object.
+  return result.assets[0].uri;
+}
+</pre> <p>In the above example, <code>ImagePicker</code> doesn't need to know about shared objects. It returns what it should, which is a file path. Your native module is responsible for transforming that path into a shared object that other Expo modules can work with, such as <code>Image</code> from <code>expo-image</code>.</p> <h2 id="expo-libraries-that-use-shared-objects">Expo libraries that use shared objects</h2> <p>Some examples of <a href="https://docs.expo.dev/versions/latest.md">Expo SDK libraries</a> that use shared objects and their purpose:</p> <ul> <li> <code>expo-image</code> library uses <code>SharedObject</code> to keep a decoded operation alive and the view component accepts <code>SharedRef&lt;Bitmap&gt;</code> on Android and <code>SharedRef&lt;UIImage&gt;</code> on iOS. This design allows images to be passed between modules without decoding it again. To explore more, see <code>expo-image</code> library's source code for <a href="https://github.com/expo/expo/tree/main/packages/expo-image/android/src/main/java/expo/modules/image">Android</a> and <a href="https://github.com/expo/expo/tree/main/packages/expo-image/ios">iOS</a>.</li> <li> <code>expo-image-manipulator</code> library demonstrates handling asynchronous operations, queuing multiple operations, and exposing a clean JavaScript API. To explore more, see <code>expo-image-manipulator</code> library's source code for <a href="https://github.com/expo/expo/tree/main/packages/expo-image-manipulator/android/src/main/java/expo/modules/imagemanipulator">Android</a> and <a href="https://github.com/expo/expo/tree/main/packages/expo-image-manipulator/ios">iOS</a>.</li> <li> <code>expo-sqlite</code> library uses shared objects to keep database, session, and statement handles across calls while coordinating access to the underlying database. To explore more, see <code>expo-sqlite</code> library's source code for <a href="https://github.com/expo/expo/tree/main/packages/expo-sqlite/android/src/main/java/expo/modules/sqlite">Android</a> and <a href="https://github.com/expo/expo/tree/main/packages/expo-sqlite/ios">iOS</a>.</li> <li> <code>expo/fetch</code> library uses shared objects to keep request and response lifecycles alive for streaming, cancellation, and redirect handling while presenting a JavaScript fetch-compatible API. To explore more, see <code>expo/fetch</code> library's source code for <a href="https://github.com/expo/expo/tree/main/packages/expo/android/src/main/java/expo/modules/fetch">Android</a> and <a href="https://github.com/expo/expo/tree/main/packages/expo/ios/Fetch">iOS</a>.</li> </ul> <h2 id="performance-benefits-of-shared-objects">Performance benefits of shared objects</h2> <p>Using shared objects provides several performance improvements, such as:</p> <ul> <li> <strong>Reduced disk I/O:</strong> A single read operation instead of multiple reads across different modules or function calls</li> <li> <strong>Fewer decode operations:</strong> Expensive decoding (such as JPEG/PNG to bitmap) happens once, not repeatedly</li> <li> <strong>Lower memory pressure:</strong> One decode instance in memory instead of multiple copies</li> <li> <strong>Faster operations:</strong> In-memory transformations are significantly faster than disk-based ones</li> <li> <strong>Avoid frame drops:</strong> Less I/O blocking means smoother UI interactions</li> </ul> <h2 id="class-definition-dsl">Class definition DSL</h2> <p>When you expose a shared object using <code>Class()</code>, the class definition block accepts several DSL components beyond <code>Function</code> and <code>AsyncFunction</code>. These components let you define constructors, static methods, and properties directly on the class.</p> <h3 id="constructor"><code>Constructor</code></h3> <p>Defines a constructor that JavaScript code can use to create new instances of the shared object with <code>new ClassName(args)</code>. Without a <code>Constructor</code>, instances can only be created by native functions that return the shared object.</p> <p>The constructor receives arguments from JavaScript and must return an instance of the shared object class.</p> <div class="_pre-heading">Swift</div> <pre data-language="swift">Class(MySharedObject.self) {
+  Constructor { (date: Date) in
+    ... 
+  }
+}
+</pre> <div class="_pre-heading">Kotlin</div> <pre data-language="kotlin">Class(MySharedObject::class) {
+  Constructor { date: Date -&gt;
+    ... 
+  }
+}
+</pre> <h3 id="staticfunction"><code>StaticFunction</code></h3> <p>Defines a synchronous function on the class prototype, callable from JavaScript as <code>ClassName.functionName()</code>. Unlike <code>Function</code>, a <code>StaticFunction</code> does not receive the instance as an argument.</p> <div class="_pre-heading">Swift</div> <pre data-language="swift">StaticFunction("myStaticFunction") { in
+  ... 
+}
+</pre> <div class="_pre-heading">Kotlin</div> <pre data-language="kotlin">StaticFunction("myStaticFunction") { -&gt;
+  ... 
+}
+</pre> <h3 id="staticasyncfunction"><code>StaticAsyncFunction</code></h3> <p>Defines an asynchronous function on the class itself, callable from JavaScript as <code>await ClassName.functionName()</code>. Returns a <code>Promise</code>. On Kotlin, you can use the <code>Coroutine</code> modifier for suspendable bodies.</p> <div class="_pre-heading">Swift</div> <pre data-language="swift">StaticAsyncFunction("myStaticAsyncFunction") { in
+  ... 
+}
+</pre> <div class="_pre-heading">Kotlin</div> <pre data-language="kotlin">StaticAsyncFunction("myStaticAsyncFunction") { -&gt;
+  ... 
+}
+</pre> <h3 id="property"><code>Property</code></h3> <p>Inside a <code>Class()</code> block, <code>Property</code> receives the class instance as a parameter, similar to how <code>Function</code> does. This lets you expose computed properties on shared object instances.</p> <div class="_pre-heading">Swift</div> <pre data-language="swift">Class(VideoPlayer.self) {
+  Property("isPlaying") { (player: VideoPlayer) -&gt; Bool in
+    return player.isPlaying
+  }
+
+  Property("volume")
+    .get { (player: VideoPlayer) -&gt; Float in
+      return player.volume
+    }
+    .set { (player: VideoPlayer, volume: Float) in
+      player.volume = volume
+    }
+}
+</pre> <div class="_pre-heading">Kotlin</div> <pre data-language="kotlin">Class(VideoPlayer::class) {
+  Property("isPlaying") { player: VideoPlayer -&gt;
+    return@Property player.isPlaying
+  }
+
+  Property("volume")
+    .get { player: VideoPlayer -&gt;
+      return@get player.volume
+    }
+    .set { player: VideoPlayer, volume: Float -&gt;
+      player.volume = volume
+    }
+}
+</pre> <div class="_pre-heading">JavaScript</div> <pre data-language="javascript">const player = new VideoPlayer(source);
+
+// Read-only property
+console.log(player.isPlaying); // false
+
+// Read-write property
+player.volume = 0.5;
+console.log(player.volume); // 0.5
+</pre> <h2 id="additional-resources">Additional resources</h2> <p><a href="https://expo.dev/blog/the-real-world-impact-of-shared-objects">The real-world impact of Shared Objects in Expo Modules</a> — Shared Objects solve a lot of fundamental problems with Expo APIs and also unlock a whole new way to design object-oriented APIs.</p><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; 2015&ndash;present 650 Industries, Inc. (aka Expo)<br>Licensed under the MIT License.<br>
+    <a href="https://docs.expo.dev/modules/shared-objects.md" class="_attribution-link">https://docs.expo.dev/modules/shared-objects.md</a>
+  </p>
+</div>

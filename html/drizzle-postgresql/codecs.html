@@ -1,0 +1,204 @@
+<h1 id="codecs">Codecs</h1> <h2 id="what-are-codecs">What are codecs?</h2> <p>Codecs are a driver-aware transform layer that sits between your JavaScript values and the database. They solve the problem of <strong>different drivers returning and accepting data in different formats</strong> for the same column types.</p> <h2 id="why-are-they-needed">Why are they needed?</h2> <ol> <li> <p><strong>Driver differences</strong> — each PG driver (<code>node-postgres</code>, <code>postgres-js</code>, <code>pglite</code>, etc.) parses and serializes types differently. Codecs normalize these differences so your app code doesn’t have to care which driver you’re using.</p> </li> <li> <p><strong>JSON context</strong> — when a column is selected inside a JSON function (like <code>jsonAgg</code>, <code>jsonBuildObject</code>, or relational queries), the database returns values in JSON format which may differ from the regular format. For example, <code>bigint</code> in JSON becomes a number (losing precision). Codecs handle this by casting to text before JSON-ification (<code>castInJson</code>) and then parsing it back (<code>normalizeInJson</code>).</p> </li> </ol> <h2 id="how-codecs-work">How codecs work</h2> <p>Codecs have two layers: <strong>cast</strong> and <strong>normalize</strong>.</p> <pre>
+          ┌───────────────────────────────────────┐
+          │  Cast layer (DB level)                │
+          │  SELECT "bigint"::text FROM "users"   │
+          └───────────────────────────────────────┘
+ 
+          ┌────────────────────────────────────┐
+          │  Normalize layer (Code level)      │
+          │  "123" → BigInt("123") → 123n      │
+          └────────────────────────────────────┘</pre>  <p><strong>Cast</strong> operates at the database level — it wraps a column in a SQL <code>::type</code></p> <p><strong>Normalize</strong> operates at the code level — it transforms the raw value into the type you/driver expect</p>  <p>Both layers can have separate variants for different query contexts:</p> <p>For reads (SELECT):</p> <pre>SQL generation:      SELECT "col"::text FROM ...     ← cast layer modifies SQL
+                            ▼
+Database executes:   returns text representation
+                            ▼
+JS result mapping:   parseLineABC(rawValue)          ← normalize layer transforms in JS
+                            ▼
+Your code gets:      { a: 1, b: 2, c: 3 }</pre> <p>For writes (INSERT/UPDATE):</p> <pre>Your JS value:       { key: "val" }
+                            ▼
+JS param building:   JSON.stringify(value)            ← normalize layer transforms in JS
+                            ▼
+SQL generation:      INSERT ... VALUES ($1::jsonb)    ← cast layer modifies SQL
+                            ▼
+Database receives:   '{"key":"val"}' with type hint</pre>  <p>Each layer operates across 3 contexts, each with scalar and array variants:</p> <pre>                        Cast (SQL)              Normalize (JS)
+                   ┌──────────────────┐    ┌──────────────────────┐
+  Regular SELECT   │ cast             │    │ normalize            │
+                   │ castArray        │    │ normalizeArray       │
+                   ├──────────────────┤    ├──────────────────────┤
+  Inside JSON      │ castInJson       │    │ normalizeInJson      │
+  (jsonAgg, RQB)   │ castArrayInJson  │    │ normalizeArrayInJson │
+                   ├──────────────────┤    ├──────────────────────┤
+  Params           │ castParam        │    │ normalizeParam       │
+  (INSERT/UPDATE)  │ castArrayParam   │    │ normalizeParamArray  │
+                   └──────────────────┘    └──────────────────────┘</pre> <p>JSON context exists because databases serialize values differently inside JSON — a <code>bigint</code> that normally comes back as a string from the driver will come back as a lossy number inside a JSON object. So codecs need separate handling: cast to <code>::text</code> in SQL before JSON wrapping, then parse the text back in JS after.</p>  <table>
+<thead><tr>
+<th>Method</th>
+<th>When</th>
+<th>Example SQL</th>
+</tr></thead>
+<tbody>
+<tr>
+<td><code>cast</code></td>
+<td>Column in SELECT</td>
+<td><code>"col"::text</code></td>
+</tr>
+<tr>
+<td><code>castArray</code></td>
+<td>Array column in SELECT</td>
+<td><code>"col"::text[]</code></td>
+</tr>
+<tr>
+<td><code>castInJson</code></td>
+<td>Column inside JSON functions</td>
+<td>
+<code>"col"::text</code> (inside <code>json_agg</code>)</td>
+</tr>
+<tr>
+<td><code>castArrayInJson</code></td>
+<td>Array column inside JSON</td>
+<td></td>
+</tr>
+<tr>
+<td><code>castParam</code></td>
+<td>Param placeholder in INSERT/UPDATE/WHERE</td>
+<td><code>$1::date</code></td>
+</tr>
+<tr>
+<td><code>castArrayParam</code></td>
+<td>Array param placeholder</td>
+<td><code>$1::date[]</code></td>
+</tr>
+</tbody>
+</table>  <table>
+<thead><tr>
+<th>Method</th>
+<th>When</th>
+<th>Example</th>
+</tr></thead>
+<tbody>
+<tr>
+<td><code>normalize</code></td>
+<td>SELECT result → JS value</td>
+<td>
+<code>"123"</code> → <code>123n</code>
+</td>
+</tr>
+<tr>
+<td><code>normalizeArray</code></td>
+<td>SELECT array result → JS array</td>
+<td>
+<code>["123", "456"]</code> → <code>[123n, 456n]</code>
+</td>
+</tr>
+<tr>
+<td><code>normalizeInJson</code></td>
+<td>SELECT result inside JSON → JS</td>
+<td>JSON <code>bigint</code> → <code>BigInt</code>
+</td>
+</tr>
+<tr>
+<td><code>normalizeArrayInJson</code></td>
+<td>SELECT array inside JSON → JS</td>
+<td></td>
+</tr>
+<tr>
+<td><code>normalizeParam</code></td>
+<td>JS value → driver param (INSERT/UPDATE/WHERE)</td>
+<td>
+<code>{ key: "val" }</code> → <code>'{"key":"val"}'</code>
+</td>
+</tr>
+<tr>
+<td><code>normalizeParamArray</code></td>
+<td>JS array → driver array param</td>
+<td>
+<code>[1, 2]</code> → <code>{1,2}</code> (PG array literal)</td>
+</tr>
+</tbody>
+</table>  <h2 id="are-they-enabled-by-default">Are they enabled by default?</h2> <p>Yes. Every driver ships default codecs. When you call <code>drizzle(client)</code>, the driver’s codecs are automatically used.<br> You don’t need to do anything to enable them.</p> <h2 id="how-codecs-work-in-built-in-column-types">How codecs work in built-in column types</h2> <p>Every built-in PG column class declares a <code>codec</code> string identifier:</p> <pre data-language="typescript">// pg-core/columns/integer.ts
+class PgInteger extends PgColumn {
+  override readonly codec = 'int';
+}
+
+// pg-core/columns/bigint.ts  
+class PgBigInt53 extends PgColumn {
+  override readonly codec = 'bigint:number';
+}
+class PgBigInt64 extends PgColumn {
+  override readonly codec = 'bigint';
+}
+class PgBigIntString extends PgColumn {
+  override readonly codec = 'bigint:string';
+}
+
+// pg-core/columns/line.ts
+class PgLineABC extends PgColumn {
+  override readonly codec = 'line';
+}
+class PgLineTuple extends PgColumn {
+  override readonly codec = 'line:tuple'
+}
+
+...</pre> <p>This identifier is a lookup key into the driver’s codec map. If the driver defines transforms for that key, they’re applied. If not, the value passes through untouched.</p> <p>For example, <code>integer</code> has codec <code>'int'</code>. The <code>node-postgres</code> codec map has <strong>no entry</strong> for <code>'int'</code> — integers don’t need any transformation. But <code>bigint</code> has codec <code>'bigint'</code>, and node-postgres defines:</p> <pre data-language="typescript">// node-postgres/codecs.ts
+bigint: {
+  normalize: BigInt,                           // SELECT: "123" → 123n
+  normalizeArray: arrayCompatNormalize(BigInt), // SELECT array: ["123"] → [123n]
+}</pre> <h2 id="overriding-codecs-for-built-in-types">Overriding codecs for built-in types</h2> <p>Built-in columns (like <code>integer()</code>, <code>bigint()</code>, <code>date()</code>, <code>text()</code>, etc.) have a hardcoded <code>codec</code> string — you can’t change which codec identifier a column uses. But you <strong>can</strong> change what that codec identifier does by overriding the driver’s codec map.</p> <p>Every PG driver accepts a <code>codecs</code> option in <code>drizzle()</code>:</p> <pre data-language="typescript">const db = drizzle(client, {
+  codecs: {
+    "bigint:number": {
+      cast: (name) =&gt; sql`${name}::text`,
+      normalize: BigInt,
+    },
+  },
+});</pre> <h2 id="how-codecs-work-in-customtype">How codecs work in <code>customType()</code>
+</h2> <div class="_note">
+<p><strong>Note</strong></p>
+<p><code>toDriver</code>/<code>fromDriver</code> on <code>customType</code> and codecs are <strong>separate layers</strong>. <code>toDriver</code>/<code>fromDriver</code> are per-column instance transforms. Codecs are driver-level transforms and both are applied<br> On reads - <code>codec normalize</code> first → then <code>fromDriver</code> On writes - <code>toDriver</code> first → then <code>codec normalizeParam</code></p>
+</div> <p>Read more about custom types <a href="custom-types.html">here</a></p> <p>When defining a custom column type, you can specify which codec to use via the <code>codec</code> property:</p> <pre data-language="typescript">import { customType } from 'drizzle-orm/pg-core';
+
+// Use an existing codec by name
+const customBigint = customType&lt;{ data: bigint; driverData: string }&gt;({
+  dataType() {
+    return "bigint";
+  },
+  fromDriver(value: string) {
+    return BigInt(Number(value) * 1000); // ← extra column mapping logic
+  },
+  codec: "bigint", // ← uses the driver's bigint codec
+});
+
+// Codec as a function (useful when codec depends on config)
+const customDataType = customType&lt;{
+  data: number;
+  driverData: bigint | number;
+  config?: { mode: "bigint" | "number" };
+  configRequired: true;
+}&gt;({
+  dataType() {
+    return `custom_type`;
+  },
+  fromDriver(value: bigint | number) {
+    return Number(value) / 1000; // ← extra column mapping logic
+  },
+  codec: (config) =&gt; {
+    // ← can be dynamic based on config
+    if (!config || config.mode === "bigint") {
+      return "bigint";
+    }
+
+    return "bigint:number";
+  },
+});
+
+// No codec — skip codec transforms entirely
+const rawCustom = customType&lt;{ data: string; driverData: string }&gt;({
+  dataType() {
+    return 'my_type';
+  },
+  // codec is undefined by default — no codec transforms applied
+});</pre> <p>The <code>codec</code> field accepts:</p> <ul> <li>A <code>string</code> — one of the PostgreSQL type identifiers (e.g. <code>'bigint'</code>, <code>'date'</code>, <code>'json'</code>, <code>'text'</code>, etc.)</li> <li>A <code>function</code> <code>(config) =&gt; string | undefined</code> — dynamically resolve the codec based on the column’s config</li> <li>
+<code>undefined</code> (default) — no codec, values pass through as-is</li> </ul><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; Drizzle Team<br>Licensed under the Creative Commons Attribution 4.0 International License.<br>
+    <a href="https://orm.drizzle.team/docs/codecs" class="_attribution-link">https://orm.drizzle.team/docs/codecs</a>
+  </p>
+</div>

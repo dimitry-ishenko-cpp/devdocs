@@ -1,0 +1,240 @@
+<h1>Creating a Builder</h1>
+<p>Learn how Nuxt builders work and how to author your own.</p>
+<p>A <strong>builder</strong> is the part of Nuxt responsible for bundling your application. Nuxt ships with three official builders, <a href="https://vite.dev">Vite</a> (the default), <a href="https://webpack.js.org">webpack</a> and <a href="https://rspack.dev">Rspack</a>, and you can select one with the <a href="../../api/nuxt-config.html#builder"><code>builder</code></a> option or supply your own.</p>
+<p>This guide explains how builders fit into the Nuxt build, what contract a builder must fulfil, and how to author one.</p>
+<div class="_note">Authoring a builder is an advanced topic. Most apps never need a custom builder; if you only want to influence the bundle, a <a href="../modules.html">module</a> that registers bundler plugins is usually the right tool.</div>
+<h2 id="what-a-builder-does">
+What a Builder Does</h2>
+<p>Nuxt separates <strong>what</strong> to build from <strong>how</strong> to build it.</p>
+<p>The Nuxt core (the <code>nuxt</code> context described in <a href="internals.html">How Nuxt Works</a>) and your modules generate the virtual application: the entrypoints, route table, plugins, component registry, and the rest of the <a href="internals.html#the-nuxt-interface">virtual file system</a> under <code>#build</code>. The builder takes that virtual application and turns it into real JavaScript and CSS bundles, and in development runs a dev server that serves and hot-reloads them.</p>
+<p>Concretely, a builder is responsible for:</p>
+<ul>
+<li>Bundling the <strong>client</strong> build (the browser bundle) and, when SSR is enabled, the <strong>server</strong> build (the SSR app entry).</li>
+<li>Producing the artifacts the server runtime needs to render and hydrate: the client manifest, the per-component styles map, and so on (see <a href="#the-build-output-contract">The Build Output Contract</a>).</li>
+<li>In development, exposing a dev server and triggering reloads when the build changes.</li>
+</ul>
+<p>The deployable server itself is produced by <a href="https://nitro.build">Nitro</a> via <code>@nuxt/nitro-server</code>, not by the builder. The builder hands its outputs to Nitro through a typed contract; Nitro bundles them into the final <code>.output</code>.</p>
+<h2 id="the-builder-interface">
+The Builder Interface</h2>
+<p>A builder is an object implementing the <code>NuxtBuilder</code> interface. The only required method is <code>bundle</code>:</p>
+<pre data-language="javascript">import type { Nuxt } from '@nuxt/schema'
+
+export interface NuxtBuilder {
+  bundle: (nuxt: Nuxt) =&gt; Promise&lt;void&gt;
+  /**
+   * Optional. When the user opts in via `experimental.watcher: 'builder'`,
+   * Nuxt calls this instead of starting its own dev file watcher, letting
+   * the builder reuse its own watcher. The builder should register a
+   * `nuxt.hook('close', ...)` to clean up.
+   */
+  setupWatcher?: (nuxt: Nuxt) =&gt; Promise&lt;void&gt; | void
+}</pre>
+<p>Nuxt resolves the active builder from the <a href="../../api/nuxt-config.html#builder"><code>builder</code></a> option. It accepts either a module specifier that default-exports a <code>NuxtBuilder</code>, or an inline object:</p>
+<div class="_pre-heading">nuxt.config.ts</div>
+<pre data-language="javascript">export default defineNuxtConfig({
+  // a package that exports `{ bundle }`
+  builder: '@nuxt/vite-builder',
+})</pre>
+<div class="_pre-heading">nuxt.config.ts</div>
+<pre data-language="javascript">import type { NuxtBuilder } from '@nuxt/schema'
+
+const myBuilder: NuxtBuilder = {
+  async bundle (nuxt) {
+    // ...
+  },
+}
+
+export default defineNuxtConfig({
+  builder: myBuilder,
+})</pre>
+<p>Nuxt calls <code>bundle(nuxt)</code> once during <code>nuxt build</code> and <code>nuxt dev</code>, after the virtual application has been generated and the <code>build:before</code> hook has fired. Nuxt wraps your <code>bundle</code> so that any thrown error triggers the <code>build:error</code> hook automatically.</p>
+<div class="_note">Only the three official builder specifiers (<code>@nuxt/vite-builder</code>, <code>@nuxt/webpack-builder</code>, <code>@nuxt/rspack-builder</code>) are recognised by name for builder-specific behaviour elsewhere in Nuxt. A custom builder still works through the generic contract described below.</div>
+<h2 id="the-build-lifecycle">
+The Build Lifecycle</h2>
+<p>When you run <a href="../../api/commands/build.html"><code>nuxt build</code></a> or <a href="../../api/commands/dev.html"><code>nuxt dev</code></a>, Nuxt:</p>
+<ol>
+<li>Creates the <code>nuxt</code> context and runs modules, populating <code>nuxt.options</code> and the build hooks.</li>
+<li>Generates the virtual application (templates, route table, plugins) into the <code>#build</code> virtual file system.</li>
+<li>Fires <code>build:before</code>.</li>
+<li>Resolves the builder and calls <code>builder.bundle(nuxt)</code>. <strong>This is where your builder runs.</strong>
+</li>
+<li>Fires <code>build:done</code>, and in production closes the <code>nuxt</code> instance.</li>
+</ol>
+<p>Your <code>bundle</code> implementation typically branches on <code>nuxt.options.dev</code>:</p>
+<ul>
+<li>In <strong>production</strong>, it runs the client and (if <code>nuxt.options.ssr</code>) server builds to completion, writing artifacts to <code>nuxt.options.buildDir</code> and registering them as build outputs.</li>
+<li>In <strong>development</strong>, it sets up a dev server, starts a watching build, assigns <code>nuxt.server</code>, and keeps running.</li>
+</ul>
+<p>A builder communicates with the rest of Nuxt almost entirely through <a href="../../api/advanced/hooks.html">hooks</a>. It reads build configuration off <code>nuxt.options</code> and, when appropriate, lets modules extend its bundler configuration.</p>
+<h3 id="letting-modules-extend-the-bundler">
+Letting Modules Extend the Bundler</h3>
+<p>Modules influence the bundle through <a href="kit.html">Nuxt Kit</a> helpers. A builder should honour the relevant ones:</p>
+<ul>
+<li>
+<a href="../../api/kit/builder.html#addviteplugin"><code>addVitePlugin</code></a> / <a href="../../api/kit/builder.html#addwebpackplugin"><code>addWebpackPlugin</code></a> register bundler-specific plugins.</li>
+<li>
+<a href="../../api/kit/builder.html#addbuildplugin"><code>addBuildPlugin</code></a> registers an <a href="https://github.com/unjs/unplugin">unplugin</a> factory, so a single plugin works across every builder.</li>
+<li>
+<a href="../../api/kit/builder.html#extendviteconfig"><code>extendViteConfig</code></a> / <a href="../../api/kit/builder.html#extendwebpackconfig"><code>extendWebpackConfig</code></a> mutate the resolved bundler config.</li>
+</ul>
+<p>The official builders also emit their own hooks (for example <code>vite:extendConfig</code>, <code>vite:serverCreated</code>, <code>webpack:config</code>) so modules and Nitro can participate in the build. A custom builder may emit its own hooks, but the build output contract below is what makes it interoperate with the Nuxt server runtime.</p>
+<h3 id="reporting-production-bundles">
+Reporting Production Bundles</h3>
+<p>The Nuxt CLI renders the progress and output of a production build from the <a href="../../api/advanced/hooks.html#nuxt-hooks-build-time"><code>build:environment:start</code> and <code>build:environment:done</code> hooks</a>, rather than from the bundler's own logs. An app builder calls them for every bundle it writes, and leaves its bundler printing only warnings and errors in a production build, unless the project sets the bundler's log level itself.</p>
+<pre data-language="javascript">const environment = { name: 'client', consumer: 'client', builder: 'my-bundler' } as const
+const start = performance.now()
+await nuxt.callHook('build:environment:start', environment)
+
+const { outDir, files } = await runClientBundle(nuxt)
+
+await nuxt.callHook('build:environment:done', environment, {
+  duration: performance.now() - start,
+  outDir,
+  // paths relative to `outDir`, and sizes in bytes as written
+  files,
+})</pre>
+<p>Call <code>build:environment:done</code> once the files are on disk. Bundles that build concurrently report their own start and end, so the calls for different environments may interleave. A server builder reports its own bundle the same way, and reports prerendering through the <code>build:prerender:start</code>, <code>build:prerender:route</code> and <code>build:prerender:done</code> hooks.</p>
+<h2 id="the-build-output-contract">
+The Build Output Contract</h2>
+<p>The server runtime (<code>@nuxt/nitro-server</code>) does not know which builder produced the app. It imports each build artifact through a stable <code>nuxt/*</code> subpath, and the active builder populates those subpaths with <code>nuxt.buildOutputs</code>. This is the <strong>build output contract</strong>.</p>
+<p>The contract is declared by the <code>NuxtBuildOutputs</code> interface in <code>@nuxt/schema</code>:</p>
+<pre data-language="javascript">export interface NuxtBuildOutputs {
+  /** Module body re-exporting the SSR app entry. */
+  serverEntry: () =&gt; string | Promise&lt;string&gt;
+  /** Path to the emitted per-component SSR styles map, or `undefined` when no inline styles are produced. */
+  ssrStyles: string | undefined
+  /** Serialized client manifest for `vue-bundle-renderer`. */
+  clientManifest: () =&gt; string | Promise&lt;string&gt;
+  /** Serialized precomputed client dependency data for `vue-bundle-renderer`. */
+  clientPrecomputed: () =&gt; string | Promise&lt;string&gt;
+  /** Module body exporting the hashed entry chunk filename for import maps. */
+  entryChunkName: () =&gt; string | Promise&lt;string&gt;
+  /** Module body exporting the entry module IDs used for inline style extraction. */
+  entryIds: () =&gt; string | Promise&lt;string&gt;
+}</pre>
+<p>Each key maps to a <code>nuxt/*</code> subpath that the server runtime imports:</p>
+<table>
+<thead><tr>
+<th>Build output</th>
+<th>Subpath</th>
+<th>Imported as</th>
+</tr></thead>
+<tbody>
+<tr>
+<td><code>serverEntry</code></td>
+<td><code>nuxt/entry</code></td>
+<td>the SSR app factory passed to <code>createRenderer</code>
+</td>
+</tr>
+<tr>
+<td><code>clientManifest</code></td>
+<td><code>nuxt/manifest</code></td>
+<td>the <code>vue-bundle-renderer</code> client manifest</td>
+</tr>
+<tr>
+<td><code>clientPrecomputed</code></td>
+<td><code>nuxt/precomputed</code></td>
+<td>precomputed dependency data</td>
+</tr>
+<tr>
+<td><code>ssrStyles</code></td>
+<td><code>nuxt/styles</code></td>
+<td>the per-component inline-styles map</td>
+</tr>
+<tr>
+<td><code>entryChunkName</code></td>
+<td><code>nuxt/entry-chunk</code></td>
+<td>the hashed entry chunk filename (import map)</td>
+</tr>
+<tr>
+<td><code>entryIds</code></td>
+<td><code>nuxt/entry-ids</code></td>
+<td>the entry module IDs for style extraction</td>
+</tr>
+</tbody>
+</table>
+<p>Each <code>nuxt/*</code> subpath ships a default stub in the <code>nuxt</code> package, so the server runtime always type-checks and builds even before a builder runs. A builder overrides the stub by setting the matching build output; the value it provides replaces the stub at build time.</p>
+<h3 id="two-kinds-of-build-output">
+Two Kinds of Build Output</h3>
+<p>The keys come in two shapes:</p>
+<ul>
+<li>
+<p><strong>Value providers</strong> (<code>serverEntry</code>, <code>clientManifest</code>, <code>clientPrecomputed</code>, <code>entryChunkName</code>, <code>entryIds</code>) are functions returning the <strong>module body as a string</strong>. The string is inlined verbatim into the server bundle, so it must not depend on the file's location on disk. <code>serverEntry</code>, for example, returns a body that re-exports the built SSR entry by absolute specifier:</p>
+<pre data-language="javascript">setBuildOutput('serverEntry', () =&gt; `export { default } from ${JSON.stringify(serverEntryURL)}`)</pre>
+</li>
+<li>
+<p><strong>Emitted-file path</strong> (<code>ssrStyles</code>) is an absolute path (not code) to a real module the builder emitted. The runtime's <code>nuxt/styles</code> import resolves to that file so the deployable's bundler resolves the styles map's relative sibling imports against the file's own location. Modelling it as a code string would strip that directory context and break the relative imports, so this one is a path:</p>
+<pre data-language="javascript">setBuildOutput('ssrStyles', resolve(serverOutDir, 'styles.mjs'))</pre>
+<p>Leave <code>ssrStyles</code> as <code>undefined</code> (its default) when the build produces no inline styles; the runtime falls back to an empty styles map.</p>
+</li>
+</ul>
+<h3 id="setting-build-outputs">
+Setting Build Outputs</h3>
+<p>Use the <a href="../../api/kit/builder.html#setbuildoutput"><code>setBuildOutput</code></a> helper from <code>@nuxt/kit</code>:</p>
+<pre data-language="javascript">import { setBuildOutput } from '@nuxt/kit'
+
+setBuildOutput('clientManifest', () =&gt; 'export default ' + serializedManifest)</pre>
+<p><code>setBuildOutput</code> writes to <code>nuxt.buildOutputs[key]</code>. From inside a bundler plugin that already holds the <code>nuxt</code> instance you can assign <code>nuxt.buildOutputs[key]</code> directly; <code>setBuildOutput</code> is the convenience for code that resolves <code>nuxt</code> via <a href="../../api/kit/context.html#usenuxt"><code>useNuxt()</code></a>.</p>
+<p>A provider can be asynchronous and is read lazily, when the server build resolves the corresponding <code>nuxt/*</code> import. This lets a builder register the provider early (for example before the client build has finished) and have it return the finalised value once the data exists.</p>
+<h3 id="a-minimal-example">
+A Minimal Example</h3>
+<p>The skeleton of a builder that fulfils the contract for a production build:</p>
+<pre data-language="javascript">import { resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { setBuildOutput } from '@nuxt/kit'
+import type { NuxtBuilder } from '@nuxt/schema'
+
+export const bundle: NuxtBuilder['bundle'] = async (nuxt) =&gt; {
+  const serverDir = resolve(nuxt.options.buildDir, 'dist/server')
+
+  // ...run your client and server bundles here, writing artifacts to disk...
+  const { serializedClientManifest } = await runBundles(nuxt, serverDir)
+
+  if (nuxt.options.ssr) {
+    // Point `nuxt/entry` at the built SSR app entry.
+    const serverEntryURL = pathToFileURL(resolve(serverDir, 'server.mjs')).href
+    setBuildOutput('serverEntry', () =&gt; `export { default } from ${JSON.stringify(serverEntryURL)}`)
+
+    // Provide the client manifest produced by your client build.
+    setBuildOutput('clientManifest', () =&gt; `export default ${serializedClientManifest}`)
+
+    // If you emit a per-component styles map alongside its CSS chunks:
+    setBuildOutput('ssrStyles', resolve(serverDir, 'styles.mjs'))
+  }
+}</pre>
+<div class="_note">You rarely need to provide every key. The defaults are sensible (an empty manifest, no inline styles, an undefined entry chunk), so provide only what your build produces. When SSR is disabled, the <code>serverEntry</code> default is a no-op app and most other outputs are unused.</div>
+<h2 id="the-development-server">
+The Development Server</h2>
+<p>In development, a builder is also responsible for serving and hot-reloading the app. Two things matter:</p>
+<ul>
+<li>
+<strong><code>nuxt.server</code></strong> holds the running dev server. Nuxt's CLI consumes it, and the official builders expose a <code>handler</code> (a Node request listener), a <code>fetch</code> (a web <code>fetch</code> handler), and <code>reload</code> / <code>close</code> methods on it. Whether you build your own dev server or delegate to Nitro's (<code>createDevServer</code> from <code>nitro/builder</code>) is up to the builder.</li>
+<li>
+<strong>Reloads</strong> are signalled by calling <code>nuxt.server.reload()</code> when a compilation finishes. The official builders emit a <code>compiled</code> hook (for example <code>vite:compiled</code>, <code>webpack:compiled</code>) that the server integration listens to in order to reload.</li>
+</ul>
+<p>In dev, the build outputs are typically wired to live, in-memory sources rather than on-disk files. For instance, the SSR entry may be served from the bundler's in-memory output, and the client manifest may be computed from the dev module graph, rather than read from <code>nuxt.options.buildDir</code>.</p>
+<h2 id="describing-the-build-to-a-deploy-target">
+Describing the Build to a Deploy Target</h2>
+<p>A server builder describes what it produced, so that tooling that deploys or previews the build does not have to know which builder ran. The description lives on <code>nuxt.serverBuild</code>, and is read with <code>useServerBuild()</code> from <code>@nuxt/kit/internal</code>:</p>
+<pre data-language="javascript">import { useServerBuild } from '@nuxt/kit/internal'
+
+const build = useServerBuild()
+
+build.output.root() // the project root: where a target's own config file lives
+build.output.dir() // the build output directory
+build.output.publicDir() // the deployable static assets within it
+build.preview?.command?.() // the command that serves the build locally
+build.deploy?.command?.() // the deploy target's own deploy command</pre>
+<p>The preview command runs from <code>output.dir()</code>, and the deploy command from the project root (<code>output.root()</code>). The paths in each are relative to the directory it runs from.</p>
+<p>Every path is a function, because a builder may only resolve it while initialising, so call them from a hook that runs after the server builder has run.</p>
+<p>The description also says how the server build relates to the app build. A server builder sets <code>buildsSeparately</code> to declare whether its build is a pass of its own, run after the app build (as <code>@nuxt/nitro-server</code> does), or whether the app builder is building everything and there is no separate pass (as with <code>@nuxt/vite-server</code>). Anything that needs to know reads it from the description rather than sniffing for a Nitro instance.</p>
+<p><code>output.root()</code> is deliberately not a bundler root. Nuxt points Vite's <code>root</code> at <a href="../../api/nuxt-config.html#srcdir"><code>srcDir</code></a>, so a deploy target that resolves its configuration file (or the paths written inside it) from the bundler's root looks inside your app directory rather than at the root of your project. A target that reads the description resolves both correctly.</p>
+<div class="_note _note-red">
+<code>nuxt.serverBuild</code> and the <code>setServerBuild()</code> / <code>useServerBuild()</code> helpers are experimental and exported from <code>@nuxt/kit/internal</code>. The shape will change without a major release while a second server builder is being built out.</div>
+<div class="_note"><a href="internals.html">Learn more about the Nuxt interface and the build vs. runtime split.</a></div>
+<div class="_note"><a href="../../api/kit/builder.html">Browse the Nuxt Kit builder utilities used to register bundler plugins and build outputs.</a></div><div class="_attribution">
+  <p class="_attribution-p">
+    &copy; 2016&ndash;present Nuxt Team<br>Licensed under the MIT License.<br>
+    <a href="https://nuxt.com/docs/4.x/guide/going-further/builders" class="_attribution-link">https://nuxt.com/docs/4.x/guide/going-further/builders</a>
+  </p>
+</div>
